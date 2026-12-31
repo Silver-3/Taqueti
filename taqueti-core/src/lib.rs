@@ -11,6 +11,7 @@ pub mod db;
 pub mod devices;
 pub mod media_cache;
 pub mod paths;
+pub mod room_list;
 pub mod secrets;
 pub mod session;
 pub mod storage;
