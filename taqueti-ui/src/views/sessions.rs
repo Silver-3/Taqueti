@@ -19,16 +19,13 @@ pub fn SignedInView(session: SessionInfo, on_signed_out: Callback) -> Element {
     let rooms = data.rooms.read().clone();
 
     // The selected room's name, for the placeholder header.
-    let selected_name = match &selected_room {
-        Some(room_id) => Some(
-            rooms
-                .iter()
-                .find(|room| &room.room_id == room_id)
-                .map(|room| room.name.clone())
-                .unwrap_or_else(|| room_id.clone()),
-        ),
-        None => None,
-    };
+    let selected_name = selected_room.as_ref().map(|room_id| {
+        rooms
+            .iter()
+            .find(|room| &room.room_id == room_id)
+            .map(|room| room.name.clone())
+            .unwrap_or_else(|| room_id.clone())
+    });
     let reconnect_text = format!("Reconnecting… (attempt {})", sync_status.attempt);
 
     rsx! {

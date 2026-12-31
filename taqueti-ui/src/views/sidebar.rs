@@ -202,7 +202,7 @@ pub fn Sidebar(
                         depth: 0,
                         expanded: expanded_spaces,
                         selected_space: selected_space_signal,
-                        on_select: on_select_space.clone(),
+                        on_select: on_select_space,
                     }
                 }
             }
@@ -216,7 +216,7 @@ pub fn Sidebar(
                         key: "{room_id}",
                         room,
                         is_selected,
-                        on_select: on_select_room.clone(),
+                        on_select: on_select_room,
                     }
                 }
             }
@@ -267,8 +267,6 @@ fn SpaceBranch(
     let is_open = expanded.read().contains(&space_id);
     let is_selected = selected_space.read().as_deref() == Some(space_id.as_str());
     let indent = format!("padding-left: {:.2}rem", 0.5 + f64::from(depth) * 0.75);
-    // The name-click closure owns a copy; children get the original.
-    let select_own = on_select.clone();
     // The caret and the name each need their own owned copy of the ID.
     let toggle_id = space_id.clone();
 
@@ -295,7 +293,7 @@ fn SpaceBranch(
                 }
                 button {
                     class: "space-name",
-                    onclick: move |_| select_own.call(Some(space_id.clone())),
+                    onclick: move |_| on_select.call(Some(space_id.clone())),
                     "{node.name}"
                 }
             }
@@ -307,7 +305,7 @@ fn SpaceBranch(
                         depth: depth + 1,
                         expanded,
                         selected_space,
-                        on_select: on_select.clone(),
+                        on_select,
                     }
                 }
             }
