@@ -16,10 +16,11 @@ use ruma::{
         uiaa::{AuthData, MatrixUserIdentifier, Password, UserIdentifier},
     },
 };
+use serde::Serialize;
 use thiserror::Error;
 
 /// One session the account is signed in on, as the homeserver reports it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionDevice {
     pub device_id: String,
     /// The name the device registered at login, if the server knows it.

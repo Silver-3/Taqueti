@@ -1,6 +1,7 @@
 // Prevents additional console window on Windows in release, DO NOT REMOVE!!
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod commands;
 mod logging;
 
 use tauri::Manager;
@@ -20,7 +21,16 @@ fn main() {
                 app.exit(0);
             }
         })
-        .invoke_handler(tauri::generate_handler![app_version])
+        .invoke_handler(tauri::generate_handler![
+            app_version,
+            commands::probe_homeserver,
+            commands::login_password,
+            commands::login_sso,
+            commands::resume_session,
+            commands::list_devices,
+            commands::delete_devices,
+            commands::logout,
+        ])
         .setup(|app| {
             let paths = taqueti_core::paths::Paths::from_env()?;
             let config = taqueti_core::config::Config::ensure_file(&paths.config_file())?;
@@ -29,6 +39,7 @@ fn main() {
                     .map_err(|err| err.to_string())?,
             );
             let storage = taqueti_core::storage::Storage::init(config, &paths)?;
+            app.manage(commands::ShellState::new(&paths, &storage.config().profile));
 
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let file_menu = Submenu::with_items(app, "File", true, &[&quit])?;

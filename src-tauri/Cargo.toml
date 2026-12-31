@@ -15,7 +15,13 @@ tauri-plugin-deep-link = { workspace = true }
 tauri-plugin-opener = { workspace = true }
 taqueti-core = { workspace = true }
 anyhow = { workspace = true }
+open = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tracing-appender = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true }

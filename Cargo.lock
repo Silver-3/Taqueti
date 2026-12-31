@@ -5512,12 +5512,16 @@ name = "taqueti"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "open",
+ "serde",
  "serde_json",
  "taqueti-core",
  "tauri",
  "tauri-build",
  "tauri-plugin-deep-link",
  "tauri-plugin-opener",
+ "tempfile",
+ "tokio",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
