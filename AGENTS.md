@@ -13,7 +13,7 @@ Use the routing table to pull in the right `docs/` file before touching an area.
 | --- | --- |
 | Roadmap, phases, milestones | `PLAN.md` |
 | User-facing features and setup | `README.md` |
-| Architecture and stack decisions | `docs/architecture.md` (planned — Phase 0 of PLAN.md) |
+| Architecture and stack decisions | `docs/architecture.md` — decided in Phase 0; change decisions there first |
 | How Element does X (parity reference) | `reference/` — element-web clone, git-ignored |
 
 New reference material goes in `docs/`, not in this file. Add a row here when a new `docs/` file matters for an area.

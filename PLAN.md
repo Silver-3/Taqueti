@@ -14,23 +14,23 @@
 
 ## Phase 0 — Research & stack decisions
 
-- [ ] Study element-web's structure: `reference/apps/web/src/components/structures/` (`MatrixChat.tsx`, `LoggedInView.tsx`, `LeftPanel.tsx`), `reference/packages/` (`module-api`, `shared-components`), `reference/modules/`
-- [ ] Catalog the feature surface to replicate (login, timeline, E2EE, spaces, threads, widgets, calls, settings, i18n)
-- [ ] **Decision A — desktop UI framework:**
-  - [ ] **Tauri v2 + Dioxus (Rust UI in a webview)** ← recommended: Rust-only codebase, web rendering for element parity
-  - [ ] Alternative: Tauri v2 + TS/React frontend — fastest parity, but the UI is not Rust
-  - [ ] Alternative: Slint — fully native, no webview; more work for rich text and virtualized timelines
-  - [ ] Alternative: iced — pure Rust immediate-mode; weakest fit for dense chat UIs
-- [ ] **Decision B — state layer:** `matrix-rust-sdk` `SyncService` + an app-level store in `taqueti-core` that emits events to the UI
-- [ ] **Decision C — storage:** SQLite via the SDK's native store for events/state; OS keyring for tokens
-- [ ] Decide logging/error conventions (`tracing`, `thiserror`/`anyhow`)
-- [ ] Verify matrix-rust-sdk feature gaps vs matrix-js-sdk (widgets, calls, exotic state events) and record them
-- [ ] Write `docs/architecture.md` recording all decisions
+- [x] Study element-web's structure: `reference/apps/web/src/components/structures/` (`MatrixChat.tsx`, `LoggedInView.tsx`, `LeftPanel.tsx`), `reference/packages/` (`module-api`, `shared-components`), `reference/modules/`
+- [x] Catalog the feature surface to replicate (login, timeline, E2EE, spaces, threads, widgets, calls, settings, i18n)
+- [x] **Decision A — desktop UI framework:**
+  - [x] **Tauri v2 + Dioxus (Rust UI in a webview)** ← chosen: Rust-only codebase, web rendering for element parity (Tauri 2.13.x + Dioxus 0.7.x WASM, create-tauri-app dioxus-template shape)
+  - [x] Alternative: Tauri v2 + TS/React frontend — fastest parity, but the UI is not Rust (kept as escape hatch)
+  - [x] Alternative: Slint — ruled out: read-only rich text, no bottom-anchored chat list
+  - [x] Alternative: iced — ruled out: no stable release in ~12 months, everything hand-rolled
+- [x] **Decision B — state layer:** `matrix-rust-sdk` (≥0.21) sync + an app-level store in `taqueti-core` that emits events to the UI; `matrix-sdk-ui` adopted as complement behind core traits
+- [x] **Decision C — storage:** SQLite via the SDK's native store for events/state; OS keyring for tokens
+- [x] Decide logging/error conventions (`tracing` + rotating files; `thiserror` in libs, `anyhow` in binaries)
+- [x] Verify matrix-rust-sdk feature gaps vs matrix-js-sdk (widgets, calls, exotic state events) and record them — see `docs/architecture.md` §6; sync strategy decided: sliding sync (MSC4186) primary, sync v2 fallback (§3.1)
+- [x] Write `docs/architecture.md` recording all decisions
 
 ## Phase 1 — Workspace & scaffolding
 
-- [ ] Create cargo workspace: `taqueti-core`, `taqueti-ui` (app shell), optional `taqueti-cli` for debugging
-- [ ] Add `matrix-sdk` with features: e2e-encryption, sqlite, image-proc
+- [ ] Create cargo workspace: `taqueti-core`, `taqueti-ui` (Dioxus frontend), `src-tauri` (Tauri shell), optional `taqueti-cli` for debugging — layout in `docs/architecture.md` §9
+- [ ] Add `matrix-sdk` (≥0.21) with features: e2e-encryption, sqlite, qrcode — note: `image-proc` was removed from the SDK; thumbnails are app-side
 - [ ] Set up the chosen UI framework with window, menus, devtools
 - [ ] CI: `fmt` + `clippy` + tests on every push (GitHub Actions)
 - [ ] App identity: icon generated from `logo.png`, product name, per-OS app-data directories
@@ -58,7 +58,7 @@
 ## Phase 4 — Sync & room list
 
 - [ ] Bootstrap `SyncService`: initial sync, incremental sync, reconnect with backoff
-- [ ] Choose sync version strategy (sync v2 / sliding sync) for large accounts — decide in Phase 0
+- [ ] Implement sync version strategy (decided in Phase 0: sliding sync MSC4186 primary via `VersionBuilder::Discover`, sync v2 fallback — `docs/architecture.md` §3.1)
 - [ ] Room list model: recency, unread/mention/notification counts, tags (favourite, low-priority), DM markers
 - [ ] Space tree in the sidebar (spaces as folders) with per-space room filtering
 - [ ] Room summary: name, avatar, topic, member count, encryption badge
@@ -191,8 +191,9 @@
 
 ## Risks & open questions
 
-- **SDK gaps:** matrix-rust-sdk may lack widget/call support matrix-js-sdk has — verify early (Phase 0), defer if needed.
-- **Sync strategy:** sync v2 vs sliding sync affects scalability work; decide in Phase 0.
+- **SDK gaps:** verified in Phase 0 (`docs/architecture.md` §6) — widgets need DIY plumbing over `WidgetMachine`; calls live in `matrix-rust-rtc`, not the SDK; search is local-index-only. Defer where noted.
+- **Sync strategy:** decided in Phase 0 — sliding sync (MSC4186) primary, sync v2 fallback; expect SDK API churn during the stable-v4 migration.
 - **Calls** are the riskiest parity item — acceptable to ship v1.0 without them.
 - **i18n volume:** element-web has dozens of locales; plan for community contribution rather than full coverage day one.
-- **UI framework choice** (Decision A) is load-bearing: if webview performance disappoints, the UI-agnostic core keeps a Slint/native rewrite viable.
+- **UI framework choice** (Decision A: Tauri v2 + Dioxus) is load-bearing: if webview performance disappoints, the UI-agnostic core keeps a native-UI rewrite viable.
+- **Taqueti's license is undecided** — affects GPL deps (e.g. `dioxus_emoji_picker`); decide before Phase 12 (`docs/architecture.md` §11).

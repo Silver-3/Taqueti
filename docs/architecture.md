@@ -1,0 +1,193 @@
+# Taqueti — Architecture & Stack Decisions
+
+> Status: **decided** — Phase 0 of `PLAN.md`, 2026-12-31.
+> Reference: element-web trunk clone in `reference/` (git-ignored) @ `483f34012c`.
+> This file records the decisions Phase 1+ must follow. Change a decision here first, then in code.
+
+## 1. Goal & ground rules
+
+Re-create element-web as a desktop Matrix client written in Rust, UI-agnostic core, parity over novelty, ship in phases (see `PLAN.md`).
+
+One structural insight from the reference survey: **element-web is web-first — "Element Desktop" is only an Electron shell around the same web code** (`reference/apps/desktop/`). There is no native desktop UI to copy; Taqueti ports the web app's *architecture* (root state machine → page router → per-room panels; store layer fed by sync events; layered settings) and replaces web-specific plumbing with native Rust equivalents. Because our UI renders in a real webview (Dioxus → HTML/CSS), many web techniques carry over more directly than they would for a native-widget UI: DOM-based composer, iframe widgets, and CSS all remain available.
+
+## 2. Decision A — Desktop UI: Tauri v2 + Dioxus (WASM in webview) ✅
+
+**Decision: Tauri 2.13.x shell + Dioxus 0.7.x frontend compiled to WASM, hosted in Tauri's webview.** This is the shape of the official `create-tauri-app` dioxus template (updated to Dioxus 0.7 in v4.7.0, Jan 2026).
+
+Verified versions (Dec 2026, crates.io/official sites):
+
+| Component | Pin | Notes |
+|---|---|---|
+| `tauri` | 2.13.x (latest 2.13.1) | 3.0 is alpha — don't adopt. MSRV 1.92. Tray, notifications, updater, plugins live here |
+| `dioxus` | 0.7.x (latest 0.7.10), `web` feature | 0.8 is alpha (facade crates, pointer capture) — watch for stable, don't build on it |
+| `create-tauri-app` | ≥ 4.7.0 | Ships the maintained dioxus template |
+
+### Why not the alternatives
+
+| Option | Verdict | Reason |
+|---|---|---|
+| Tauri + TS/React frontend | 🟡 escape hatch | Fastest parity (matrix-js-sdk + React *is* element's stack) but the UI isn't Rust — violates the project goal. Keep as fallback only if parity speed becomes dominant |
+| Slint 1.19 | ❌ | Rich text is a read-only markdown subset (`StyledText`); no bottom-anchored chat list built-in (open PR #15072); editable rich text still missing; GPL/royalty-free/commercial tri-license |
+| iced 0.14 | ❌ | No stable release in ~12 months; no virtualized list; everything hand-rolled. Wrong tool for dense chat UIs |
+
+### Integration pattern (Phase 1 scaffold shape)
+
+There is no `tauri` feature on `dioxus` and no first-party typed binding. The maintained pattern: Dioxus compiled to `wasm32-unknown-unknown` inside Tauri's webview, two crates in one workspace:
+
+- `tauri.conf.json`: `beforeDevCommand: cd taqueti-ui && dx serve --port 1420`, `devUrl: http://localhost:1420`, `frontendDist: ../taqueti-ui/target/dx/frontend/release/web/public`, **`withGlobalTauri: true` (mandatory in v2 — `window.__TAURI__` is otherwise undefined and WASM panics are silent)**.
+- IPC: hand-rolled `wasm-bindgen` externs over `window.__TAURI__.core.invoke`, payloads via `serde-wasm-bindgen`. Keep the shim thin and typed on both sides.
+- `dx serve --hot-reload` for rsx hot reload; wry devtools in debug builds.
+
+### Ecosystem gaps to budget for (not framework problems)
+
+| Need | Status | Plan |
+|---|---|---|
+| Virtualized message list | 🟡 new primitives | `dioxus-components` `VirtualList`/`RecycleList` (dynamic heights, scroll anchoring; stabilization debt into 2026) or `dioxus-virtual-window` (chat demo with sticky-bottom). Budget stabilization time |
+| Markdown rendering | 🔴 DIY | No maintained crate (`DioxusLabs/markdown` is alpha). `pulldown-cmark`/`comrak` → HTML → `dangerous_inner_html`, plus custom rsx for Matrix specifics (pills, `m.mentions`, `formatted_body`) |
+| Emoji picker | 🟡 tiny crate | `dioxus_emoji_picker` 0.5.2 is **GPL-3.0-or-later** — license check before use (see §11); webview JS picker is the escape hatch |
+| Drag & drop | ✅ | HTML5 dnd in webview + Tauri window drag-drop events for OS files |
+| Tray / notifications / deep links | ✅ via Tauri | `TrayIconBuilder`, `tauri-plugin-notification`, `tauri-plugin-deep-link` (SSO redirect, §8) |
+
+### Known pitfalls
+
+1. **Webview engine divergence is the #1 cost**: WebView2 (Windows), WKWebView (macOS), WebKitGTK (Linux — weak leg; NVIDIA/DMABUF blank-window issues, `WEBKIT_DISABLE_DMABUF_RENDERER=1` workaround; `webkit2gtk-4.1` distro deps). Test CSS/JS on all three.
+2. **IPC size limits**: JSON payloads are slow for big data (~8 s for a 23 MB image). Use Tauri channels/raw payloads for bulk, and the **asset protocol** (`convertFileSrc`) for media — never IPC. Asset protocol needs `protocol-asset` feature + `app.security.assetProtocol` enabled; dot-directories blocked by default on Unix (`requireLiteralLeadingDot: false`).
+3. Stale `devUrl` from scaffolding yields a blank window in debug builds.
+4. Template fragility around `dx` patch versions (broke with dx 0.7.3, fixed by disabling interactive mode in create-tauri-app 4.7.0). Pin `dx`, re-test after upgrades.
+5. Combo-level issues are community-maintained, not first-party (e.g. tauri#14389 macOS terminal freeze). None blocking; re-check when scaffolding.
+
+## 3. Decision B — State layer: matrix-rust-sdk + `taqueti-core` store ✅
+
+**Decision: `matrix-rust-sdk` (≥ 0.21.0) drives everything; `taqueti-core` holds the app-level store, consumes SDK reactions/streams, and emits UI events. The UI layer only renders state and sends commands.**
+
+- SDK: `matrix-sdk` 0.21.0 (Apache-2.0, MSRV Rust 1.96 — local toolchain 1.101 ✅), ruma 0.18, vodozemac 0.12, reqwest 0.13 (rustls-only; `native-tls` was removed in 0.17). **Pin ≥ 0.21.0** — the 0.20.1/0.21 crypto line shipped four critical advisories (MATRIXSEC-2026-1882/1897/1903/1894); track advisories.
+- Feature flags: defaults on are `e2e-encryption`, `automatic-room-key-forwarding` (MSC4268), `sqlite`, `rustls-aws-lc-rs`. We additionally enable `qrcode` (QR verification/login) and opt into `experimental-search`, `experimental-widgets`, `sso-login`+`local-server` when the relevant phases land.
+- **`image-proc` no longer exists** in the SDK (gone since the 2026 releases) — thumbnail generation is app-side. PLAN.md Phase 1 updated accordingly.
+- **`matrix-sdk-ui` 0.21** is adopted as a complement, not a replacement: `Timeline` (polls/edits/reactions aggregation), `RoomListService`, `SpaceService`, `notification_client`, `unable_to_decrypt_hook`. It's "experimental" but backs Element X, and the SDK README names `matrix-sdk`/`matrix-sdk-ui`/`matrix-sdk-crypto` as the only intended direct deps. Wrap its types behind `taqueti-core` traits so UI churn doesn't leak.
+- Element-web pattern mapping (what we port vs replace):
+
+| element-web | Taqueti equivalent |
+|---|---|
+| `Views.ts` root state machine (LOADING → LOGIN → COMPLETE_SECURITY → LOGGED_IN, soft-logout, lock) | Rust enum state machine in `taqueti-core` driving the root view |
+| `MatrixChat.onAction` + Flux dispatcher + ~40 singleton stores | Commands (UI → core) + store events (core → UI); no global singletons |
+| `MatrixClientPeg` global client | Client lives in `taqueti-core`, injected via commands |
+| `SettingsStore` layered handlers (device/account/room/config) | Layered settings store in `taqueti-core` (Phase 12) |
+| `SlidingSyncManager` | SDK `sliding_sync` module (§3.1) |
+| MVVM view-models (`shared-components/core/viewmodel`) | Dioxus components reading core-emitted state snapshots |
+
+### 3.1 Sync strategy: Sliding Sync (MSC4186) primary, sync v2 fallback ✅
+
+Decides the open question from PLAN.md (Phase 4 item "sync version strategy").
+
+- **MSC3575 (old proxy) is dead**: SDK support removed (PR #4531, Feb 2025), `matrix-org/sliding-sync` proxy repo archived. Never build against it.
+- **MSC4186 "Simplified Sliding Sync"** is the native replacement, implemented in Synapse/homeservers; the SDK's `sliding_sync` module is its client (lists with Selective/Paging/Growing modes, room subscriptions, E2EE/to-device extensions, on-disk caching). Stable v4 landed in Matrix 1.20 (Dec 2026), flag `org.matrix.simplified_msc3575.stable`. element-web itself ships `SlidingSyncManager` — parity implies sliding sync.
+- **Plan**: detect with `VersionBuilder::Discover`/`DiscoverStable` (+ `Client::available_sliding_sync_versions`), run sliding sync with a selective "active rooms" list + growing/paging full list + room subscriptions; keep a sync v2 fallback (`Client::sync`) for homeservers without MSC4186.
+- **Caveats**: the SDK is mid-migration to stable v4 (meta issue #7465; 0.21 already broke `SlidingSyncMode::Selective`, PR #7522) — expect API churn here through 2027. Sticky events in the widget driver require sliding sync (PR #7508). Unread counts live in the EventCache and work with either mode.
+
+## 4. Decision C — Storage: SQLite (SDK-native) + OS keyring ✅
+
+- **Events/state/media store**: the SDK's native SQLite store (`sqlite` feature → `matrix-sdk-sqlite`: state-store + event-cache-store + media-store; `bundled-sqlite` vendors SQLite). No custom event cache in Phase 2.
+- **Tokens/secrets**: OS keyring via the `keyring` crate — never plaintext. The SDK supports this pattern: `OAuthSession` gained `Serialize/Deserialize` + `OAuth::restore_session` in 0.20 (PR #7316); bots pair `keyring` with persisted sessions. Optional hardening: `matrix-sdk-store-encryption` (passphrase/key-derived encryption of the SQLite store).
+- **Media cache**: SDK media store + app-level size cap and eviction (Phase 2). Serve to the UI via the Tauri asset protocol (§2), not IPC.
+- **Local search index**: `matrix-sdk-search` (`experimental-search`) — on-disk index + EventCache search index + backfill sweep. Mirrors element-web's IndexedDB `EventIndex` design (`indexing/EventIndex.ts`, background-worker build) with a native backend.
+- **Versioned migrations**: SDK store migrations are upstream; Taqueti-owned tables (settings, drafts, cache metadata) get their own versioned migration scheme (Phase 2; see `migration-safety` skill).
+
+## 5. Logging & error conventions ✅
+
+- **Logging**: `tracing` everywhere; `tracing-subscriber` with fmt + rotating file appender (`tracing-appender`) initialized in the Tauri shell and the CLI (Phase 1). Never log tokens, access tokens, or message bodies at default levels.
+- **Errors**: `thiserror` for error enums in library crates (`taqueti-core` exposes typed errors); `anyhow` for binary/shell glue (Tauri commands, CLI). Errors crossing the IPC boundary serialize as structured strings/enums — the UI renders them, never sees a panic.
+- **Panics**: must not cross the wasm/IPC boundary; shell-side command handlers catch and convert to error events.
+
+## 6. SDK gaps vs matrix-js-sdk (verified Dec 2026) ✅
+
+| Feature | matrix-js-sdk | matrix-rust-sdk 0.21 | Taqueti mitigation |
+|---|---|---|---|
+| Widgets / Jitsi embeds | Full `WidgetApi`, first-class Jitsi | ⚠️ `experimental-widgets`; `WidgetMachine` driver; MSC4039 partial, MSC4407 sticky events | Host a webview, drive `WidgetMachine` events/actions; write the plumbing element's `WidgetApi` gives free (Phase 13) |
+| Calls (VoIP) | `CallHandler`, widget calls | ❌ Not in SDK core — lives in `element-hq/matrix-rust-rtc` (LiveKit, MSC4195, E2EE SFU); SDK has transport discovery + `rtc_livekit_get_token` | Two routes: matrix-rust-rtc (pulls libwebrtc) or Jitsi/LiveKit via embedded widget. **Biggest parity lift** — stretch (Phase 13), shippable without in v1.0 |
+| Message search | Server `/search` + UI | ⚠️ Local-only index (`matrix-sdk-search`, `experimental-search`) | Local index for room/global search; raw `Client::send` + ruma types if server-side needed (Phase 10) |
+| Exotic state events | Rich per-type handling | ✅ Core state + spaces (`SpaceService`), pins, retention, invite-permission config; unknown events survive as raw ruma events | Ruma covers most typed events; custom handlers for `org.matrix.*`/MSCs we care about |
+| Read receipts / typing | Built in | ✅ Built in (thread-aware receipts, typing notices, unread counts) | None |
+| Polls | Full UI | ⚠️ ruma `m.poll.*` types; `PollState` aggregation lives in matrix-sdk-ui | Use ruma types; port `PollState` logic if not using matrix-sdk-ui timeline (Phase 6) |
+| Threads | Thread panels | ✅ EventCache `ThreadInfo`, threaded timelines, threaded receipts, thread subscriptions (capability-gated) | Prefer matrix-sdk-ui timelines (Phase 9) |
+| DMs / `m.direct` | `getDmRooms` | ✅ `DmRoomDefinition`, `get_dm_rooms`, `is_dm`, sliding-sync filters | None (Phase 8) |
+| Auth | password/token + SSO | ✅ Matrix auth, OAuth 2.0, QR login (MSC4108/4388), SSO via local server, device-code login | None (Phase 3) |
+| E2EE | rust crypto in WASM | ✅ **Native**: cross-signing (+reset), device tracking, key backup/recovery, SAS emoji + QR, MSC4268 history sharing — a genuine advantage over element-web | App work = the crypto *UX* (SSSS passphrase, backup setup/recovery, verification dialogs, trust pinning — Phase 7) |
+
+## 7. Feature-surface catalog (what we replicate)
+
+Main reference paths (all under `reference/apps/web/src/` unless noted):
+
+| Feature | element-web implementation | Taqueti phase |
+|---|---|---|
+| Login/auth | `components/structures/auth/`, `Login.tsx`, `Registration.tsx`, `InteractiveAuth.tsx`, `vector/routing.ts` | 3 |
+| Session mgmt | `MatrixClientPeg.ts`, `Lifecycle.ts`, `utils/tokens/`, `BasePlatform.ts` (lock, soft logout) | 3 |
+| Timeline | `structures/TimelinePanel.tsx`, `MessagePanel.tsx`, `ScrollPanel.tsx`, `grouper/`, `views/messages/` | 5 |
+| Composer | `views/messages/` (composer), `editor/`, `slash-commands/`, `autocomplete/`, `emojipicker/` | 5 |
+| E2EE / verification | `views/verification/`, `CreateCrossSigning.ts`, `structures/auth/CompleteSecurity.tsx`, `E2eSetup.tsx` | 7 |
+| Spaces | `stores/spaces/SpaceStore.ts`, `structures/SpaceRoomView.tsx`, `SpaceHierarchy.tsx`, `views/spaces/` | 4, 8 |
+| Threads | `structures/ThreadPanel.tsx`, `ThreadView.tsx` | 9 |
+| Search | `structures/SearchBox.tsx`, `RoomSearchView.tsx`, `indexing/EventIndex.ts` | 10 |
+| Notifications | `stores/notifications/`, `Notifier.ts`, `toasts/`, `favicon.ts` (+ `reference/apps/desktop/src/badge.ts` for dock badges) | 11 |
+| Settings | `settings/SettingsStore.ts` + `settings/handlers/`, `views/settings/`, `UIFeature.ts` (labs) | 12 |
+| i18n | `i18n/`, `languageHandler.ts`, `i18n/strings/en_EN.json` | 12 |
+| Widgets | `widgets/`, `stores/WidgetStore.ts`, `structures/EmbeddedPage.tsx`, `reference/packages/module-api` (widget API) | 13 |
+| Calls | `components/views/voip/`, `LegacyCallHandler.tsx`, `stores/CallStore.ts` | 13 (stretch) |
+| Rich events/media | `views/messages/` (image/video/file/audio bodies), `BlurhashEncoder.ts`, `ContentMessages.ts`, `structures/FilePanel.tsx` | 6 |
+| Room mgmt | `createRoom.ts`, `views/directory/`, `RoomInvite.tsx`, member/role panels | 8 |
+| Misc worth triaging | polls (`views/polls/`), location/beacon, pinned messages, `KeyBindingsManager.ts`, room directory, moderation (`mjolnir/`) | 6, 8, 10 |
+
+Not replicated (web-only): service worker push/decrypt pipeline (replaced by native push handling decision in Phase 11), dynamic ESM module loading (`packages/module-api` — JS-specific; config becomes bundled), browser tab-coordination/session-lock (becomes single-instance lock), PostHog/Sentry analytics (opt-in crash reporting only, Phase 14).
+
+## 8. Web-platform substitutions
+
+| element-web dependency | Taqueti replacement |
+|---|---|
+| Service worker (authed media cache, push decrypt) | Native HTTP caching + native push handling (Phase 11) |
+| IndexedDB (`indexing/`, pickled tokens, `StorageAccess`) | SQLite via SDK store + `keyring` (§4) |
+| localStorage (settings, drafts, SSO keys) | Native settings store (Phase 12) / keyring / config file (Phase 2) |
+| WebCrypto (JWT signing, token pickling) | Native Rust crypto — matrix-sdk-crypto runs natively, not WASM |
+| Web Workers (blurhash, index build) | Native threads / in-process (`taqueti-core`) |
+| Contenteditable composer | HTML composer inside the Dioxus webview — DOM APIs remain available |
+| iframe + postMessage widgets | Webview iframes driven by SDK `WidgetMachine` (§6) |
+| Notification API / favicon badge | `tauri-plugin-notification` + dock/taskbar badge (cf. Electron `badge.ts`) |
+| Browser-redirect SSO/OIDC | System browser launch + custom URI scheme via `tauri-plugin-deep-link`; SDK `sso-login` local-server feature |
+| fetch-based `config.json` | Bundled config + TOML config file (Phase 2) |
+
+## 9. Workspace & crate layout (Phase 1 input)
+
+```
+taqueti/
+├── Cargo.toml          # workspace
+├── taqueti-core/       # library — ALL Matrix logic, UI-agnostic: client, sync,
+│                       #   store, settings, secrets. No tauri/dioxus deps.
+├── taqueti-ui/         # Dioxus frontend crate (wasm32-unknown-unknown):
+│                       #   renders core state, sends commands. No matrix-sdk deps.
+├── src-tauri/          # Tauri shell: window, tray, notifications, updater, deep
+│                       #   links; hosts taqueti-core natively; IPC bridge to UI
+└── taqueti-cli/        # optional — headless debug binary reusing taqueti-core
+```
+
+Data flow: `matrix-rust-sdk` (in `taqueti-core`) → core store events → Tauri IPC → `taqueti-ui` (wasm) renders; UI actions → IPC commands → core. This keeps the UI-agnostic core promise: swapping the webview UI (or testing headless via the CLI) never touches Matrix logic.
+
+## 10. Version pins (as of Phase 0)
+
+| Crate | Pin | Why |
+|---|---|---|
+| `matrix-sdk` | ≥ 0.21.0 | Security fixes in 0.20.1/0.21 crypto line; MSRV 1.96 |
+| `matrix-sdk-ui` | 0.21.x (lockstep) | Experimental — wrap behind core traits, pin exactly |
+| `tauri` | 2.13.x | Stable line; tray/fixes landed in 2.13.1 |
+| `dioxus` | 0.7.x (0.7.10) | 0.8 alpha in flight — migrate when stable |
+| `dx` (CLI) | pinned per scaffold | Template broke with 0.7.3; interactive mode disabled since create-tauri-app 4.7.0 |
+| Rust toolchain | ≥ 1.96 (local: 1.101) | matrix-sdk MSRV |
+
+## 11. Risks & open questions (updated from PLAN.md)
+
+- **Sliding-sync v4 churn**: SDK migration is in progress (meta #7465) — expect breaking API changes in `sliding_sync` through 2027. Mitigation: isolate behind `taqueti-core`; pin SDK versions.
+- **Webview engine divergence** (WebKitGTK worst): budget a three-OS test matrix; know the DMABUF workaround.
+- **Calls are the riskiest parity item** (confirmed): matrix-rust-rtc pulls libwebrtc, or embed widgets. Acceptable to ship v1.0 without.
+- **Widget plumbing is DIY**: SDK gives `WidgetMachine`, not element's `WidgetApi` ergonomics.
+- **Crypto UX volume**: the SDK does the protocol; the dialogs (SSSS, backup, verification, cross-signing reset, trust pinning) are all ours.
+- **Open: Taqueti's license.** Not yet chosen. Affects `dioxus_emoji_picker` (GPL-3.0-or-later) and any GPL deps; Slint's tri-license is moot (ruled out). Decide before Phase 12.
+- **Open: matrix-sdk-ui adoption depth.** Experimental status means we may outgrow its `Timeline`; the core-trait wrapper (§3) is the hedge — revisit after Phase 5.
+- **i18n volume**: plan for community contribution rather than full coverage day one (unchanged).
+- **UI-agnostic core keeps a rewrite viable**: if webview performance disappoints, the core survives a native-UI rewrite (unchanged, now backed by the crate split in §9).
