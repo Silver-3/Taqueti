@@ -36,4 +36,9 @@ cargo tauri build           # release bundle
 cargo run -p taqueti-cli    # headless debug binary
 ```
 
-Logs rotate daily into `<data dir>/dev.taqueti/logs/taqueti.log` — on Linux `~/.local/share/dev.taqueti/logs/` (or `$XDG_DATA_HOME/dev.taqueti/logs/`). `RUST_LOG` controls verbosity.
+Logs rotate daily into `<data dir>/dev.taqueti/profiles/<profile>/logs/taqueti.log` — on Linux `~/.local/share/dev.taqueti/profiles/default/logs/` (or `$XDG_DATA_HOME/dev.taqueti/...`). `RUST_LOG` controls verbosity; the config's `logging.level` is the fallback when it is unset.
+
+## Config & data
+
+- Config file: `~/.config/dev.taqueti/config.toml` (or `$XDG_CONFIG_HOME/dev.taqueti/config.toml`) — written with defaults on first run; selects the profile, the media cache cap, and the fallback log level.
+- Per-profile data: `~/.local/share/dev.taqueti/profiles/<profile>/` — logs, the app database, the media cache, and the SDK's SQLite store. Deleting that directory wipes the profile.

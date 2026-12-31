@@ -22,8 +22,12 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![app_version])
         .setup(|app| {
-            let log_dir = app.path().app_data_dir()?.join("logs");
-            app.manage(logging::init(&log_dir).map_err(|err| err.to_string())?);
+            let paths = taqueti_core::paths::Paths::from_env()?;
+            let config = taqueti_core::config::Config::ensure_file(&paths.config_file())?;
+            app.manage(
+                logging::init(&paths.logs_dir(&config.profile), &config.logging.level)
+                    .map_err(|err| err.to_string())?,
+            );
 
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let file_menu = Submenu::with_items(app, "File", true, &[&quit])?;
@@ -33,6 +37,7 @@ fn main() {
             tracing::info!(
                 identifier = taqueti_core::APP_IDENTIFIER,
                 version = taqueti_core::VERSION,
+                profile = %config.profile,
                 "taqueti shell ready"
             );
 
