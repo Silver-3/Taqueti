@@ -28,6 +28,7 @@ fn main() {
                 logging::init(&paths.logs_dir(&config.profile), &config.logging.level)
                     .map_err(|err| err.to_string())?,
             );
+            let storage = taqueti_core::storage::Storage::init(config, &paths)?;
 
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let file_menu = Submenu::with_items(app, "File", true, &[&quit])?;
@@ -37,7 +38,7 @@ fn main() {
             tracing::info!(
                 identifier = taqueti_core::APP_IDENTIFIER,
                 version = taqueti_core::VERSION,
-                profile = %config.profile,
+                profile = %storage.config().profile,
                 "taqueti shell ready"
             );
 

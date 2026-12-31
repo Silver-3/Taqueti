@@ -9,6 +9,7 @@ pub mod db;
 pub mod media_cache;
 pub mod paths;
 pub mod secrets;
+pub mod storage;
 
 /// The Matrix SDK this core is built on. Re-exported because `taqueti-core`
 /// owns the SDK dependency — the shell and CLI reach SDK types through here.
