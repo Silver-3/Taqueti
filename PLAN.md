@@ -1,6 +1,6 @@
 # Taqueti — Development Plan
 
-> **Status:** Phases 0–4 complete (2027-01-01) — stack decided in `docs/architecture.md`, scaffolding built and smoke-tested (workspace, Tauri shell, Dioxus UI, CI), config/storage/secrets implemented in `taqueti-core` (§4.1), login & sessions end-to-end (§4.2), sync + room list + left panel (§4.3). Next: Phase 5. Don't redo Phase 0–4 work.
+> **Status:** Phases 0–5 complete (2027-01-01) — **Milestone 1: usable chat** reached. Stack decided in `docs/architecture.md`, scaffolding built and smoke-tested (workspace, Tauri shell, Dioxus UI, CI), config/storage/secrets in `taqueti-core` (§4.1), login & sessions end-to-end (§4.2), sync + room list + left panel (§4.3), timeline + messaging (§4.4). Next: Phase 6. Don't redo Phase 0–5 work.
 
 > **Goal:** re-create [element-web](https://github.com/element-hq/element-web) as a desktop Matrix client written in Rust.
 >
@@ -74,14 +74,16 @@
 
 ## Phase 5 — Timeline & messaging 🎯 *Milestone 1: usable chat*
 
-- [ ] Virtualized timeline with back-pagination on scroll
-- [ ] Event grouping: same-sender windows, day separators — reference: `grouper/`, `DateSeparatorWrapper.tsx`
-- [ ] Send text with markdown (`formatted_body`), local echo, queued/sent/failed states + retry
-- [ ] Replies (`m.in_reply_to`), edits (`m.replace`), reactions (`m.annotation`) with emoji picker
-- [ ] Read receipts, typing notifications, presence (best effort)
-- [ ] Scroll UX: jump-to-latest, "N new messages" pill, unread divider
-- [ ] Composer: draft persistence, markdown preview, emoji autocomplete, drag-and-drop target — reference: `FileDropTarget.tsx`, `AutocompleteInput.tsx`
-- [ ] Timestamps, avatars, resolved display names, delivery indicators
+- [x] Timeline with back-pagination on scroll — windowed (`WINDOW_LIMIT` cap), not DOM-virtualized; revisit if long rooms lag
+- [x] Event grouping: same-sender windows, day separators — reference: `grouper/`, `DateSeparatorWrapper.tsx`
+- [x] Send text with markdown (`formatted_body`), local echo, queued/sent/failed states + retry
+- [x] Replies (`m.in_reply_to`), edits (`m.replace`), reactions (`m.annotation`) with emoji picker — reaction removal/toggle deferred (needs redaction; aggregated senders are display names, not IDs)
+- [x] Read receipts, typing notifications, presence (best effort) — fully-read marker + read receipts sent; presence not implemented
+- [x] Scroll UX: jump-to-latest, "N new messages" pill, unread divider
+- [x] Composer: draft persistence, markdown preview, emoji autocomplete, drag-and-drop target — reference: `FileDropTarget.tsx`, `AutocompleteInput.tsx` — DnD deferred to Phase 6 (no upload pipeline yet); autocomplete is a curated shortcode set, not the full Unicode dataset
+- [x] Timestamps, avatars, resolved display names, delivery indicators
+
+> Phase 5 testing note: markdown rendering, the timeline window (grouping, echoes, retry, reactions, replies, edits), and the send path are unit-tested against a mock homeserver; the shell's timeline hub (observers, live-event merge) and the timeline/composer UI have no headless test yet — smoke-test them with `cargo tauri dev` against a real homeserver.
 
 ## Phase 6 — Rich events & media
 

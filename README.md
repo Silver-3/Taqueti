@@ -19,7 +19,16 @@ sessions (password-confirmed, as the homeserver requires), and signs out of
 Taqueti itself, wiping local data. After sign-in the app syncs (sliding
 sync where the homeserver supports it, sync v2 otherwise) and shows the
 room list: invites, favourites, DMs, spaces as folders, unread and mention
-counts. Messaging arrives in Phase 5.
+counts.
+
+Chatting works: open a room and the timeline loads with message grouping,
+day separators, an unread divider, and reply quotes. Send messages with
+markdown (a preview shows exactly what will send), reply, edit, and react
+with emoji; your own sends show local echoes with sending/failed states
+and a retry button. Typing notices go out while you type, the room is
+marked read when you open it and when you scroll to the bottom, and
+unsent drafts persist per room. Encrypted rooms need Phase 7 — until then
+they show as undecryptable.
 
 ## Workspace
 

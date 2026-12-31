@@ -59,3 +59,28 @@ Verified against a real homeserver that supports MSC4186 (sliding sync):
 Reconnect/backoff, fatal-auth handling, and sign-out/resume were covered only by
 unit tests here; re-verify them against a real server whenever the sync loop
 changes.
+
+## Phase 5 — timeline & messaging (pending run)
+
+Not yet smoke-tested against a real homeserver. The core is unit-tested
+against a mock; the next `cargo tauri dev` run should walk:
+
+- Open a room: latest page loads, fully-read marker goes out, unread divider
+  sits at the right place, grouping and day separators look right.
+- Send plain and markdown text: echo appears immediately, server copy
+  replaces it, no duplicate. `m.emote` renders as an action.
+- Send while offline/blocked (e.g. network off): echo fails with the error
+  text, Retry re-posts under the same transaction — one message, not two.
+- Reply, edit (own messages only), react: relations render and aggregate;
+  reaction senders list shows display names.
+- Typing: two clients in one room see each other's notices; they expire
+  when typing stops.
+- Scroll: back-pagination keeps position, jump-to-latest pill counts new
+  messages, scroll-to-bottom clears unread.
+- Drafts survive a room switch and an app restart (localStorage).
+
+Expected-but-alarming: the Phase 4 encrypted-room decryption noise applies
+unchanged — encrypted rooms stay undecryptable until Phase 7. New
+`timeline`/`sync` log lines mentioning rooms without loaded state are
+likely the same `Room is unknown` class of SDK noise; confirm before
+chasing.
