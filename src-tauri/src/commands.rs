@@ -15,14 +15,17 @@ use taqueti_core::{
     auth::{self, DEFAULT_DEVICE_NAME},
     client::build_client,
     devices::{self, SessionDevice},
-    matrix_sdk::Client,
+    matrix_sdk::{Client, Room, ruma, sync::RoomUpdate},
     paths::Paths,
     room_list,
     secrets::{KeyringStore, SecretStore},
+    sending::{self, ReplyTarget},
     session::{self, PersistedSession},
     spaces, sync,
+    timeline::{PAGE_SIZE, TimelineFetch, TimelineSnapshot, TimelineWindow},
 };
 use tauri::{Emitter, State};
+use tokio::sync::broadcast;
 
 /// Who the shell believes is signed in — everything the UI may know.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -43,12 +46,14 @@ impl SessionInfo {
 }
 
 /// What the commands share: one profile's keyring, SDK store directory,
-/// live client (if signed in), and the sync loop driving it.
+/// live client (if signed in), the sync loop driving it, and the
+/// selected room's live timeline.
 pub struct ShellState {
     secrets: Arc<dyn SecretStore>,
     sdk_store_dir: PathBuf,
     client: Mutex<Option<Client>>,
     sync: sync::SyncService,
+    timelines: TimelineHub,
 }
 
 impl ShellState {
@@ -59,6 +64,7 @@ impl ShellState {
             sdk_store_dir: paths.sdk_store_dir(profile),
             client: Mutex::new(None),
             sync: sync::SyncService::new(),
+            timelines: TimelineHub::default(),
         }
     }
 
@@ -71,6 +77,7 @@ impl ShellState {
             sdk_store_dir: paths.sdk_store_dir(profile),
             client: Mutex::new(None),
             sync: sync::SyncService::new(),
+            timelines: TimelineHub::default(),
         }
     }
 
@@ -179,6 +186,236 @@ impl ShellState {
     }
 }
 
+/// Who is typing in a room, by display name — the `typing-update`
+/// event's payload.
+#[derive(Debug, Clone, Serialize)]
+pub struct TypingUpdate {
+    pub room_id: String,
+    pub names: Vec<String>,
+}
+
+/// The selected room's live timeline: its window plus the signal that
+/// ends its observer when the room is deselected.
+struct Selection {
+    room_id: String,
+    window: Arc<tokio::sync::Mutex<TimelineWindow>>,
+    cancel: tokio::sync::watch::Sender<bool>,
+}
+
+/// The shell's timeline state: the room the UI shows, its window fed by
+/// fetches and a live observer, emitted to the UI as `timeline-update`
+/// events.
+#[derive(Default)]
+pub struct TimelineHub {
+    selection: Mutex<Option<Arc<Selection>>>,
+}
+
+impl TimelineHub {
+    /// Select a room: fetch its latest page, mark it read, emit the
+    /// snapshot, and start observing live events for it. The previous
+    /// room's observer ends.
+    async fn select(
+        &self,
+        app: &tauri::AppHandle,
+        client: &Client,
+        room_id: &str,
+    ) -> Result<TimelineSnapshot, String> {
+        let room = Self::room(client, room_id)?;
+
+        // Deselecting ends the previous room's observer.
+        if let Some(previous) = self.selection.lock().unwrap().take() {
+            let _ = previous.cancel.send(true);
+        }
+
+        let mut window = TimelineWindow::new(room_id);
+        window
+            .fetch_page(client, TimelineFetch::latest(PAGE_SIZE))
+            .await
+            .map_err(|source| source.to_string())?;
+
+        // Opening a room reads it: the fully-read marker moves to the
+        // newest event; sending it also clears the marked-unread flag,
+        // as element does.
+        if let Some(latest) = window.latest_event_id()
+            && let Err(source) = sending::send_fully_read(&room, latest).await
+        {
+            tracing::warn!(%source, "the fully-read marker could not be sent");
+        }
+
+        let (cancel, cancel_rx) = tokio::sync::watch::channel(false);
+        let selection = Arc::new(Selection {
+            room_id: room_id.to_string(),
+            window: Arc::new(tokio::sync::Mutex::new(window)),
+            cancel,
+        });
+        let snapshot = Self::emit(app, &selection, &room).await;
+        Self::observe(app, room, Arc::clone(&selection), cancel_rx);
+        *self.selection.lock().unwrap() = Some(selection);
+        Ok(snapshot)
+    }
+
+    /// The next page of older events for the selected room.
+    async fn load_older(
+        &self,
+        app: &tauri::AppHandle,
+        client: &Client,
+    ) -> Result<TimelineSnapshot, String> {
+        let selection = self.selected().ok_or("no room is selected")?;
+        let room = Self::room(client, &selection.room_id)?;
+        {
+            let mut window = selection.window.lock().await;
+            if window.has_more_history() {
+                let token = window
+                    .back_token()
+                    .map(str::to_string)
+                    .ok_or("the window has no pagination token")?;
+                window
+                    .fetch_page(client, TimelineFetch::older_than(token, PAGE_SIZE))
+                    .await
+                    .map_err(|source| source.to_string())?;
+            }
+        }
+        Ok(Self::emit(app, &selection, &room).await)
+    }
+
+    /// Send a message in the selected room, optionally as a reply.
+    async fn send_message(
+        &self,
+        app: &tauri::AppHandle,
+        client: &Client,
+        text: &str,
+        reply_to: Option<ReplyTarget<'_>>,
+    ) -> Result<(), String> {
+        let selection = self.selected().ok_or("no room is selected")?;
+        let room = Self::room(client, &selection.room_id)?;
+        {
+            let mut window = selection.window.lock().await;
+            sending::send_text(&mut window, &room, text, reply_to)
+                .await
+                .map_err(|source| source.to_string())?;
+        }
+        Self::emit(app, &selection, &room).await;
+        Ok(())
+    }
+
+    /// End the selection and its observer — sign-out tears the timeline
+    /// state down with the client.
+    fn clear(&self) {
+        if let Some(selection) = self.selection.lock().unwrap().take() {
+            let _ = selection.cancel.send(true);
+        }
+    }
+
+    /// The current selection, if a room is selected.
+    fn selected(&self) -> Option<Arc<Selection>> {
+        self.selection.lock().unwrap().clone()
+    }
+
+    fn room(client: &Client, room_id: &str) -> Result<Room, String> {
+        client
+            .get_room(&ruma::RoomId::parse(room_id).map_err(|source| source.to_string())?)
+            .ok_or_else(|| format!("room {room_id} is not known to the client"))
+    }
+
+    /// The window's current snapshot to the UI, at the room's read
+    /// marker.
+    async fn emit(app: &tauri::AppHandle, selection: &Selection, room: &Room) -> TimelineSnapshot {
+        let read_marker = sending::read_marker(room).await.ok().flatten();
+        let snapshot = selection
+            .window
+            .lock()
+            .await
+            .snapshot(read_marker.as_deref());
+        let _ = app.emit("timeline-update", &snapshot);
+        snapshot
+    }
+
+    /// The live observer: every sync update for the room feeds the
+    /// window and the UI — timeline events into the window, typing
+    /// notices to the UI — until the room is deselected.
+    fn observe(
+        app: &tauri::AppHandle,
+        room: Room,
+        selection: Arc<Selection>,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let mut updates = room.subscribe_to_updates();
+        let app = app.clone();
+        let window = Arc::clone(&selection.window);
+        let own_user = room.own_user_id().to_owned();
+        tauri::async_runtime::spawn(async move {
+            while !*cancel.borrow_and_update() {
+                tokio::select! {
+                    received = updates.recv() => {
+                        let update = match received {
+                            Ok(update) => update,
+                            Err(error) => {
+                                if matches!(error, broadcast::error::RecvError::Closed) {
+                                    break;
+                                }
+                                // Lagged: a batch was dropped; keep observing.
+                                continue;
+                            }
+                        };
+                        let RoomUpdate::Joined { updates, .. } = update else {
+                            continue;
+                        };
+                        {
+                            let mut window = window.lock().await;
+                            window.absorb_live(&room, &updates.timeline.events).await;
+                        }
+                        if let Some(typing) =
+                            typing_update(&room, &own_user, &updates.ephemeral).await
+                        {
+                            let _ = app.emit("typing-update", &typing);
+                        }
+                        let _ = Self::emit(&app, &selection, &room).await;
+                    }
+                    _ = cancel.changed() => break,
+                }
+            }
+        });
+    }
+}
+
+/// The room's typing notice from a sync update's ephemeral events: the
+/// display names of everyone typing but the user. `None` when the
+/// update carried no typing event — the UI acts on actual notices only.
+async fn typing_update(
+    room: &Room,
+    own_user: &ruma::UserId,
+    ephemeral: &[ruma::serde::Raw<ruma::events::AnySyncEphemeralRoomEvent>],
+) -> Option<TypingUpdate> {
+    let mut names = Vec::new();
+    let mut saw_typing = false;
+    for event in ephemeral {
+        let Ok(ruma::events::AnySyncEphemeralRoomEvent::Typing(typing)) = event.deserialize()
+        else {
+            continue;
+        };
+        saw_typing = true;
+        for user_id in &typing.content.user_ids {
+            if user_id == own_user {
+                continue;
+            }
+            let name = match room.get_member_no_sync(user_id).await {
+                Ok(Some(member)) => member
+                    .display_name()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| user_id.localpart().to_string()),
+                _ => user_id.localpart().to_string(),
+            };
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    saw_typing.then(|| TypingUpdate {
+        room_id: room.room_id().to_string(),
+        names,
+    })
+}
+
 /// Resolve a homeserver input and report the login flows it offers.
 #[tauri::command]
 pub async fn probe_homeserver(homeserver: String) -> Result<auth::HomeserverInfo, String> {
@@ -275,6 +512,7 @@ pub async fn delete_devices(
 #[tauri::command]
 pub async fn logout(state: State<'_, ShellState>) -> Result<(), String> {
     state.sync.stop();
+    state.timelines.clear();
     let client = state.client().ok_or("not signed in")?;
     session::logout(&client, state.secrets(), state.sdk_store_dir())
         .await
@@ -330,6 +568,118 @@ pub async fn get_space_rooms(
 #[tauri::command]
 pub async fn get_sync_status(state: State<'_, ShellState>) -> Result<sync::SyncStatus, String> {
     Ok(state.sync.status())
+}
+
+/// Select a room: fetch its timeline, mark it read, and start feeding
+/// `timeline-update` events for it.
+#[tauri::command]
+pub async fn select_room(
+    state: State<'_, ShellState>,
+    app: tauri::AppHandle,
+    room_id: String,
+) -> Result<TimelineSnapshot, String> {
+    let client = state.client().ok_or("not signed in")?;
+    state.timelines.select(&app, &client, &room_id).await
+}
+
+/// The next page of older events for the selected room.
+#[tauri::command]
+pub async fn load_older_messages(
+    state: State<'_, ShellState>,
+    app: tauri::AppHandle,
+) -> Result<TimelineSnapshot, String> {
+    let client = state.client().ok_or("not signed in")?;
+    state.timelines.load_older(&app, &client).await
+}
+
+/// Send a message in the selected room. `reply_event_id` and
+/// `reply_sender` come in pairs when the message is a reply.
+#[tauri::command]
+pub async fn send_message(
+    state: State<'_, ShellState>,
+    app: tauri::AppHandle,
+    text: String,
+    reply_event_id: Option<String>,
+    reply_sender: Option<String>,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    let reply_to = match (&reply_event_id, &reply_sender) {
+        (Some(event_id), Some(sender)) => Some(ReplyTarget { event_id, sender }),
+        _ => None,
+    };
+    state
+        .timelines
+        .send_message(&app, &client, &text, reply_to)
+        .await
+}
+
+/// React to an event in the selected room; the reaction reaches the
+/// timeline through sync.
+#[tauri::command]
+pub async fn react_to_message(
+    state: State<'_, ShellState>,
+    event_id: String,
+    key: String,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    let selection = state.timelines.selected().ok_or("no room is selected")?;
+    let room = TimelineHub::room(&client, &selection.room_id)?;
+    sending::send_reaction(&room, &event_id, &key)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Edit one of the user's own messages; the edit reaches the timeline
+/// through sync.
+#[tauri::command]
+pub async fn edit_message(
+    state: State<'_, ShellState>,
+    target_event_id: String,
+    text: String,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    let selection = state.timelines.selected().ok_or("no room is selected")?;
+    let room = TimelineHub::room(&client, &selection.room_id)?;
+    sending::send_edit(&room, &target_event_id, &text)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Send or clear a typing notice in the selected room; the notice
+/// expires server-side after a few seconds.
+#[tauri::command]
+pub async fn set_typing(state: State<'_, ShellState>, typing: bool) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    let selection = state.timelines.selected().ok_or("no room is selected")?;
+    let room = TimelineHub::room(&client, &selection.room_id)?;
+    sending::set_typing(&room, typing)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Move the selected room's fully-read marker to its newest event —
+/// the scroll-to-bottom affordance — and emit the fresh snapshot.
+#[tauri::command]
+pub async fn mark_room_read(
+    state: State<'_, ShellState>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    let selection = state.timelines.selected().ok_or("no room is selected")?;
+    let room = TimelineHub::room(&client, &selection.room_id)?;
+    let latest = selection
+        .window
+        .lock()
+        .await
+        .latest_event_id()
+        .map(str::to_string);
+    if let Some(latest) = latest {
+        sending::send_fully_read(&room, &latest)
+            .await
+            .map_err(|source| source.to_string())?;
+    }
+    TimelineHub::emit(&app, &selection, &room).await;
+    Ok(())
 }
 
 /// Open the system browser — how the shell shows the user the SSO redirect.

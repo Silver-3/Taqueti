@@ -381,6 +381,33 @@ impl TimelineWindow {
         }
     }
 
+    /// The newest real event's ID — echoes are not room events, so they
+    /// never count when marking the room read.
+    pub fn latest_event_id(&self) -> Option<&str> {
+        self.events
+            .iter()
+            .rev()
+            .find(|event| event.echo.is_none())
+            .map(|event| event.event_id.as_str())
+    }
+
+    /// Absorb a chunk of live events from a sync update for this room.
+    ///
+    /// Sender names and renderable content are resolved as for fetched
+    /// pages; each message's `unsigned.transaction_id` ties the server's
+    /// copy to the local echo this client created when it sent the
+    /// message, so [`TimelineWindow::append_live`] replaces the echo.
+    pub async fn absorb_live(&mut self, room: &Room, chunk: &[TimelineEvent]) {
+        let senders = unique_senders(chunk);
+        let names = resolve_sender_names(room, &senders).await;
+        for event in chunk {
+            if let Some(window_event) = resolve_event(event, &names) {
+                let txn = transaction_id_of(event);
+                self.append_live(window_event, txn.as_deref());
+            }
+        }
+    }
+
     /// The renderable snapshot: relations aggregated, decorations
     /// computed. `read_marker` is the event the read marker sits at.
     pub fn snapshot(&self, read_marker: Option<&str>) -> TimelineSnapshot {
@@ -519,6 +546,33 @@ fn resolve_event(
         }
         // Until Phase 7, encrypted rooms deliver undecryptable events;
         // they stay out of the timeline rather than show as noise.
+        matrix_sdk::deserialized_responses::TimelineEventKind::UnableToDecrypt { .. } => None,
+    }
+}
+
+/// The transaction ID a message event carries in `unsigned` — the one
+/// this client generated when it sent the message, tying the server's
+/// copy to its local echo.
+fn transaction_id_of(event: &TimelineEvent) -> Option<String> {
+    match &event.kind {
+        matrix_sdk::deserialized_responses::TimelineEventKind::PlainText { event } => {
+            let timeline = event.deserialize().ok()?;
+            match timeline {
+                AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
+                    SyncMessageLikeEvent::Original(original),
+                )) => original.unsigned.transaction_id.map(|txn| txn.to_string()),
+                _ => None,
+            }
+        }
+        matrix_sdk::deserialized_responses::TimelineEventKind::Decrypted(decrypted) => {
+            let timeline = decrypted.event.deserialize().ok()?;
+            match timeline {
+                AnyTimelineEvent::MessageLike(AnyMessageLikeEvent::RoomMessage(
+                    MessageLikeEvent::Original(original),
+                )) => original.unsigned.transaction_id.map(|txn| txn.to_string()),
+                _ => None,
+            }
+        }
         matrix_sdk::deserialized_responses::TimelineEventKind::UnableToDecrypt { .. } => None,
     }
 }
@@ -1723,5 +1777,134 @@ mod tests {
         // The older page was short: the start of history was reached.
         assert!(!snapshot.has_more_history);
         assert_eq!(window.back_token(), None);
+    }
+
+    /// A live plaintext message as sync delivers it, carrying the
+    /// transaction ID a sent message has in `unsigned`.
+    fn live_message(
+        id: &str,
+        sender: &str,
+        body: &str,
+        ts: u64,
+        txn: Option<&str>,
+    ) -> TimelineEvent {
+        let mut unsigned = serde_json::Map::new();
+        if let Some(txn) = txn {
+            unsigned.insert("transaction_id".to_string(), serde_json::json!(txn));
+        }
+        let event = serde_json::json!({
+            "type": "m.room.message",
+            "content": {"msgtype": "m.text", "body": body},
+            "event_id": id,
+            "sender": sender,
+            "origin_server_ts": ts,
+            "unsigned": unsigned,
+        });
+        TimelineEvent::from_plaintext(
+            ruma::serde::Raw::from_json_string(event.to_string()).expect("event JSON parses"),
+        )
+    }
+
+    #[tokio::test]
+    async fn absorb_live_replaces_echoes_and_resolves_names() {
+        let mock = MockHomeserver::start();
+        mock.route(SYNC_PATH, 200, ROOM_SYNC);
+        let client = signed_in_client(&mock.base_url()).await;
+        client.sync_once(SyncSettings::default()).await.unwrap();
+        let room = client
+            .get_room(&RoomId::parse("!general:example.org").unwrap())
+            .unwrap();
+
+        let now = now_millis();
+        let txn = "abc123";
+        let mut window = TimelineWindow::new("!general:example.org");
+        // The echo send_text leaves behind: Sending, under txn:<id>.
+        window.append_live(
+            WindowEvent {
+                event_id: echo_id(txn),
+                sender: "@alice:example.org".to_string(),
+                sender_name: "alice".to_string(),
+                sender_avatar_url: None,
+                ts: now - 200,
+                content: WindowContent::Message {
+                    msgtype: "m.text".to_string(),
+                    body: "hello".to_string(),
+                    formatted_body: None,
+                    format: None,
+                },
+                relation: None,
+                echo: Some(EchoState::Sending),
+            },
+            None,
+        );
+
+        // Bob's message arrives while the echo waits; the echo keeps its
+        // place at the end.
+        window
+            .absorb_live(
+                &room,
+                &[live_message(
+                    "$m1",
+                    "@bob:example.org",
+                    "hi",
+                    now - 100,
+                    None,
+                )],
+            )
+            .await;
+        assert_eq!(
+            event_ids(&window.snapshot(None)),
+            vec![echo_id(txn), "$m1".to_string()]
+        );
+
+        // The server's copy of alice's message replaces her echo — its
+        // timestamp stays where the echo sat, so ordering holds.
+        window
+            .absorb_live(
+                &room,
+                &[live_message(
+                    "$m2",
+                    "@alice:example.org",
+                    "hello",
+                    now - 190,
+                    Some(txn),
+                )],
+            )
+            .await;
+        // A repeat delivery changes nothing.
+        window
+            .absorb_live(
+                &room,
+                &[live_message(
+                    "$m2",
+                    "@alice:example.org",
+                    "hello",
+                    now - 190,
+                    Some(txn),
+                )],
+            )
+            .await;
+
+        let snapshot = window.snapshot(None);
+        assert_eq!(event_ids(&snapshot), vec!["$m2", "$m1"]);
+        assert!(
+            snapshot
+                .events
+                .iter()
+                .all(|event| event.send_state.is_none())
+        );
+        // Synced member names resolve for live events.
+        assert_eq!(snapshot.events[0].sender_name, "alice");
+        assert_eq!(snapshot.events[1].sender_name, "Bob");
+
+        // The transaction ID is only carried by messages that sent one.
+        assert_eq!(
+            transaction_id_of(&live_message("$x", "@bob:example.org", "x", now, Some(txn))),
+            Some(txn.to_string())
+        );
+        assert_eq!(
+            transaction_id_of(&live_message("$y", "@bob:example.org", "y", now, None)),
+            None
+        );
     }
 }
