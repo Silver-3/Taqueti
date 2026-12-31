@@ -14,6 +14,7 @@ pub mod paths;
 pub mod secrets;
 pub mod session;
 pub mod storage;
+pub mod sync;
 
 #[cfg(test)]
 mod mock_hs;
