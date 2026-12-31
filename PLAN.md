@@ -70,7 +70,7 @@
 - [x] Left panel UI: account switcher, room list, add-room button, filter bar
 - [x] Reference: `LeftPanel.tsx`, `HomePage.tsx`
 
-> Phase 4 testing note: sync (both modes, reconnect, fatal auth, session reset), room list and space tree are unit-tested against a mock homeserver; the shell's sync wiring (events, drain task) and the left panel UI have no headless test yet — smoke-test them with `cargo tauri dev` against a real homeserver. Sliding-sync behaviour against a real MSC4186 server is unverified until then.
+> Phase 4 testing note: sync (both modes, reconnect, fatal auth, session reset), room list and space tree are unit-tested against a mock homeserver; the shell's sync wiring (events, drain task) and the left panel UI have no headless test yet — smoke-test them with `cargo tauri dev` against a real homeserver. A Phase 4 smoke run against a real MSC4186 server confirmed sliding-sync negotiation and the room list; findings and expected log noise are in `docs/smoke-tests.md`.
 
 ## Phase 5 — Timeline & messaging 🎯 *Milestone 1: usable chat*
 

@@ -1,0 +1,61 @@
+# Smoke tests — real-server verification
+
+Running log of `cargo tauri dev` smoke runs against real homeservers. The core
+is unit-tested against a mock homeserver; these notes cover what only a real
+server can verify — protocol negotiation, live sync, and the shell/UI parts that
+have no headless test.
+
+**Rule for this doc: never record identifiers.** No user IDs, homeserver
+domains, room/event IDs, device keys, or session IDs. Describe findings
+generically ("a server supporting MSC4186") and quote SDK log *message
+templates* only with the identifier values stripped.
+
+## How to run
+
+```sh
+RUST_LOG=info cargo tauri dev
+# log: ~/.local/share/dev.taqueti/profiles/<profile>/logs/taqueti.log
+```
+
+Walk the phase's checklist, then record below: what was verified, what failed,
+and any *expected-but-alarming* output so later runs don't chase it as a
+regression.
+
+## Phase 4 — sync & room list
+
+Verified against a real homeserver that supports MSC4186 (sliding sync):
+
+- **Sign-in** (password flow) and keyring token storage work.
+- **Sliding-sync negotiation works**: the SDK selects an MSC4186 version and the
+  sync loop starts in sliding-sync mode (`sync loop starting mode=SlidingSync`).
+  This was Phase 4's riskiest unverified area — confirmed against a real server,
+  not just the mock.
+- Room list and space tree render; the app is usable up to (but not including)
+  messaging.
+
+### Expected-but-alarming output (do not chase)
+
+- **Encrypted rooms fail to decrypt.** Every encrypted room logs
+  `Failed to decrypt a room event: Can't find the room key to decrypt the event`.
+  Cause: the sliding-sync session enables only the `account_data` extension (for
+  `m.tag`/`m.direct`), not `e2ee`/`to_device` — so Megolm room keys and key
+  requests, which ride on to-device messages, never arrive, while the encrypted
+  events themselves still do (the rooms list keeps fetching `timeline_limit(1)`).
+  This is the **Phase 7** work item: enable the crypto extensions (the SDK's
+  `SlidingSyncBuilder::with_all_extensions()` turns on `e2ee` + `to_device`) and
+  build the crypto UX. Key backup/recovery is also still incomplete on a fresh
+  account, which compounds it. Until Phase 7, encrypted rooms show as
+  undecryptable — the equivalent of element-web's locked state before keys arrive.
+- **`Room is unknown` ERROR** from `matrix_sdk::latest_events` for many rooms
+  during the initial sync. SDK-internal: the latest-events processor runs before
+  those rooms are committed to the store. The rooms are stored fine and the room
+  list works — background noise, not a Taqueti regression.
+- **`Could not compute power levels for push conditions: Local cache doesn't
+  contain all necessary data`** ERROR during decryption retries. SDK-internal
+  noise while membership state is still loading; harmless.
+
+### Not exercised by this run
+
+Reconnect/backoff, fatal-auth handling, and sign-out/resume were covered only by
+unit tests here; re-verify them against a real server whenever the sync loop
+changes.
