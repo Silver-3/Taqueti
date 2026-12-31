@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod db;
+pub mod media_cache;
 pub mod paths;
 pub mod secrets;
 
