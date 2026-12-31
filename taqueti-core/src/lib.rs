@@ -4,6 +4,7 @@
 //! (`taqueti-cli`) drives it headless, and the frontend only renders state
 //! and sends commands.
 
+pub mod client;
 pub mod config;
 pub mod db;
 pub mod media_cache;

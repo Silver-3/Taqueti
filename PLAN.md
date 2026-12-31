@@ -42,7 +42,7 @@
 ## Phase 2 — Config, storage, secrets
 
 - [x] Config file (TOML) with sane defaults; per-profile data directory
-- [ ] SQLite event/state cache via the SDK's native store
+- [x] SQLite event/state cache via the SDK's native store
 - [x] Tokens and keys in the OS keyring (`keyring` crate) — never plaintext
 - [x] Media cache directory with size cap and eviction
 - [x] Versioned schema migrations for future upgrades
