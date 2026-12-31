@@ -92,6 +92,26 @@ Decides the open question from PLAN.md (Phase 4 item "sync version strategy").
 - **Local search index**: `matrix-sdk-search` (`experimental-search`) — on-disk index + EventCache search index + backfill sweep. Mirrors element-web's IndexedDB `EventIndex` design (`indexing/EventIndex.ts`, background-worker build) with a native backend.
 - **Versioned migrations**: SDK store migrations are upstream; Taqueti-owned tables (settings, drafts, cache metadata) get their own versioned migration scheme (Phase 2; see `migration-safety` skill).
 
+### 4.1 Phase 2 implementation — layout & schemes
+
+Everything resolves through `taqueti_core::paths` (XDG roots, `$HOME` fallbacks), so shell and CLI agree:
+
+```
+~/.config/dev.taqueti/config.toml        # profile, media cache cap, log level
+~/.local/share/dev.taqueti/profiles/<profile>/
+├── logs/taqueti.log                     # daily rotation
+├── taqueti.db                           # Taqueti-owned app database
+├── media-cache/                         # size-capped, trimmed at startup
+└── sdk/                                 # matrix-sdk-{state,event-cache,media,crypto}.sqlite3
+```
+
+- **Config** (`taqueti_core::config`): TOML, unknown keys rejected, profile names validated (they become directory names); defaults are written on first run so there is something to edit.
+- **App database** (`taqueti_core::db`): immutable `MIGRATIONS` list tracked by `PRAGMA user_version`, one transaction per migration, databases newer than the build are rejected. First table: `app_meta` key-value; settings/drafts arrive as new migrations in later phases.
+- **Secrets** (`taqueti_core::secrets`): `SecretStore` trait; keyring backend keeps one entry per key under service `dev.taqueti.<profile>`; in-memory double for tests. Store encryption (passphrase) stays off — revisit with the Phase 7 crypto UX.
+- **Media cache** (`taqueti_core::media_cache`): cap from config (`media_cache_max_size_mib`, default 512, `0` empties); startup trim evicts oldest-modified first (path tie-break), symlinks untouched.
+- **SDK store** (`taqueti_core::client::build_client`): points the client at `<profile>/sdk/`; building is offline-safe (no `.well-known` or `/versions` call with an explicit homeserver URL).
+- **Startup order** (shell + CLI): resolve paths → load/write config → init logging → `Storage::init` (directories, DB migration, cache trim).
+
 ## 5. Logging & error conventions ✅
 
 - **Logging**: `tracing` everywhere; `tracing-subscriber` with fmt + rotating file appender (`tracing-appender`) initialized in the Tauri shell and the CLI (Phase 1). Never log tokens, access tokens, or message bodies at default levels.

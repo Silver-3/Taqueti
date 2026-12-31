@@ -1,6 +1,6 @@
 # Taqueti — Development Plan
 
-> **Status:** Phases 0–1 complete (2026-12-31) — stack decided in `docs/architecture.md`, scaffolding built and smoke-tested (workspace, Tauri shell, Dioxus UI, CI). Next: Phase 2. Don't redo Phase 0/1 work.
+> **Status:** Phases 0–2 complete (2026-12-31) — stack decided in `docs/architecture.md`, scaffolding built and smoke-tested (workspace, Tauri shell, Dioxus UI, CI), config/storage/secrets implemented in `taqueti-core` (§4.1). Next: Phase 3. Don't redo Phase 0–2 work.
 
 > **Goal:** re-create [element-web](https://github.com/element-hq/element-web) as a desktop Matrix client written in Rust.
 >
