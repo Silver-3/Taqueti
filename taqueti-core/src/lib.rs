@@ -4,6 +4,9 @@
 //! (`taqueti-cli`) drives it headless, and the frontend only renders state
 //! and sends commands.
 
+pub mod config;
+pub mod paths;
+
 /// The Matrix SDK this core is built on. Re-exported because `taqueti-core`
 /// owns the SDK dependency — the shell and CLI reach SDK types through here.
 pub use matrix_sdk;

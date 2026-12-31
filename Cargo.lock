@@ -5319,6 +5319,10 @@ name = "taqueti-core"
 version = "0.1.0"
 dependencies = [
  "matrix-sdk",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.28",
+ "toml",
  "tracing",
 ]
 
