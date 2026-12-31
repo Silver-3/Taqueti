@@ -3,5 +3,6 @@ name = "taqueti"
 description = "A Matrix client inspired by Element, written in Rust"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
