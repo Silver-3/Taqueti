@@ -163,12 +163,27 @@ impl SyncService {
         }
 
         let generation = self.begin_generation();
+        // Supersede any previous loop so two never sync the same client.
+        if let Some(previous) = self.inner.task.lock().expect("sync task lock").take() {
+            previous.abort();
+        }
         let inner = Arc::clone(&self.inner);
         let handle = tokio::spawn(async move {
             run(client, events, inner, generation).await;
         });
         *self.inner.task.lock().expect("sync task lock") = Some(handle);
         Ok(())
+    }
+
+    /// Start the loop and hand back its event stream. The receiver sees
+    /// the channel close when the loop ends.
+    pub fn start_stream(
+        &self,
+        client: Client,
+    ) -> Result<mpsc::UnboundedReceiver<SyncEvent>, SyncError> {
+        let (events, rx) = mpsc::unbounded_channel();
+        self.start(client, events)?;
+        Ok(rx)
     }
 
     /// Stop the loop. In-flight requests are dropped at their next await

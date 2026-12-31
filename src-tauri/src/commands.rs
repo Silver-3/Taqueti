@@ -17,10 +17,12 @@ use taqueti_core::{
     devices::{self, SessionDevice},
     matrix_sdk::Client,
     paths::Paths,
+    room_list,
     secrets::{KeyringStore, SecretStore},
     session::{self, PersistedSession},
+    spaces, sync,
 };
-use tauri::State;
+use tauri::{Emitter, State};
 
 /// Who the shell believes is signed in — everything the UI may know.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -41,11 +43,12 @@ impl SessionInfo {
 }
 
 /// What the commands share: one profile's keyring, SDK store directory,
-/// and live client (if signed in).
+/// live client (if signed in), and the sync loop driving it.
 pub struct ShellState {
     secrets: Arc<dyn SecretStore>,
     sdk_store_dir: PathBuf,
     client: Mutex<Option<Client>>,
+    sync: sync::SyncService,
 }
 
 impl ShellState {
@@ -55,6 +58,7 @@ impl ShellState {
             secrets: Arc::new(KeyringStore::for_profile(profile)),
             sdk_store_dir: paths.sdk_store_dir(profile),
             client: Mutex::new(None),
+            sync: sync::SyncService::new(),
         }
     }
 
@@ -66,6 +70,7 @@ impl ShellState {
             secrets,
             sdk_store_dir: paths.sdk_store_dir(profile),
             client: Mutex::new(None),
+            sync: sync::SyncService::new(),
         }
     }
 
@@ -84,6 +89,38 @@ impl ShellState {
 
     fn set_client(&self, client: Option<Client>) {
         *self.client.lock().unwrap() = client;
+    }
+
+    /// Start the sync loop for the live client and forward its progress to
+    /// the UI: `sync-status` on every loop event, plus `room-list-update`
+    /// whenever a sync response may have changed room data. Called when a
+    /// client becomes live (sign-in or resume); the drain task ends when
+    /// the loop does (stop, fatal error, or logout).
+    fn start_sync(&self, app: &tauri::AppHandle, client: Client) {
+        let mut events = match self.sync.start_stream(client.clone()) {
+            Ok(events) => events,
+            Err(source) => {
+                tracing::warn!(%source, "could not start the sync loop");
+                return;
+            }
+        };
+        let app = app.clone();
+        let sync = self.sync.clone();
+        tauri::async_runtime::spawn(async move {
+            while let Some(event) = events.recv().await {
+                if matches!(event, sync::SyncEvent::Updated) {
+                    match room_list::build_room_list(&client).await {
+                        Ok(snapshot) => {
+                            let _ = app.emit("room-list-update", &snapshot);
+                        }
+                        Err(source) => {
+                            tracing::warn!(%source, "room list rebuild failed");
+                        }
+                    }
+                }
+                let _ = app.emit("sync-status", sync.status());
+            }
+        });
     }
 
     /// Resolve `homeserver`, build the profile's store-backed client for
@@ -154,15 +191,20 @@ pub async fn probe_homeserver(homeserver: String) -> Result<auth::HomeserverInfo
 #[tauri::command]
 pub async fn login_password(
     state: State<'_, ShellState>,
+    app: tauri::AppHandle,
     homeserver: String,
     user: String,
     password: String,
 ) -> Result<SessionInfo, String> {
-    state
+    let info = state
         .sign_in(&homeserver, move |client| async move {
             auth::login_password(&client, &user, &password, DEFAULT_DEVICE_NAME).await
         })
-        .await
+        .await?;
+    if let Some(client) = state.client() {
+        state.start_sync(&app, client);
+    }
+    Ok(info)
 }
 
 /// Sign in through the homeserver's SSO identity provider: the system
@@ -171,10 +213,11 @@ pub async fn login_password(
 #[tauri::command]
 pub async fn login_sso(
     state: State<'_, ShellState>,
+    app: tauri::AppHandle,
     homeserver: String,
     idp_id: Option<String>,
 ) -> Result<SessionInfo, String> {
-    state
+    let info = state
         .sign_in(&homeserver, move |client| async move {
             auth::login_sso(
                 &client,
@@ -184,13 +227,24 @@ pub async fn login_sso(
             )
             .await
         })
-        .await
+        .await?;
+    if let Some(client) = state.client() {
+        state.start_sync(&app, client);
+    }
+    Ok(info)
 }
 
 /// The startup "am I signed in?" call: restore the stored session, if any.
 #[tauri::command]
-pub async fn resume_session(state: State<'_, ShellState>) -> Result<Option<SessionInfo>, String> {
-    state.resume().await
+pub async fn resume_session(
+    state: State<'_, ShellState>,
+    app: tauri::AppHandle,
+) -> Result<Option<SessionInfo>, String> {
+    let info = state.resume().await?;
+    if let (Some(_), Some(client)) = (&info, state.client()) {
+        state.start_sync(&app, client);
+    }
+    Ok(info)
 }
 
 /// Every device the account is signed in on.
@@ -216,16 +270,66 @@ pub async fn delete_devices(
         .map_err(|source| source.to_string())
 }
 
-/// Sign out: invalidate the token, wipe the local session and SDK store,
-/// forget the live client. (Phase 4 adds stopping sync here.)
+/// Sign out: stop the sync loop, invalidate the token, wipe the local
+/// session and SDK store, forget the live client.
 #[tauri::command]
 pub async fn logout(state: State<'_, ShellState>) -> Result<(), String> {
+    state.sync.stop();
     let client = state.client().ok_or("not signed in")?;
     session::logout(&client, state.secrets(), state.sdk_store_dir())
         .await
         .map_err(|source| source.to_string())?;
     state.set_client(None);
     Ok(())
+}
+
+/// The room list for the sidebar, in display order. Read it after sign-in
+/// (from the local cache) and refresh on `room-list-update` events.
+#[tauri::command]
+pub async fn get_room_list(
+    state: State<'_, ShellState>,
+) -> Result<room_list::RoomListSnapshot, String> {
+    let client = state.client().ok_or("not signed in")?;
+    room_list::build_room_list(&client)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// The space tree for the sidebar; spaces act as folders over the room
+/// list.
+#[tauri::command]
+pub async fn get_space_tree(
+    state: State<'_, ShellState>,
+) -> Result<Vec<spaces::SpaceNode>, String> {
+    let client = state.client().ok_or("not signed in")?;
+    spaces::build_space_tree(&client)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Room IDs beneath the given space at any depth — the room-list filter
+/// for a selected space. An empty `space_id` (or the "home" view) means
+/// no filter.
+#[tauri::command]
+pub async fn get_space_rooms(
+    state: State<'_, ShellState>,
+    space_id: String,
+) -> Result<Vec<String>, String> {
+    let client = state.client().ok_or("not signed in")?;
+    if space_id.is_empty() {
+        return Ok(Vec::new());
+    }
+    let room_id = taqueti_core::matrix_sdk::ruma::RoomId::parse(&space_id)
+        .map_err(|source| source.to_string())?;
+    spaces::rooms_in_space(&client, &room_id)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Sync loop state, for the status indicator.
+#[tauri::command]
+pub async fn get_sync_status(state: State<'_, ShellState>) -> Result<sync::SyncStatus, String> {
+    Ok(state.sync.status())
 }
 
 /// Open the system browser — how the shell shows the user the SSO redirect.

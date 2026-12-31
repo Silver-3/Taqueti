@@ -30,6 +30,10 @@ fn main() {
             commands::list_devices,
             commands::delete_devices,
             commands::logout,
+            commands::get_room_list,
+            commands::get_space_tree,
+            commands::get_space_rooms,
+            commands::get_sync_status,
         ])
         .setup(|app| {
             let paths = taqueti_core::paths::Paths::from_env()?;
