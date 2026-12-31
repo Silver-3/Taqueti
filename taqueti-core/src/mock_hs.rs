@@ -219,3 +219,89 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .windows(needle.len())
         .position(|window| window == needle)
 }
+
+/// Simulate the browser half of an SSO flow: take the `redirectUrl` query
+/// parameter from a homeserver SSO redirect URL and visit it with
+/// `login_token` appended, the way an identity provider sends the user back
+/// to the app after a successful sign-in.
+///
+/// Async on purpose: the SDK's loopback redirect server runs as a tokio
+/// task, so blocking io here would starve it on a current-thread runtime.
+pub async fn complete_sso_redirect(sso_url: &str, login_token: &str) -> std::io::Result<()> {
+    let redirect_url = extract_query_param(sso_url, "redirectUrl")
+        .ok_or_else(|| std::io::Error::other("SSO URL has no redirectUrl"))?;
+
+    // The redirect target is always the SDK's loopback server: plain http on
+    // 127.0.0.1 with an optional port and path.
+    let without_scheme = redirect_url
+        .strip_prefix("http://")
+        .ok_or_else(|| std::io::Error::other("redirectUrl is not plain http"))?;
+    let (authority, path) = match without_scheme.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{path}")),
+        None => (without_scheme, "/".to_string()),
+    };
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => {
+            let port = port
+                .parse::<u16>()
+                .map_err(|source| std::io::Error::new(std::io::ErrorKind::InvalidInput, source))?;
+            (host, port)
+        }
+        None => (authority, 80),
+    };
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        time::timeout,
+    };
+
+    let mut stream = TcpStream::connect((host, port)).await?;
+    stream
+        .write_all(
+            format!(
+                "GET {path}?loginToken={login_token} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await?;
+    let mut response = Vec::new();
+    timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+        .await
+        .map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "redirect never answered")
+        })??;
+    Ok(())
+}
+
+fn extract_query_param(url: &str, name: &str) -> Option<String> {
+    let query = url.split_once('?')?.1;
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name).then(|| percent_decode(value))
+    })
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                out.push(u8::from_str_radix(hex, 16).unwrap_or(b'%'));
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}

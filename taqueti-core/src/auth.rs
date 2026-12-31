@@ -6,6 +6,8 @@
 //! then asks which login flows it supports. The flows decide what the login
 //! screen offers: a password form, SSO buttons, or both.
 
+use std::future::Future;
+
 use matrix_sdk::{Client, authentication::matrix::MatrixSession};
 use ruma::api::client::session::get_login_types::v3::{LoginType, Response as LoginTypesResponse};
 use serde::{Deserialize, Serialize};
@@ -178,8 +180,44 @@ fn classify_http(error: &matrix_sdk::HttpError) -> LoginError {
     }
 }
 
+/// Log in through the homeserver's SSO identity provider.
+///
+/// `open_url` receives the homeserver's SSO redirect URL and shows it to the
+/// user — the shell opens the system browser, tests substitute a fake. The
+/// SDK waits on a local loopback server for the identity provider's redirect
+/// carrying the `loginToken`, then completes the login, so this call blocks
+/// until the browser flow ends. Run it off the UI thread.
+pub async fn login_sso<F, Fut>(
+    client: &Client,
+    device_name: &str,
+    idp_id: Option<&str>,
+    open_url: F,
+) -> Result<PersistedSession, LoginError>
+where
+    F: FnOnce(String) -> Fut + Send,
+    Fut: Future<Output = matrix_sdk::Result<()>> + Send,
+{
+    let mut builder = client
+        .matrix_auth()
+        .login_sso(open_url)
+        .initial_device_display_name(device_name)
+        .request_refresh_token();
+    if let Some(idp_id) = idp_id {
+        builder = builder.identity_provider_id(idp_id);
+    }
+
+    let response = builder.send().await.map_err(LoginError::from_sdk)?;
+
+    Ok(PersistedSession::new(
+        client.homeserver().as_str(),
+        MatrixSession::from(&response),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
     use crate::mock_hs::MockHomeserver;
     use ruma::{owned_device_id, owned_user_id};
@@ -361,5 +399,74 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, LoginError::Unreachable(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn login_sso_completes_through_the_browser_redirect() {
+        let mock = MockHomeserver::start();
+        mock.route("/_matrix/client/v3/login", 200, LOGIN_OK);
+        let client = login_client(&mock.base_url()).await;
+
+        // A fake browser: record the SSO URL, then play the identity
+        // provider and send the user back with a login token.
+        let seen_urls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = seen_urls.clone();
+
+        let persisted = login_sso(
+            &client,
+            DEFAULT_DEVICE_NAME,
+            Some("company"),
+            move |url: String| {
+                let recorded = recorded.clone();
+                async move {
+                    recorded.lock().unwrap().push(url.clone());
+                    crate::mock_hs::complete_sso_redirect(&url, "sso-token-123")
+                        .await
+                        .map_err(matrix_sdk::Error::from)
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(persisted.homeserver_url, normalized(&mock.base_url()));
+        assert_eq!(persisted.session.tokens.access_token, "s3cret");
+        assert_eq!(
+            persisted.session.tokens.refresh_token.as_deref(),
+            Some("r3fr3sh")
+        );
+
+        let urls = seen_urls.lock().unwrap();
+        assert_eq!(urls.len(), 1);
+        // The chosen identity provider appears in the redirect path.
+        assert!(
+            urls[0].contains("/login/sso/redirect/company?"),
+            "unexpected SSO URL: {}",
+            urls[0]
+        );
+
+        // The token login reached the homeserver with the captured token.
+        let logins = mock.requests_for("/_matrix/client/v3/login");
+        let token_login = logins
+            .iter()
+            .find(|request| request.method == "POST")
+            .expect("token login POST");
+        assert!(token_login.body.contains("sso-token-123"));
+        assert!(token_login.body.contains(DEFAULT_DEVICE_NAME));
+    }
+
+    #[tokio::test]
+    async fn login_sso_propagates_a_browser_failure() {
+        let mock = MockHomeserver::start();
+        let client = login_client(&mock.base_url()).await;
+
+        let err = login_sso(&client, DEFAULT_DEVICE_NAME, None, |_url: String| async {
+            Err(matrix_sdk::Error::Io(std::io::Error::other(
+                "no browser available",
+            )))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, LoginError::Other(_)), "{err:?}");
     }
 }

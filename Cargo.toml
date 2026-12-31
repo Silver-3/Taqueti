@@ -11,7 +11,7 @@ repository = "https://github.com/Silver-3/Taqueti"
 
 [workspace.dependencies]
 taqueti-core = { path = "taqueti-core" }
-matrix-sdk = { version = "0.21.0", features = ["e2e-encryption", "sqlite", "qrcode"] }
+matrix-sdk = { version = "0.21.0", features = ["e2e-encryption", "sqlite", "qrcode", "sso-login"] }
 ruma = { version = "0.18", features = ["client-api-c"] }
 tauri = { version = "2.13.1", features = ["devtools"] }
 tauri-build = { version = "2", features = [] }
@@ -24,7 +24,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt", "net", "io-util", "time"] }
 toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
