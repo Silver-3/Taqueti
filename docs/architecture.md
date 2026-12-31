@@ -50,7 +50,7 @@ There is no `tauri` feature on `dioxus` and no first-party typed binding. The ma
 
 ### Known pitfalls
 
-1. **Webview engine divergence is the #1 cost**: WebView2 (Windows), WKWebView (macOS), WebKitGTK (Linux — weak leg; NVIDIA/DMABUF blank-window issues, `WEBKIT_DISABLE_DMABUF_RENDERER=1` workaround; `webkit2gtk-4.1` distro deps). Test CSS/JS on all three.
+1. **Webview engine divergence is the #1 cost**: WebView2 (Windows), WKWebView (macOS), WebKitGTK (Linux — weak leg; NVIDIA/DMABUF blank-window issues, `WEBKIT_DISABLE_DMABUF_RENDERER=1` workaround; `webkit2gtk-4.1` distro deps). Test CSS/JS on all three — though the Linux-only target (§9) means WebKitGTK is the only engine under test until Windows/macOS land.
 2. **IPC size limits**: JSON payloads are slow for big data (~8 s for a 23 MB image). Use Tauri channels/raw payloads for bulk, and the **asset protocol** (`convertFileSrc`) for media — never IPC. Asset protocol needs `protocol-asset` feature + `app.security.assetProtocol` enabled; dot-directories blocked by default on Unix (`requireLiteralLeadingDot: false`).
 3. Stale `devUrl` from scaffolding yields a blank window in debug builds.
 4. Template fragility around `dx` patch versions (broke with dx 0.7.3, fixed by disabling interactive mode in create-tauri-app 4.7.0). Pin `dx`, re-test after upgrades.
@@ -169,6 +169,13 @@ taqueti/
 
 Data flow: `matrix-rust-sdk` (in `taqueti-core`) → core store events → Tauri IPC → `taqueti-ui` (wasm) renders; UI actions → IPC commands → core. This keeps the UI-agnostic core promise: swapping the webview UI (or testing headless via the CLI) never touches Matrix logic.
 
+### Platform, identity & CI
+
+- **Target platform: Linux only for now** — Windows/macOS later, once parity is proven. Consequences: WebKitGTK is the only webview engine under test (§2 pitfalls), and Dioxus 0.8's Windows 7 drop is irrelevant for now.
+- **App identifier: `dev.taqueti`** — the Tauri `identifier` behind bundle IDs and per-OS config/data directories.
+- **Deep-link scheme: `taqueti://`** — SSO/OIDC redirect target via `tauri-plugin-deep-link` (Phase 3, §8).
+- **CI: GitHub Actions on `ubuntu-latest`** — `fmt` + `clippy` + tests on every push; extended with the Dioxus frontend build once the scaffold exists (Phase 1). A 3-OS matrix comes only with Windows/macOS targets.
+
 ## 10. Version pins (as of Phase 0)
 
 | Crate | Pin | Why |
@@ -183,7 +190,7 @@ Data flow: `matrix-rust-sdk` (in `taqueti-core`) → core store events → Tauri
 ## 11. Risks & open questions (updated from PLAN.md)
 
 - **Sliding-sync v4 churn**: SDK migration is in progress (meta #7465) — expect breaking API changes in `sliding_sync` through 2027. Mitigation: isolate behind `taqueti-core`; pin SDK versions.
-- **Webview engine divergence** (WebKitGTK worst): budget a three-OS test matrix; know the DMABUF workaround.
+- **Webview engine divergence**: Linux-only target for now means WebKitGTK is the sole engine — know the DMABUF workaround and the distro `webkit2gtk-4.1` dep. A 3-OS test matrix arrives with Windows/macOS targets.
 - **Calls are the riskiest parity item** (confirmed): matrix-rust-rtc pulls libwebrtc, or embed widgets. Acceptable to ship v1.0 without.
 - **Widget plumbing is DIY**: SDK gives `WidgetMachine`, not element's `WidgetApi` ergonomics.
 - **Crypto UX volume**: the SDK does the protocol; the dialogs (SSSS, backup, verification, cross-signing reset, trust pinning) are all ours.

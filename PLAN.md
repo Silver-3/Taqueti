@@ -32,8 +32,8 @@
 - [ ] Create cargo workspace: `taqueti-core`, `taqueti-ui` (Dioxus frontend), `src-tauri` (Tauri shell), optional `taqueti-cli` for debugging — layout in `docs/architecture.md` §9
 - [ ] Add `matrix-sdk` (≥0.21) with features: e2e-encryption, sqlite, qrcode — note: `image-proc` was removed from the SDK; thumbnails are app-side
 - [ ] Set up the chosen UI framework with window, menus, devtools
-- [ ] CI: `fmt` + `clippy` + tests on every push (GitHub Actions)
-- [ ] App identity: icon generated from `logo.png`, product name, per-OS app-data directories
+- [ ] CI: `fmt` + `clippy` + tests on every push (GitHub Actions, `ubuntu-latest`; add the frontend build once scaffolded — Linux-only target, `docs/architecture.md` §9)
+- [ ] App identity: identifier `dev.taqueti`, deep links `taqueti://`, icon generated from `logo.png`, product name, per-OS app-data directories (`docs/architecture.md` §9)
 - [ ] Structured logging with rotating log files
 
 ## Phase 2 — Config, storage, secrets
