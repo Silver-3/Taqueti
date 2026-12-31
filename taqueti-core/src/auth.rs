@@ -6,9 +6,15 @@
 //! then asks which login flows it supports. The flows decide what the login
 //! screen offers: a password form, SSO buttons, or both.
 
+use matrix_sdk::{Client, authentication::matrix::MatrixSession};
 use ruma::api::client::session::get_login_types::v3::{LoginType, Response as LoginTypesResponse};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::session::PersistedSession;
+
+/// Device display name Taqueti registers at login unless told otherwise.
+pub const DEFAULT_DEVICE_NAME: &str = "Taqueti Desktop";
 
 /// An identity provider the homeserver offers for SSO login.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,12 +112,80 @@ pub enum DiscoveryError {
     LoginFlows(#[from] matrix_sdk::HttpError),
 }
 
+/// Log in with a username (or full user ID) and password.
+///
+/// The returned [`PersistedSession`] carries the homeserver the client
+/// actually ended up talking to: a login response's `well_known` can move
+/// the client to a different base URL than the one it was built with.
+pub async fn login_password(
+    client: &Client,
+    user: &str,
+    password: &str,
+    device_name: &str,
+) -> Result<PersistedSession, LoginError> {
+    let response = client
+        .matrix_auth()
+        .login_username(user, password)
+        .initial_device_display_name(device_name)
+        .request_refresh_token()
+        .send()
+        .await
+        .map_err(LoginError::from_sdk)?;
+
+    Ok(PersistedSession::new(
+        client.homeserver().as_str(),
+        MatrixSession::from(&response),
+    ))
+}
+
+/// Why a login attempt failed, in the terms the login screen shows.
+#[derive(Debug, Error)]
+pub enum LoginError {
+    #[error("incorrect username or password")]
+    IncorrectCredentials,
+    #[error("this account has been deactivated")]
+    Deactivated,
+    #[error("could not reach the homeserver: {0}")]
+    Unreachable(String),
+    #[error("login failed: {0}")]
+    Other(String),
+}
+
+impl LoginError {
+    fn from_sdk(error: matrix_sdk::Error) -> Self {
+        match &error {
+            matrix_sdk::Error::Http(http) => classify_http(http),
+            _ => Self::Other(error.to_string()),
+        }
+    }
+}
+
+fn classify_http(error: &matrix_sdk::HttpError) -> LoginError {
+    if let Some(api_error) = error.as_client_api_error() {
+        // element-web treats 401 and 403 alike for login: Synapse answers a
+        // wrong password with either, depending on version and configuration.
+        return match api_error.error_kind() {
+            Some(ruma::api::error::ErrorKind::UserDeactivated) => LoginError::Deactivated,
+            _ if matches!(api_error.status_code.as_u16(), 401 | 403) => {
+                LoginError::IncorrectCredentials
+            }
+            _ => LoginError::Other(api_error.to_string()),
+        };
+    }
+    match error {
+        matrix_sdk::HttpError::Reqwest(_) => LoginError::Unreachable(error.to_string()),
+        _ => LoginError::Other(error.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mock_hs::MockHomeserver;
+    use ruma::{owned_device_id, owned_user_id};
 
     const PASSWORD_ONLY: &str = r#"{"flows":[{"type":"m.login.password"}]}"#;
+    const LOGIN_OK: &str = r#"{"user_id":"@alice:example.org","access_token":"s3cret","device_id":"DEV1","refresh_token":"r3fr3sh"}"#;
 
     /// The SDK normalizes the homeserver URL, so it always carries a trailing
     /// slash.
@@ -207,5 +281,85 @@ mod tests {
         // Port 1 on localhost: nothing listens, the connection is refused.
         let err = probe_homeserver("http://127.0.0.1:1").await.unwrap_err();
         assert!(matches!(err, DiscoveryError::Unreachable { .. }), "{err:?}");
+    }
+
+    /// A client for the login paths: explicit URL, so building is offline.
+    async fn login_client(base_url: &str) -> Client {
+        matrix_sdk::Client::builder()
+            .homeserver_url(base_url)
+            .build()
+            .await
+            .expect("build login client")
+    }
+
+    #[tokio::test]
+    async fn login_password_returns_a_persistable_session() {
+        let mock = MockHomeserver::start();
+        mock.route("/_matrix/client/v3/login", 200, LOGIN_OK);
+        let client = login_client(&mock.base_url()).await;
+
+        let persisted = login_password(&client, "alice", "w0rdpass", DEFAULT_DEVICE_NAME)
+            .await
+            .unwrap();
+
+        assert_eq!(persisted.homeserver_url, normalized(&mock.base_url()));
+        assert_eq!(
+            persisted.session.meta.user_id,
+            owned_user_id!("@alice:example.org")
+        );
+        assert_eq!(persisted.session.meta.device_id, owned_device_id!("DEV1"));
+        assert_eq!(persisted.session.tokens.access_token, "s3cret");
+        assert_eq!(
+            persisted.session.tokens.refresh_token.as_deref(),
+            Some("r3fr3sh")
+        );
+
+        let logins = mock.requests_for("/_matrix/client/v3/login");
+        assert_eq!(logins.len(), 1);
+        assert_eq!(logins[0].method, "POST");
+        assert!(logins[0].body.contains("w0rdpass"));
+        assert!(logins[0].body.contains(DEFAULT_DEVICE_NAME));
+    }
+
+    #[tokio::test]
+    async fn login_password_maps_incorrect_credentials() {
+        let mock = MockHomeserver::start();
+        mock.route(
+            "/_matrix/client/v3/login",
+            403,
+            r#"{"errcode":"M_FORBIDDEN","error":"Incorrect password"}"#,
+        );
+        let client = login_client(&mock.base_url()).await;
+
+        let err = login_password(&client, "alice", "wrong", DEFAULT_DEVICE_NAME)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LoginError::IncorrectCredentials), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn login_password_maps_a_deactivated_account() {
+        let mock = MockHomeserver::start();
+        mock.route(
+            "/_matrix/client/v3/login",
+            403,
+            r#"{"errcode":"M_USER_DEACTIVATED","error":"This account has been deactivated"}"#,
+        );
+        let client = login_client(&mock.base_url()).await;
+
+        let err = login_password(&client, "alice", "w0rdpass", DEFAULT_DEVICE_NAME)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LoginError::Deactivated), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn login_password_reports_an_unreachable_homeserver() {
+        let client = login_client("http://127.0.0.1:1").await;
+
+        let err = login_password(&client, "alice", "w0rdpass", DEFAULT_DEVICE_NAME)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LoginError::Unreachable(_)), "{err:?}");
     }
 }

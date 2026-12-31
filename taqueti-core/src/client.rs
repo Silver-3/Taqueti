@@ -9,7 +9,9 @@ use thiserror::Error;
 /// in the SDK-native SQLite store under `sdk_store_dir`.
 ///
 /// Nothing here talks to the homeserver — login and sync (phases 3–4) drive
-/// the returned client. Store encryption is not enabled yet.
+/// the returned client. Token refreshing is on: when the server issues
+/// refresh tokens, the SDK exchanges them automatically and reports the
+/// rotation through session changes. Store encryption is not enabled yet.
 pub async fn build_client(
     homeserver_url: &str,
     sdk_store_dir: &Path,
@@ -22,6 +24,7 @@ pub async fn build_client(
     let client = Client::builder()
         .homeserver_url(homeserver_url)
         .sqlite_store(sdk_store_dir, None)
+        .handle_refresh_tokens()
         .build()
         .await?;
     Ok(client)

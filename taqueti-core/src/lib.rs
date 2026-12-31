@@ -11,6 +11,7 @@ pub mod db;
 pub mod media_cache;
 pub mod paths;
 pub mod secrets;
+pub mod session;
 pub mod storage;
 
 #[cfg(test)]
