@@ -10,7 +10,7 @@
 
 use matrix_sdk::{Room, room::Receipts, room::edit::EditedContent};
 use ruma::{
-    EventId, TransactionId, UserId,
+    EventId, OwnedTransactionId, TransactionId, UserId,
     api::client::receipt::create_receipt::v3::ReceiptType,
     events::{
         fully_read::FullyReadEventContent,
@@ -37,6 +37,8 @@ pub enum SendError {
     Edit(#[from] matrix_sdk::room::edit::EditError),
     #[error("invalid event ID: {0}")]
     InvalidEventId(String),
+    #[error("{0} is not a failed send")]
+    UnknownEcho(String),
 }
 
 /// What a completed message send produced.
@@ -94,6 +96,48 @@ pub async fn send_text(
     }
 }
 
+/// Retry a failed send under its original transaction ID: the server's
+/// confirmation arrives with the same ID and replaces the echo, so the
+/// timeline shows one message, not two.
+pub async fn retry_send(
+    window: &mut TimelineWindow,
+    room: &Room,
+    echo_event_id: &str,
+) -> Result<SendReceipt, SendError> {
+    let failed = window
+        .failed_echo(echo_event_id)
+        .ok_or_else(|| SendError::UnknownEcho(echo_event_id.to_string()))?;
+    // The same text as typed renders the same message: re-render through
+    // the markdown path rather than reuse the stored HTML.
+    let markdown = MessageContent::from_markdown(&failed.body);
+    let reply_to = failed
+        .reply
+        .as_ref()
+        .map(|(event_id, sender)| ReplyTarget { event_id, sender });
+    let content = build_message_content(&markdown, reply_to)?;
+    let txn_id: OwnedTransactionId = failed.txn_id.as_str().into();
+
+    window.set_echo_state(&failed.txn_id, EchoState::Sending);
+    match room.send(content).with_transaction_id(txn_id).await {
+        Ok(result) => {
+            window.set_echo_state(&failed.txn_id, EchoState::Sent);
+            Ok(SendReceipt {
+                txn_id: failed.txn_id,
+                event_id: result.response.event_id.to_string(),
+            })
+        }
+        Err(error) => {
+            window.set_echo_state(
+                &failed.txn_id,
+                EchoState::Failed {
+                    error: error.to_string(),
+                },
+            );
+            Err(SendError::Sdk(error))
+        }
+    }
+}
+
 /// The event content for composer text: plain or HTML depending on
 /// whether markdown changed anything, plus the reply relation when
 /// replying.
@@ -134,6 +178,8 @@ async fn insert_echo(
     let (sender, sender_name, sender_avatar_url) = echo_sender(room).await;
     let relation = reply_to.map(|target| WindowRelation::Reply {
         target: target.event_id.to_string(),
+        // The echo knows who it replies to; a retry needs both halves.
+        sender: Some(target.sender.to_string()),
     });
     window.append_live(
         WindowEvent {
@@ -371,6 +417,84 @@ mod tests {
             Some(SendState::Failed { error }) => assert!(!error.is_empty()),
             other => panic!("expected a failed echo, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn retry_reposts_a_failed_message_under_the_same_transaction() {
+        let mock = MockHomeserver::start();
+        mock.route_prefix(
+            SEND_PREFIX,
+            403,
+            r#"{"errcode":"M_FORBIDDEN","error":"nope"}"#,
+        );
+        let (_client, room, mut window) = synced_room(&mock).await;
+
+        send_text(&mut window, &room, "hello", None)
+            .await
+            .unwrap_err();
+        let txn = echo_txn_of(&mock);
+
+        // The server recovers: the most recently registered prefix wins.
+        mock.route_prefix(SEND_PREFIX, 200, r#"{"event_id":"$retried"}"#);
+        let receipt = retry_send(&mut window, &room, &echo_id(&txn))
+            .await
+            .unwrap();
+
+        // Both requests carry the same transaction ID, so the server's
+        // copy replaces the one echo.
+        let requests = mock.requests_for(SEND_PREFIX);
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].path.ends_with(&txn), "{}", requests[1].path);
+        assert_eq!(receipt.event_id, "$retried");
+        assert_eq!(echo_display(&window, &txn), Some(SendState::Sent));
+    }
+
+    #[tokio::test]
+    async fn retry_of_a_reply_keeps_the_relation() {
+        let mock = MockHomeserver::start();
+        mock.route_prefix(
+            SEND_PREFIX,
+            403,
+            r#"{"errcode":"M_FORBIDDEN","error":"nope"}"#,
+        );
+        let (_client, room, mut window) = synced_room(&mock).await;
+
+        send_text(
+            &mut window,
+            &room,
+            "reply text",
+            Some(ReplyTarget {
+                event_id: "$target1",
+                sender: "@bob:example.org",
+            }),
+        )
+        .await
+        .unwrap_err();
+        let txn = echo_txn_of(&mock);
+
+        mock.route_prefix(SEND_PREFIX, 200, r#"{"event_id":"$retried2"}"#);
+        retry_send(&mut window, &room, &echo_id(&txn))
+            .await
+            .unwrap();
+
+        let body = json_body(&mock.requests_for(SEND_PREFIX)[1]);
+        assert_eq!(body["body"], "reply text");
+        assert_eq!(
+            body["m.relates_to"]["m.in_reply_to"]["event_id"],
+            "$target1"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_rejects_an_echo_that_is_not_failed() {
+        let mock = MockHomeserver::start();
+        let (_client, room, mut window) = synced_room(&mock).await;
+
+        // No echo lives under that ID at all.
+        let error = retry_send(&mut window, &room, "$not-an-echo")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SendError::UnknownEcho(_)));
     }
 
     #[tokio::test]

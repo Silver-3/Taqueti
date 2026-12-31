@@ -288,14 +288,31 @@ impl TimelineHub {
     ) -> Result<(), String> {
         let selection = self.selected().ok_or("no room is selected")?;
         let room = Self::room(client, &selection.room_id)?;
-        {
+        // The echo lands in the window whether the send succeeds or
+        // fails; emit either way so the UI sees the outcome at once.
+        let outcome = {
             let mut window = selection.window.lock().await;
-            sending::send_text(&mut window, &room, text, reply_to)
-                .await
-                .map_err(|source| source.to_string())?;
-        }
+            sending::send_text(&mut window, &room, text, reply_to).await
+        };
         Self::emit(app, &selection, &room).await;
-        Ok(())
+        outcome.map(|_| ()).map_err(|source| source.to_string())
+    }
+
+    /// Retry a failed send under its original transaction ID.
+    async fn retry_message(
+        &self,
+        app: &tauri::AppHandle,
+        client: &Client,
+        echo_event_id: &str,
+    ) -> Result<(), String> {
+        let selection = self.selected().ok_or("no room is selected")?;
+        let room = Self::room(client, &selection.room_id)?;
+        let outcome = {
+            let mut window = selection.window.lock().await;
+            sending::retry_send(&mut window, &room, echo_event_id).await
+        };
+        Self::emit(app, &selection, &room).await;
+        outcome.map(|_| ()).map_err(|source| source.to_string())
     }
 
     /// End the selection and its observer — sign-out tears the timeline
@@ -610,6 +627,21 @@ pub async fn send_message(
     state
         .timelines
         .send_message(&app, &client, &text, reply_to)
+        .await
+}
+
+/// Retry a failed send under its original transaction ID; the echo
+/// moves back through `Sending` to its outcome.
+#[tauri::command]
+pub async fn retry_message(
+    state: State<'_, ShellState>,
+    app: tauri::AppHandle,
+    echo_event_id: String,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    state
+        .timelines
+        .retry_message(&app, &client, &echo_event_id)
         .await
 }
 

@@ -186,8 +186,12 @@ pub enum WindowContent {
 /// annotates, or redacts.
 #[derive(Debug, Clone)]
 pub enum WindowRelation {
+    /// A reply: what this event quotes. An echo knows the quoted
+    /// sender; a live event carries only the target's ID — the spec's
+    /// `m.in_reply_to` has no sender field.
     Reply {
         target: String,
+        sender: Option<String>,
     },
     /// An edit: the target's content is replaced by `content`.
     Replacement {
@@ -195,14 +199,9 @@ pub enum WindowRelation {
         content: WindowContent,
     },
     /// A reaction: `key` on the target event.
-    Annotation {
-        target: String,
-        key: String,
-    },
+    Annotation { target: String, key: String },
     /// A redaction: the target event is removed from the timeline.
-    Redaction {
-        target: String,
-    },
+    Redaction { target: String },
 }
 
 /// Delivery state of a local echo, tracked until the server confirms (or
@@ -218,6 +217,22 @@ pub enum EchoState {
 /// server's sync copy replaces it.
 pub fn echo_id(txn_id: &str) -> String {
     format!("txn:{txn_id}")
+}
+
+/// What a failed local echo carries, for retrying its send: the
+/// transaction ID to resend under, the message as typed, and the reply
+/// it carried.
+#[derive(Debug, Clone)]
+pub struct FailedEcho {
+    /// The echo's transaction ID — its event ID without the `txn:`
+    /// prefix.
+    pub txn_id: String,
+    /// The message text as typed; a retry renders it through the
+    /// markdown path again.
+    pub body: String,
+    /// The replied-to event's ID and sender, when the message was a
+    /// reply.
+    pub reply: Option<(String, String)>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -379,6 +394,31 @@ impl TimelineWindow {
         if let Some(event) = self.events.iter_mut().find(|event| event.event_id == id) {
             event.echo = Some(state);
         }
+    }
+
+    /// A failed echo by its echo ID, for retrying its send. `None` when
+    /// no failed echo lives under that ID.
+    pub fn failed_echo(&self, echo_event_id: &str) -> Option<FailedEcho> {
+        let event = self.events.iter().find(|event| {
+            event.event_id == echo_event_id && matches!(event.echo, Some(EchoState::Failed { .. }))
+        })?;
+        // Echoes are messages; anything else under an echo ID is not
+        // retryable.
+        let WindowContent::Message { body, .. } = &event.content else {
+            return None;
+        };
+        let txn_id = event.event_id.strip_prefix("txn:")?.to_string();
+        let reply = match &event.relation {
+            Some(WindowRelation::Reply { target, sender }) => sender
+                .as_deref()
+                .map(|sender| (target.clone(), sender.to_string())),
+            _ => None,
+        };
+        Some(FailedEcho {
+            txn_id,
+            body: body.clone(),
+            reply,
+        })
     }
 
     /// The newest real event's ID — echoes are not room events, so they
@@ -784,6 +824,7 @@ fn resolve_room_message(
     let relation = match content.relates_to.as_ref() {
         Some(Relation::Reply(reply)) => Some(WindowRelation::Reply {
             target: reply.in_reply_to.event_id.to_string(),
+            sender: None,
         }),
         Some(Relation::Replacement(replacement)) => {
             // An edit carries the target's new content.
@@ -985,7 +1026,7 @@ fn build_snapshot(
         );
 
         let reply_to = match &event.relation {
-            Some(WindowRelation::Reply { target }) => {
+            Some(WindowRelation::Reply { target, .. }) => {
                 let quoted = by_id.get(target.as_str()).and_then(|&target_index| {
                     (!hidden[target_index]).then_some(&window[target_index])
                 });
@@ -1369,6 +1410,7 @@ mod tests {
                 noon - 2000,
                 WindowRelation::Reply {
                     target: "$1".to_string(),
+                    sender: None,
                 },
             ),
             relation_event(
@@ -1377,6 +1419,7 @@ mod tests {
                 noon - 1000,
                 WindowRelation::Reply {
                     target: "$unloaded".to_string(),
+                    sender: None,
                 },
             ),
         ];
@@ -1422,6 +1465,34 @@ mod tests {
             })
         );
         assert_eq!(snapshot.events[2].send_state, None);
+    }
+
+    #[test]
+    fn failed_echo_extracts_what_a_retry_needs() {
+        let mut window = TimelineWindow::new("!general:example.org");
+        let mut echo = message_event("txn:abc123", "alice", 1000, "hello");
+        echo.echo = Some(EchoState::Failed {
+            error: "network down".to_string(),
+        });
+        echo.relation = Some(WindowRelation::Reply {
+            target: "$1".to_string(),
+            sender: Some("@bob:example.org".to_string()),
+        });
+        window.append_live(echo, None);
+        let mut sending = message_event("txn:going", "alice", 1001, "still going");
+        sending.echo = Some(EchoState::Sending);
+        window.append_live(sending, None);
+
+        let failed = window.failed_echo("txn:abc123").expect("failed echo");
+        assert_eq!(failed.txn_id, "abc123");
+        assert_eq!(failed.body, "hello");
+        assert_eq!(
+            failed.reply,
+            Some(("$1".to_string(), "@bob:example.org".to_string()))
+        );
+        // A sending echo and an unknown ID are not retryable.
+        assert!(window.failed_echo("txn:going").is_none());
+        assert!(window.failed_echo("txn:nope").is_none());
     }
 
     // -- Window merging ------------------------------------------------------------

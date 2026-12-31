@@ -37,6 +37,7 @@ fn main() {
             commands::select_room,
             commands::load_older_messages,
             commands::send_message,
+            commands::retry_message,
             commands::react_to_message,
             commands::edit_message,
             commands::set_typing,
