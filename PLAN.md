@@ -45,7 +45,7 @@
 - [ ] SQLite event/state cache via the SDK's native store
 - [x] Tokens and keys in the OS keyring (`keyring` crate) — never plaintext
 - [ ] Media cache directory with size cap and eviction
-- [ ] Versioned schema migrations for future upgrades
+- [x] Versioned schema migrations for future upgrades
 
 ## Phase 3 — Login & sessions
 
