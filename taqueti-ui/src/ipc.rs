@@ -100,6 +100,112 @@ pub async fn logout() -> Result<(), String> {
     call_no_args("logout").await
 }
 
+/// The room list for the sidebar, in display order.
+pub async fn get_room_list() -> Result<RoomListSnapshot, String> {
+    call_no_args("get_room_list").await
+}
+
+/// The space tree for the sidebar.
+pub async fn get_space_tree() -> Result<Vec<SpaceNode>, String> {
+    call_no_args("get_space_tree").await
+}
+
+/// Room IDs beneath a space at any depth — the room-list filter.
+pub async fn get_space_rooms(space_id: &str) -> Result<Vec<String>, String> {
+    call("get_space_rooms", &json!({ "spaceId": space_id })).await
+}
+
+/// Sync loop state, for the status indicator.
+pub async fn get_sync_status() -> Result<SyncStatus, String> {
+    call_no_args("get_sync_status").await
+}
+
+#[wasm_bindgen]
+unsafe extern "C" {
+    #[wasm_bindgen(js_namespace = ["window", "__TAURI__", "event"], js_name = listen)]
+    fn listen_promise(event: &str, handler: &Closure<dyn FnMut(JsValue)>) -> Promise;
+}
+
+/// Listen for a shell event. The handler is intentionally kept alive for
+/// the app's lifetime: Tauri holds it until `unlisten`, which the app
+/// never calls. The payload arrives as the event object's `payload`.
+pub async fn listen_event<E: DeserializeOwned + 'static>(
+    event: &str,
+    mut callback: impl FnMut(E) + 'static,
+) {
+    let handler = Closure::wrap(Box::new(move |raw: JsValue| {
+        let Ok(payload) = js_sys::Reflect::get(&raw, &JsValue::from_str("payload")) else {
+            return;
+        };
+        if let Ok(value) = from_value::<E>(payload) {
+            callback(value);
+        }
+    }) as Box<dyn FnMut(JsValue)>);
+
+    match JsFuture::from(listen_promise(event, &handler)).await {
+        Ok(_) => handler.forget(),
+        Err(source) => {
+            tracing::warn!(event, error = %js_to_string(&source), "event listener registration failed");
+        }
+    }
+}
+
+/// One room in the sidebar's room list, resolved for display. Mirrors
+/// `taqueti_core::room_list::RoomListItem`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RoomListItem {
+    pub room_id: String,
+    pub name: String,
+    pub avatar_url: Option<String>,
+    pub topic: Option<String>,
+    pub member_count: u64,
+    pub is_encrypted: bool,
+    pub is_dm: bool,
+    pub is_favourite: bool,
+    pub is_low_priority: bool,
+    pub is_invite: bool,
+    pub is_public: bool,
+    pub mention_count: u64,
+    pub notification_count: u64,
+    pub unread_count: u64,
+    pub is_marked_unread: bool,
+    pub latest_event_ts: Option<u64>,
+}
+
+/// The room list in display order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct RoomListSnapshot {
+    pub rooms: Vec<RoomListItem>,
+}
+
+/// A space in the sidebar's space tree. Mirrors
+/// `taqueti_core::spaces::SpaceNode`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SpaceNode {
+    pub space_id: String,
+    pub name: String,
+    pub avatar_url: Option<String>,
+    pub children: Vec<SpaceNode>,
+}
+
+/// Sync loop state. Mirrors `taqueti_core::sync::SyncStatus`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct SyncStatus {
+    pub running: bool,
+    pub mode: Option<SyncMode>,
+    pub reconnecting: bool,
+    pub attempt: u32,
+    pub last_error: Option<String>,
+}
+
+/// Which sync protocol the shell settled on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncMode {
+    SlidingSync,
+    SyncV2,
+}
+
 /// A resolved homeserver and the login flows it offers.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct HomeserverInfo {

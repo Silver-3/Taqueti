@@ -1,0 +1,487 @@
+//! The left panel — element-web's `LeftPanel` at phase 4's scope: the
+//! account switcher, a filter bar, the space tree (spaces as folders) and
+//! the room list. Room selection only highlights here; the timeline is
+//! phase 5.
+
+use std::time::UNIX_EPOCH;
+
+use dioxus::prelude::*;
+
+use crate::ipc::{self, RoomListItem, SessionDevice, SessionInfo, SpaceNode};
+use crate::store::AppData;
+
+#[component]
+pub fn Sidebar(
+    session: SessionInfo,
+    on_signed_out: Callback,
+    on_open_sessions: Callback,
+) -> Element {
+    let data = use_context::<AppData>();
+    let mut menu_open = use_signal(|| false);
+    let mut confirm_logout = use_signal(|| false);
+    let mut busy = use_signal(|| false);
+    let mut error = use_signal(|| None::<String>);
+    let expanded_spaces = use_signal(Vec::<String>::new);
+
+    // Signals are Copy; pull the handles the closures need out of the
+    // store (AppData clones are cheap bags of signal handles). The clones
+    // happen in the closure bodies: an `async move` block would move the
+    // capture itself, which an FnMut closure forbids.
+    let mount_data = data.clone();
+    let select_data = data.clone();
+    let logout_data = data.clone();
+    let mut filter = data.filter;
+    let mut selected_room = data.selected_room;
+
+    // Load rooms, spaces and the sync state on mount; the shell's events
+    // (wired in `App`) keep them current afterwards.
+    use_effect(move || {
+        let mut data = mount_data.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            data.reload().await;
+            data.load_sync_status().await;
+        });
+    });
+
+    let rooms = data.rooms.read().clone();
+    let space_tree = data.space_tree.read().clone();
+    let selected_space_signal = data.selected_space;
+    let selected_space = selected_space_signal.read().clone();
+    let space_rooms = data.space_rooms.read().clone();
+    let selected_room_now = selected_room.read().clone();
+    let filter_value = filter.read().to_string();
+    let filter_lower = filter_value.to_lowercase();
+    let menu_open_now = *menu_open.read();
+    let confirm_logout_now = *confirm_logout.read();
+    let busy_now = *busy.read();
+    let error_now = error.read().clone();
+
+    // The visible slice of the room list: the selected space's rooms,
+    // then the name filter.
+    let visible: Vec<RoomListItem> = rooms
+        .iter()
+        .filter(|room| space_rooms.is_empty() || space_rooms.contains(&room.room_id))
+        .filter(|room| filter_lower.is_empty() || room.name.to_lowercase().contains(&filter_lower))
+        .cloned()
+        .collect();
+
+    let on_select_space = Callback::new(move |space_id: Option<String>| {
+        let mut data = select_data.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            data.select_space(space_id).await;
+        });
+    });
+    let on_select_room = Callback::new(move |room_id: String| {
+        selected_room.set(Some(room_id));
+    });
+
+    // Rows with their selection flag precomputed: rsx bodies don't allow
+    // `let` bindings, and the row's click closure needs an owned room ID.
+    let visible_rows: Vec<(String, RoomListItem, bool)> = visible
+        .iter()
+        .map(|room| {
+            (
+                room.room_id.clone(),
+                room.clone(),
+                selected_room_now.as_deref() == Some(room.room_id.as_str()),
+            )
+        })
+        .collect();
+
+    let empty_text = if !filter_lower.is_empty() {
+        format!("No rooms match \"{filter_value}\"")
+    } else if selected_space.is_some() {
+        "No rooms in this space".to_string()
+    } else {
+        "No rooms yet".to_string()
+    };
+
+    rsx! {
+        aside { class: "sidebar",
+            div { class: "account",
+                button {
+                    class: "account-main",
+                    onclick: move |_| {
+                        menu_open.toggle();
+                        confirm_logout.set(false);
+                    },
+                    div { class: "avatar", "{initials(&session.user_id)}" }
+                    div { class: "account-text",
+                        span { class: "account-user", "{session.user_id}" }
+                        span { class: "account-server", "{session.homeserver_url}" }
+                    }
+                    span { class: "caret", "▾" }
+                }
+                if menu_open_now {
+                    div { class: "menu",
+                        button {
+                            class: "menu-item",
+                            onclick: move |_| {
+                                menu_open.set(false);
+                                on_open_sessions.call(());
+                            },
+                            "Sessions & devices"
+                        }
+                        if confirm_logout_now {
+                            p { class: "menu-note",
+                                "Sign out of Taqueti? This device's local data will be wiped."
+                            }
+                            button {
+                                class: "menu-item danger",
+                                disabled: busy_now,
+                                onclick: move |_| {
+                                    if *busy.read() {
+                                        return;
+                                    }
+                                    busy.set(true);
+                                    error.set(None);
+                                    let mut data = logout_data.clone();
+                                    wasm_bindgen_futures::spawn_local(async move {
+                                        match ipc::logout().await {
+                                            // The shell wiped everything; the app
+                                            // goes back to the login screen.
+                                            Ok(()) => {
+                                                data.reset();
+                                                on_signed_out.call(());
+                                            }
+                                            Err(message) => {
+                                                error.set(Some(message));
+                                                busy.set(false);
+                                            }
+                                        }
+                                    });
+                                },
+                                if busy_now { "Signing out…" } else { "Sign out" }
+                            }
+                            button {
+                                class: "menu-item",
+                                onclick: move |_| confirm_logout.set(false),
+                                "Cancel"
+                            }
+                        } else {
+                            button {
+                                class: "menu-item danger",
+                                onclick: move |_| confirm_logout.set(true),
+                                "Sign out of Taqueti"
+                            }
+                        }
+                        if let Some(message) = &error_now {
+                            p { class: "error menu-note", "{message}" }
+                        }
+                    }
+                }
+            }
+
+            div { class: "filter-bar",
+                input {
+                    class: "text",
+                    r#type: "text",
+                    placeholder: "Search rooms",
+                    value: "{filter_value}",
+                    oninput: move |evt| filter.set(evt.data.value()),
+                }
+                // The real create/join flows arrive in phase 8.
+                button {
+                    class: "add-room",
+                    disabled: true,
+                    title: "Room creation arrives in a later phase",
+                    "+",
+                }
+            }
+
+            nav { class: "spaces",
+                button {
+                    class: if selected_space.is_none() { "space-row selected" } else { "space-row" },
+                    onclick: move |_| on_select_space.call(None),
+                    "Home"
+                }
+                for node in space_tree {
+                    SpaceBranch {
+                        key: "{node.space_id}",
+                        node,
+                        depth: 0,
+                        expanded: expanded_spaces,
+                        selected_space: selected_space_signal,
+                        on_select: on_select_space.clone(),
+                    }
+                }
+            }
+
+            div { class: "room-list",
+                if visible.is_empty() {
+                    p { class: "muted empty", "{empty_text}" }
+                }
+                for (room_id, room, is_selected) in visible_rows {
+                    RoomRow {
+                        key: "{room_id}",
+                        room,
+                        is_selected,
+                        on_select: on_select_room.clone(),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One room row in the list.
+#[component]
+fn RoomRow(room: RoomListItem, is_selected: bool, on_select: Callback<String>) -> Element {
+    let room_id = room.room_id.clone();
+    rsx! {
+        button {
+            class: if is_selected { "room-row selected" } else { "room-row" },
+            onclick: move |_| on_select.call(room_id.clone()),
+            div { class: "avatar small", "{initials(&room.name)}" }
+            div { class: "room-main",
+                span { class: "room-name", "{room.name}" }
+                if room.is_invite {
+                    span { class: "badge", "invite" }
+                }
+            }
+            div { class: "room-badges",
+                if room.is_encrypted {
+                    span { class: "badge enc", title: "Encrypted", "🔒" }
+                }
+                if room.mention_count > 0 {
+                    span { class: "badge mention", "{room.mention_count}" }
+                } else if room.notification_count > 0 {
+                    span { class: "badge", "{room.notification_count}" }
+                }
+            }
+        }
+    }
+}
+
+/// One space node and its sub-spaces, rendered recursively; clicking the
+/// name filters the room list, the caret expands or collapses children.
+#[component]
+fn SpaceBranch(
+    node: SpaceNode,
+    depth: u32,
+    expanded: Signal<Vec<String>>,
+    selected_space: Signal<Option<String>>,
+    on_select: Callback<Option<String>>,
+) -> Element {
+    let space_id = node.space_id.clone();
+    let is_open = expanded.read().contains(&space_id);
+    let is_selected = selected_space.read().as_deref() == Some(space_id.as_str());
+    let indent = format!("padding-left: {:.2}rem", 0.5 + f64::from(depth) * 0.75);
+    // The name-click closure owns a copy; children get the original.
+    let select_own = on_select.clone();
+    // The caret and the name each need their own owned copy of the ID.
+    let toggle_id = space_id.clone();
+
+    rsx! {
+        div { class: "space-branch",
+            div {
+                class: if is_selected { "space-row selected" } else { "space-row" },
+                style: "{indent}",
+                if node.children.is_empty() {
+                    span { class: "disclosure blank", "·" }
+                } else {
+                    button {
+                        class: "disclosure",
+                        onclick: move |_| {
+                            let mut ids = expanded.write();
+                            if let Some(position) = ids.iter().position(|id| id == &toggle_id) {
+                                ids.remove(position);
+                            } else {
+                                ids.push(toggle_id.clone());
+                            }
+                        },
+                        if is_open { "▾" } else { "▸" }
+                    }
+                }
+                button {
+                    class: "space-name",
+                    onclick: move |_| select_own.call(Some(space_id.clone())),
+                    "{node.name}"
+                }
+            }
+            if is_open {
+                for child in &node.children {
+                    SpaceBranch {
+                        key: "{child.space_id}",
+                        node: child.clone(),
+                        depth: depth + 1,
+                        expanded,
+                        selected_space,
+                        on_select: on_select.clone(),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The session/device management dialog, opened from the account menu.
+#[component]
+pub fn SessionsDialog(on_close: Callback) -> Element {
+    let devices = use_signal(Vec::<SessionDevice>::new);
+    let devices_error = use_signal(|| None::<String>);
+    // The device whose sign-out is being confirmed, if any.
+    let mut confirming = use_signal(|| None::<String>);
+    let mut confirm_password = use_signal(String::new);
+    let mut busy = use_signal(|| false);
+    let mut error = use_signal(|| None::<String>);
+
+    use_effect(move || {
+        wasm_bindgen_futures::spawn_local(load_devices(devices, devices_error));
+    });
+
+    let devices_now = devices.read().cloned();
+    let devices_error_now = devices_error.read().cloned();
+    let confirming_now = confirming.read().cloned();
+    let confirm_password_value = confirm_password.read().to_string();
+    let busy_now = *busy.read();
+    let error_now = error.read().clone();
+
+    rsx! {
+        div {
+            class: "overlay",
+            onclick: move |_| on_close.call(()),
+            div {
+                class: "dialog",
+                onclick: move |evt| evt.stop_propagation(),
+                h2 { "Sessions & devices" }
+                if let Some(message) = &devices_error_now {
+                    p { class: "error", "{message}" }
+                }
+                if devices_now.is_empty() && devices_error_now.is_none() {
+                    p { class: "muted", "Loading sessions…" }
+                }
+                for device in devices_now {
+                    div { key: "{device.device_id}", class: "device",
+                        div { class: "device-main",
+                            span { class: "device-name",
+                                {
+                                    device.display_name.clone()
+                                        .unwrap_or(device.device_id.clone())
+                                }
+                            }
+                            if device.is_current {
+                                span { class: "badge", "This device" }
+                            }
+                        }
+                        span { class: "device-meta", "{last_seen_text(&device)}" }
+                        if !device.is_current {
+                            button {
+                                class: "link danger",
+                                onclick: move |_| {
+                                    let device_id = device.device_id.clone();
+                                    confirming.set(Some(device_id));
+                                    confirm_password.set(String::new());
+                                    error.set(None);
+                                },
+                                "Sign out"
+                            }
+                        }
+                    }
+                }
+
+                if let Some(device_id) = &confirming_now {
+                    div { class: "confirm",
+                        p { "Sign out of {device_id}? Enter your password to confirm." }
+                        input {
+                            class: "text",
+                            r#type: "password",
+                            placeholder: "Your password",
+                            value: "{confirm_password_value}",
+                            oninput: move |evt| confirm_password.set(evt.data.value()),
+                        }
+                        button {
+                            class: "danger",
+                            disabled: busy_now,
+                            onclick: move |_| {
+                                if *busy.read() {
+                                    return;
+                                }
+                                let Some(device_id) = confirming.read().cloned() else {
+                                    return;
+                                };
+                                let password = confirm_password.read().to_string();
+                                busy.set(true);
+                                error.set(None);
+                                wasm_bindgen_futures::spawn_local(async move {
+                                    match ipc::delete_devices(&password, &[device_id]).await {
+                                        Ok(()) => {
+                                            confirming.set(None);
+                                            load_devices(devices, devices_error).await;
+                                        }
+                                        Err(message) => error.set(Some(message)),
+                                    }
+                                    busy.set(false);
+                                });
+                            },
+                            if busy_now { "Signing out…" } else { "Sign out" }
+                        }
+                        button {
+                            class: "link",
+                            onclick: move |_| confirming.set(None),
+                            "Cancel"
+                        }
+                    }
+                }
+
+                if let Some(message) = &error_now {
+                    p { class: "error", "{message}" }
+                }
+                button {
+                    class: "link",
+                    onclick: move |_| on_close.call(()),
+                    "Close"
+                }
+            }
+        }
+    }
+}
+
+/// (Re)load the session list from the shell.
+async fn load_devices(mut devices: Signal<Vec<SessionDevice>>, mut error: Signal<Option<String>>) {
+    match ipc::list_devices().await {
+        Ok(list) => {
+            devices.set(list);
+            error.set(None);
+        }
+        Err(message) => error.set(Some(message)),
+    }
+}
+
+/// Avatar initials for a name (image avatars arrive with the mxc media
+/// pipeline in phase 6): up to two words' first letters.
+fn initials(name: &str) -> String {
+    let mut initials = String::new();
+    for word in name.split_whitespace() {
+        if let Some(first) = word.chars().next() {
+            initials.extend(first.to_uppercase());
+            if initials.chars().count() >= 2 {
+                break;
+            }
+        }
+    }
+    if initials.is_empty() {
+        initials.push('#');
+    }
+    initials
+}
+
+/// How long ago the session was last active, in the words the server's
+/// data allows.
+fn last_seen_text(device: &SessionDevice) -> String {
+    let when = match device
+        .last_seen_ts
+        .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+    {
+        Some(age) if age.as_secs() < 60 => "just now".to_string(),
+        Some(age) if age.as_secs() < 3_600 => format!("{} min ago", age.as_secs() / 60),
+        Some(age) if age.as_secs() < 86_400 => format!("{} h ago", age.as_secs() / 3_600),
+        Some(age) => format!("{} d ago", age.as_secs() / 86_400),
+        // No timestamp — or the server's clock runs ahead of ours.
+        None => "at an unknown time".to_string(),
+    };
+    match &device.last_seen_ip {
+        Some(ip) => format!("Last active {when} from {ip}"),
+        None => format!("Last active {when}"),
+    }
+}

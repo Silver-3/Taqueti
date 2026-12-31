@@ -1,5 +1,6 @@
 mod app;
 mod ipc;
+mod store;
 mod views;
 
 use app::App;

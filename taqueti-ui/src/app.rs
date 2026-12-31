@@ -2,12 +2,13 @@
 
 use dioxus::prelude::*;
 
-use crate::ipc::SessionInfo;
+use crate::ipc::{self, RoomListSnapshot, SessionInfo, SyncStatus};
+use crate::store::AppData;
 use crate::views::login::LoginView;
 use crate::views::sessions::SignedInView;
 
 /// What the shell shows: bootstrapping, the login screen, or the
-/// signed-in view (phase 3's stand-in for the full app).
+/// signed-in app.
 #[derive(Clone)]
 enum Screen {
     Loading,
@@ -17,6 +18,35 @@ enum Screen {
 
 pub fn App() -> Element {
     let mut screen = use_signal(|| Screen::Loading);
+    let data = use_context_provider(AppData::default);
+
+    // Copies for the closures below; AppData is a bag of Copy signals.
+    let events_data = data.clone();
+    let mut login_data = data.clone();
+
+    // Keep the sidebar's data current while the shell syncs. The
+    // listeners live for the app's lifetime.
+    use_effect(move || {
+        let mut data = events_data.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let mut rooms_data = data.clone();
+            ipc::listen_event("room-list-update", move |snapshot: RoomListSnapshot| {
+                // FnMut: mutate the captured store, never move out of the
+                // event payload.
+                rooms_data.rooms.set(snapshot.rooms.clone());
+                let rooms_data = rooms_data.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let mut data = rooms_data;
+                    data.reload_spaces().await;
+                });
+            })
+            .await;
+            ipc::listen_event("sync-status", move |status: SyncStatus| {
+                data.sync_status.set(status);
+            })
+            .await;
+        });
+    });
 
     // Startup: a stored session means the signed-in view; anything else
     // (no session, or a shell that cannot be asked) lands on the login
@@ -33,29 +63,31 @@ pub fn App() -> Element {
 
     rsx! {
         link { rel: "stylesheet", href: asset!("/assets/styles.css") }
-        main {
-            class: "shell",
-            h1 { "Taqueti" }
-            {
-                match screen.read().cloned() {
-                    Screen::Loading => rsx! {
-                        p { class: "muted", "Checking for a stored session…" }
-                    },
-                    Screen::Login => rsx! {
-                        LoginView {
-                            on_signed_in: Callback::new(move |session: SessionInfo| {
-                                screen.set(Screen::SignedIn(session))
-                            }),
-                        }
-                    },
-                    Screen::SignedIn(session) => rsx! {
-                        SignedInView {
-                            session,
-                            on_signed_out: Callback::new(move |_| screen.set(Screen::Login)),
-                        }
-                    },
+        match screen.read().cloned() {
+            Screen::Loading => rsx! {
+                main { class: "shell",
+                    h1 { "Taqueti" }
+                    p { class: "muted", "Checking for a stored session…" }
                 }
-            }
+            },
+            Screen::Login => rsx! {
+                main { class: "shell",
+                    h1 { "Taqueti" }
+                    LoginView {
+                        on_signed_in: Callback::new(move |session: SessionInfo| {
+                            // A fresh session starts from a clean slate.
+                            login_data.reset();
+                            screen.set(Screen::SignedIn(session))
+                        }),
+                    }
+                }
+            },
+            Screen::SignedIn(session) => rsx! {
+                SignedInView {
+                    session,
+                    on_signed_out: Callback::new(move |_| screen.set(Screen::Login)),
+                }
+            },
         }
     }
 }
