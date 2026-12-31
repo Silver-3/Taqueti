@@ -16,8 +16,10 @@ flows it offers, then sign in with a password or the server's SSO provider
 tokens live in the OS keyring, never in plaintext. The signed-in view lists
 every device you are signed in on with last-seen info, signs out individual
 sessions (password-confirmed, as the homeserver requires), and signs out of
-Taqueti itself, wiping local data. Sync, rooms, and messaging arrive in
-Phase 4+.
+Taqueti itself, wiping local data. After sign-in the app syncs (sliding
+sync where the homeserver supports it, sync v2 otherwise) and shows the
+room list: invites, favourites, DMs, spaces as folders, unread and mention
+counts. Messaging arrives in Phase 5.
 
 ## Workspace
 

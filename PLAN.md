@@ -1,6 +1,6 @@
 # Taqueti — Development Plan
 
-> **Status:** Phases 0–3 complete (2026-12-31) — stack decided in `docs/architecture.md`, scaffolding built and smoke-tested (workspace, Tauri shell, Dioxus UI, CI), config/storage/secrets implemented in `taqueti-core` (§4.1), login & sessions end-to-end (§4.2). Next: Phase 4. Don't redo Phase 0–3 work.
+> **Status:** Phases 0–4 complete (2027-01-01) — stack decided in `docs/architecture.md`, scaffolding built and smoke-tested (workspace, Tauri shell, Dioxus UI, CI), config/storage/secrets implemented in `taqueti-core` (§4.1), login & sessions end-to-end (§4.2), sync + room list + left panel (§4.3). Next: Phase 5. Don't redo Phase 0–4 work.
 
 > **Goal:** re-create [element-web](https://github.com/element-hq/element-web) as a desktop Matrix client written in Rust.
 >
@@ -62,13 +62,15 @@
 
 ## Phase 4 — Sync & room list
 
-- [ ] Bootstrap `SyncService`: initial sync, incremental sync, reconnect with backoff
-- [ ] Implement sync version strategy (decided in Phase 0: sliding sync MSC4186 primary via `VersionBuilder::Discover`, sync v2 fallback — `docs/architecture.md` §3.1)
-- [ ] Room list model: recency, unread/mention/notification counts, tags (favourite, low-priority), DM markers
-- [ ] Space tree in the sidebar (spaces as folders) with per-space room filtering
-- [ ] Room summary: name, avatar, topic, member count, encryption badge
-- [ ] Left panel UI: account switcher, room list, add-room button, filter bar
-- [ ] Reference: `LeftPanel.tsx`, `HomePage.tsx`
+- [x] Bootstrap `SyncService`: initial sync, incremental sync, reconnect with backoff
+- [x] Implement sync version strategy (decided in Phase 0: sliding sync MSC4186 primary via `VersionBuilder::Discover`, sync v2 fallback — `docs/architecture.md` §3.1)
+- [x] Room list model: recency, unread/mention/notification counts, tags (favourite, low-priority), DM markers
+- [x] Space tree in the sidebar (spaces as folders) with per-space room filtering
+- [x] Room summary: name, avatar, topic, member count, encryption badge
+- [x] Left panel UI: account switcher, room list, add-room button, filter bar
+- [x] Reference: `LeftPanel.tsx`, `HomePage.tsx`
+
+> Phase 4 testing note: sync (both modes, reconnect, fatal auth, session reset), room list and space tree are unit-tested against a mock homeserver; the shell's sync wiring (events, drain task) and the left panel UI have no headless test yet — smoke-test them with `cargo tauri dev` against a real homeserver. Sliding-sync behaviour against a real MSC4186 server is unverified until then.
 
 ## Phase 5 — Timeline & messaging 🎯 *Milestone 1: usable chat*
 
