@@ -1,0 +1,61 @@
+# AGENTS.md
+
+Instructions for AI coding agents working on Taqueti.
+
+## Start here
+
+Read this file first. New work starts fresh from here — don't redo existing work.
+Use the routing table to pull in the right `docs/` file before touching an area.
+
+## Routing table
+
+| Area | Read first |
+| --- | --- |
+| Roadmap, phases, milestones | `PLAN.md` |
+| User-facing features and setup | `README.md` |
+| Architecture and stack decisions | `docs/architecture.md` (planned — Phase 0 of PLAN.md) |
+| How Element does X (parity reference) | `reference/` — element-web clone, git-ignored |
+
+New reference material goes in `docs/`, not in this file. Add a row here when a new `docs/` file matters for an area.
+
+## Workflow
+
+- Commit after every change. One fix/feature → build, test, commit → next.
+- Multiple tasks: do the first, commit, then the second.
+- Never batch unrelated changes; never leave a finished change uncommitted.
+- Each commit leaves the tree buildable with green tests.
+
+## Build & test
+
+- Zero warnings: `cargo build` and `cargo build --release` must stay warning-free.
+- Run `cargo test` before finishing any change and keep it green.
+- Add unit tests for new logic.
+- Live smoke tests: `cargo test -- --ignored --nocapture`.
+
+## Docs
+
+- Keep the docs current when you change behavior, add endpoints, or make decisions future agents would need to know — this file for the core rules, the relevant `docs/` file for the detail — and auto-commit those doc updates as part of the change.
+- Keep AGENTS.md thin: new reference material goes in `docs/`, not here.
+- Keep `README.md` current — it's the user-facing face (features, setup). Update it in the same commit whenever user-visible behavior changes.
+
+## Commits
+
+Gitmoji style: `<emoji> [scope?][:?] <brief message>` + optional short body.
+Emoji + imperative mood, under ~60 chars. Priority when several apply: 💥 breaking > ✨ features > 🐛 fixes > ♻️ refactors.
+Add a `Co-Authored-By: Qwen4` trailer (no email) for AI-assisted changes.
+Full list: https://gitmoji.dev/api/gitmojis
+
+## Reading & delegation
+
+- Delegate big reads to subagents. Read a file directly only for small sections or when you need verbatim text for an edit.
+- Whole files, multi-file surveys, and exploration go to subagents: `summarise` to read/report, `locate` to find definitions/usages, `inspect` for shell diagnostics.
+- Launch independent reads in parallel, ~3 at a time.
+- Confirm images visually — you have vision.
+
+## Comments
+
+Comments explain why, not what or when. Code reads as if it was written that way from the start: no history ("ported from v1", "used to", "no longer", "formerly"), no decision logs or dates ("(decided 2026-12-24)"), no version lineage ("v1's X", "like v1").
+
+- Drop comments that paraphrase the code they sit on; keep the ones that capture non-obvious constraints — site markup quirks, protocol details, placeholder traps, warnings about what breaks if a choice changes.
+- Config section markers (`# -- search`) are fine for grouping fields; version tags on them (`(v1 SEARCH)`) are not.
+- When historical framing wraps useful information, rewrite the comment to state the current behaviour only — never lose the useful part with it.
