@@ -33,7 +33,9 @@ pub fn SignedInView(session: SessionInfo, on_signed_out: Callback) -> Element {
                     p { class: "banner error", "{message}" }
                 }
                 if has_room {
-                    TimelineView {}
+                    TimelineView {
+                        own_user: session.user_id.clone(),
+                    }
                 } else {
                     div { class: "welcome",
                         h1 { "Taqueti" }

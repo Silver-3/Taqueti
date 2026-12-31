@@ -15,6 +15,7 @@ use taqueti_core::{
     auth::{self, DEFAULT_DEVICE_NAME},
     client::build_client,
     devices::{self, SessionDevice},
+    markdown::MessageContent,
     matrix_sdk::{Client, Room, ruma, sync::RoomUpdate},
     paths::Paths,
     room_list,
@@ -687,6 +688,14 @@ pub async fn set_typing(state: State<'_, ShellState>, typing: bool) -> Result<()
     sending::set_typing(&room, typing)
         .await
         .map_err(|source| source.to_string())
+}
+
+/// Render composer text the way it will send: the markdown HTML, or the
+/// text itself when it carries no markup. The composer's preview shows
+/// exactly this.
+#[tauri::command]
+pub async fn render_markdown(text: String) -> Result<MessageContent, String> {
+    Ok(MessageContent::from_markdown(&text))
 }
 
 /// Move the selected room's fully-read marker to its newest event —

@@ -713,10 +713,207 @@ button.danger {
 .jump-latest {
   background: #4f6ef7;
   border-radius: 999px;
-  bottom: 2.2rem;
+  bottom: 7rem;
   color: #fff;
   left: 50%;
   padding: 0.4rem 0.9rem;
   position: absolute;
   transform: translateX(-50%);
+}
+/* -- composer */
+
+.composer {
+  border-top: 1px solid #262833;
+  padding: 0.5rem 1rem 0.75rem;
+  position: relative;
+}
+
+.composer-banner {
+  align-items: center;
+  background: #1e2028;
+  border-left: 3px solid #4f6ef7;
+  border-radius: 4px;
+  display: flex;
+  gap: 0.5rem;
+  justify-content: space-between;
+  margin-bottom: 0.4rem;
+  padding: 0.25rem 0.6rem;
+}
+
+.composer-banner.editing {
+  border-left-color: #e0af68;
+}
+
+.composer-banner-text {
+  color: #8a8a94;
+  font-size: 0.85rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-banner-close {
+  background: none;
+  color: #8a8a94;
+  flex-shrink: 0;
+  padding: 0 0.3rem;
+}
+
+.composer-input {
+  background: #16171d;
+  border: 1px solid #34363f;
+  border-radius: 8px;
+  color: inherit;
+  font: inherit;
+  min-height: 2.4rem;
+  padding: 0.5rem 0.65rem;
+  resize: none;
+  width: 100%;
+}
+
+.composer-input:focus {
+  border-color: #4f6ef7;
+  outline: none;
+}
+
+.composer-preview {
+  background: #16171d;
+  border: 1px solid #34363f;
+  border-radius: 8px;
+  min-height: 2.4rem;
+  padding: 0.5rem 0.65rem;
+}
+
+.composer-actions {
+  align-items: center;
+  display: flex;
+  gap: 0.4rem;
+  justify-content: flex-end;
+  margin-top: 0.4rem;
+}
+
+.composer-button {
+  background: #262833;
+  border-radius: 6px;
+  padding: 0.3rem 0.6rem;
+}
+
+.composer-button.active {
+  background: #34363f;
+}
+
+.composer-button.send {
+  background: #4f6ef7;
+  color: #fff;
+}
+
+.composer-button.send:disabled {
+  background: #262833;
+  color: #8a8a94;
+}
+
+.composer-error {
+  color: #e5484d;
+  font-size: 0.8rem;
+  margin-right: auto;
+}
+
+.emoji-suggestions {
+  background: #1b1c23;
+  border: 1px solid #34363f;
+  border-radius: 8px;
+  bottom: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem;
+  left: 1rem;
+  margin-bottom: 0.3rem;
+  max-width: 24rem;
+  padding: 0.4rem;
+  position: absolute;
+}
+
+.emoji-option {
+  align-items: center;
+  background: none;
+  border-radius: 6px;
+  display: flex;
+  gap: 0.4rem;
+  padding: 0.2rem 0.5rem;
+}
+
+.emoji-option.selected {
+  background: #34363f;
+}
+
+.emoji-name {
+  color: #8a8a94;
+  font-size: 0.8rem;
+}
+
+/* -- row actions */
+
+.event-row {
+  position: relative;
+}
+
+.event-actions {
+  background: #1b1c23;
+  border: 1px solid #34363f;
+  border-radius: 6px;
+  display: flex;
+  gap: 0.1rem;
+  opacity: 0;
+  padding: 0.1rem;
+  position: absolute;
+  right: 0;
+  top: 0;
+}
+
+.event-row:hover .event-actions {
+  opacity: 1;
+}
+
+.event-action {
+  background: none;
+  border-radius: 4px;
+  padding: 0.1rem 0.3rem;
+}
+
+.event-action:hover {
+  background: #34363f;
+}
+
+.reaction-picker {
+  background: #1b1c23;
+  border: 1px solid #34363f;
+  border-radius: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem;
+  max-width: 18rem;
+  padding: 0.4rem;
+  position: absolute;
+  right: 0;
+  top: 1.4rem;
+  z-index: 5;
+}
+
+.reaction-option {
+  background: none;
+  border-radius: 6px;
+  font-size: 1.1rem;
+  padding: 0.15rem 0.35rem;
+}
+
+.reaction-option:hover {
+  background: #34363f;
+}
+
+.retry-button {
+  background: none;
+  color: #e5484d;
+  font-size: 0.75rem;
+  margin-left: 0.4rem;
+  text-decoration: underline;
 }

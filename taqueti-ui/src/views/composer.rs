@@ -1,0 +1,582 @@
+//! The message composer: draft text with markdown, reply and edit
+//! banners, emoji autocomplete, a markdown preview, and the typing
+//! notice. Drafts persist per room in localStorage.
+
+use dioxus::html::{Key, Modifiers};
+use dioxus::prelude::*;
+use wasm_bindgen::JsCast;
+
+use crate::html::render_message_html;
+use crate::ipc::{self, MessageContent};
+use crate::store::AppData;
+use crate::views::timeline::quote_snippet;
+
+/// How long the composer's text stays "typing" before the notice is
+/// re-sent while the user keeps typing; the homeserver expires notices
+/// after a few seconds either way.
+const TYPING_RESEND_MS: f64 = 5_000.0;
+/// localStorage key prefix for per-room drafts.
+const DRAFT_KEY_PREFIX: &str = "taqueti-draft:";
+/// How many autocomplete suggestions to show.
+const MAX_SUGGESTIONS: usize = 8;
+
+/// The emoji the `:name:` autocomplete offers — a curated set of the
+/// shortcodes people type most; element-web ships the full Unicode
+/// dataset here.
+const EMOJI: [(&str, &str); 60] = [
+    ("grinning", "😀"),
+    ("smiley", "😃"),
+    ("smile", "😄"),
+    ("grin", "😁"),
+    ("joy", "😂"),
+    ("blush", "😊"),
+    ("wink", "😉"),
+    ("heart_eyes", "😍"),
+    ("thinking", "🤔"),
+    ("neutral", "😐"),
+    ("unamused", "😒"),
+    ("roll_eyes", "🙄"),
+    ("smirk", "😏"),
+    ("relieved", "😌"),
+    ("sweat_smile", "😅"),
+    ("weary", "😩"),
+    ("cry", "😢"),
+    ("sob", "😭"),
+    ("scream", "😱"),
+    ("flushed", "😳"),
+    ("star_struck", "🤩"),
+    ("fire", "🔥"),
+    ("thumbsup", "👍"),
+    ("thumbsdown", "👎"),
+    ("ok_hand", "👌"),
+    ("pray", "🙏"),
+    ("wave", "👋"),
+    ("clap", "👏"),
+    ("eyes", "👀"),
+    ("brain", "🧠"),
+    ("muscle", "💪"),
+    ("handshake", "🤝"),
+    ("heart", "❤️"),
+    ("broken_heart", "💔"),
+    ("sparkling_heart", "💖"),
+    ("star", "⭐"),
+    ("sparkles", "✨"),
+    ("zap", "⚡"),
+    ("rainbow", "🌈"),
+    ("sunny", "☀️"),
+    ("moon", "🌙"),
+    ("coffee", "☕"),
+    ("beer", "🍺"),
+    ("pizza", "🍕"),
+    ("taco", "🌮"),
+    ("cake", "🍰"),
+    ("birthday", "🎂"),
+    ("tada", "🎉"),
+    ("gift", "🎁"),
+    ("rocket", "🚀"),
+    ("bug", "🐛"),
+    ("robot", "🤖"),
+    ("alien", "👽"),
+    ("check_mark_button", "✅"),
+    ("cross_mark", "❌"),
+    ("warning", "⚠️"),
+    ("question", "❓"),
+    ("exclamation", "❗"),
+    ("lock", "🔒"),
+    ("dog", "🐶"),
+];
+
+/// The quick reactions the timeline's react button offers: the first
+/// entries of the autocomplete set.
+pub(crate) fn quick_reactions() -> &'static [(&'static str, &'static str)] {
+    &EMOJI[..12]
+}
+
+#[component]
+pub fn ComposerView() -> Element {
+    let mut data = use_context::<AppData>();
+
+    // The `:word:` being typed at the cursor, and which suggestion it
+    // highlights.
+    let mut emoji_query = use_signal(|| None::<String>);
+    let mut emoji_selected = use_signal(|| 0usize);
+    // Markdown preview state.
+    let mut preview_on = use_signal(|| false);
+    let preview_html = use_signal(|| None::<String>);
+    // The draft as it was before entering edit mode, to restore on
+    // cancel.
+    let mut pre_edit_draft = use_signal(|| None::<String>);
+    // When the last typing notice went out, for the resend throttle.
+    let typing_last_sent = use_signal(|| 0f64);
+    // The room the draft belongs to, for the load/save on switches.
+    let mut draft_room = use_signal(|| None::<String>);
+
+    // A room switch swaps the draft in and drops any reply/edit target.
+    use_effect(move || {
+        let room = data.selected_room.read().clone();
+        if draft_room.peek().as_ref() == room.as_ref() {
+            return;
+        }
+        draft_room.set(room.clone());
+        data.reply_target.set(None);
+        data.edit_target.set(None);
+        pre_edit_draft.set(None);
+        let draft = load_draft(room.as_deref());
+        data.draft.set(draft.clone());
+        if let Some(element) = composer_element() {
+            element.set_value(&draft);
+        }
+    });
+
+    // Entering edit mode preloads the message's text.
+    use_effect(move || {
+        let Some(target) = data.edit_target.read().clone() else {
+            return;
+        };
+        pre_edit_draft.set(Some(data.draft.peek().clone()));
+        data.draft.set(target.body.clone());
+        if let Some(element) = composer_element() {
+            element.set_value(&target.body);
+        }
+    });
+
+    let on_input = {
+        let mut data = data.clone();
+        move |event: FormEvent| {
+            let text = event.value();
+            data.draft.set(text.clone());
+            data.composer_error.set(None);
+            save_draft(data.selected_room.peek().as_deref(), &text);
+            detect_emoji(emoji_query, emoji_selected, &text);
+            if *preview_on.peek() {
+                refresh_preview(preview_html, &text);
+            }
+            notice_typing(typing_last_sent);
+        }
+    };
+
+    let on_keydown = {
+        let data = data.clone();
+        move |event: KeyboardEvent| {
+            let query = emoji_query.peek().clone();
+            let suggestions = query.as_deref().map(emoji_matches).unwrap_or_default();
+            if !suggestions.is_empty() {
+                let count = suggestions.len();
+                match event.key() {
+                    Key::ArrowDown => {
+                        event.prevent_default();
+                        let current = *emoji_selected.peek();
+                        emoji_selected.set((current + 1) % count);
+                    }
+                    Key::ArrowUp => {
+                        event.prevent_default();
+                        let current = *emoji_selected.peek();
+                        emoji_selected.set(if current == 0 { count - 1 } else { current - 1 });
+                    }
+                    Key::Enter | Key::Tab => {
+                        event.prevent_default();
+                        complete_selection(data.clone(), emoji_query, *emoji_selected.peek());
+                    }
+                    Key::Escape => {
+                        event.prevent_default();
+                        emoji_query.set(None);
+                    }
+                    _ => {}
+                }
+            } else if matches!(event.key(), Key::Enter)
+                && !event.modifiers().contains(Modifiers::SHIFT)
+            {
+                event.prevent_default();
+                send(data.clone(), pre_edit_draft, typing_last_sent);
+            }
+        }
+    };
+
+    let on_send_click = {
+        let data = data.clone();
+        move |_| {
+            send(data.clone(), pre_edit_draft, typing_last_sent);
+        }
+    };
+
+    let toggle_preview = move |_| {
+        let on = !*preview_on.peek();
+        preview_on.set(on);
+        if on {
+            refresh_preview(preview_html, &data.draft.peek());
+        }
+    };
+
+    let cancel_reply = move |_| data.reply_target.set(None);
+    let cancel_edit = move |_| {
+        if let Some(draft) = pre_edit_draft.peek().clone() {
+            data.draft.set(draft.clone());
+            if let Some(element) = composer_element() {
+                element.set_value(&draft);
+            }
+        }
+        data.edit_target.set(None);
+        pre_edit_draft.set(None);
+    };
+
+    let draft = data.draft.read().clone();
+    let reply = data.reply_target.read().clone();
+    let edit = data.edit_target.read().clone();
+    let preview = preview_html.read().clone();
+    let query = emoji_query.read().clone();
+    let selected = *emoji_selected.read();
+    let suggestions = query.as_deref().map(emoji_matches).unwrap_or_default();
+    let error = data.composer_error.read().clone();
+    let can_send = !draft.trim().is_empty();
+
+    rsx! {
+        div { class: "composer",
+            if let Some(target) = reply {
+                div { class: "composer-banner",
+                    span { class: "composer-banner-text",
+                        "Replying to {target.sender_name}: {quote_snippet(&target.body)}"
+                    }
+                    button {
+                        class: "composer-banner-close",
+                        title: "Cancel reply",
+                        onclick: cancel_reply,
+                        "✕"
+                    }
+                }
+            }
+            if let Some(target) = edit {
+                div { class: "composer-banner editing",
+                    span { class: "composer-banner-text",
+                        "Editing your message: {quote_snippet(&target.body)}"
+                    }
+                    button {
+                        class: "composer-banner-close",
+                        title: "Cancel edit",
+                        onclick: cancel_edit,
+                        "✕"
+                    }
+                }
+            }
+            if *preview_on.read() {
+                div { class: "composer-preview",
+                    match preview {
+                        Some(html) => rsx! { {render_message_html(&html)} },
+                        None => rsx! { div { class: "bubble plain", "{draft}" } },
+                    }
+                }
+            } else {
+                textarea {
+                    id: "composer-input",
+                    class: "composer-input",
+                    placeholder: "Send a message…",
+                    rows: 1,
+                    oninput: on_input,
+                    onkeydown: on_keydown,
+                }
+            }
+            if !suggestions.is_empty() {
+                div { class: "emoji-suggestions",
+                    for (index, (name, character)) in suggestions.iter().enumerate() {
+                        button {
+                            class: if index == selected {
+                                "emoji-option selected"
+                            } else {
+                                "emoji-option"
+                            },
+                            onclick: {
+                                let data = data.clone();
+                                move |_| {
+                                    complete_selection(data.clone(), emoji_query, index);
+                                }
+                            },
+                            span { class: "emoji-character", "{character}" }
+                            span { class: "emoji-name", ":{name}:" }
+                        }
+                    }
+                }
+            }
+            div { class: "composer-actions",
+                button {
+                    class: if *preview_on.read() { "composer-button active" } else { "composer-button" },
+                    title: if *preview_on.read() { "Edit" } else { "Preview markdown" },
+                    onclick: toggle_preview,
+                    if *preview_on.read() { "✏️" } else { "👁" }
+                }
+                if let Some(message) = error {
+                    p { class: "composer-error", "{message}" }
+                }
+                button {
+                    class: "composer-button send",
+                    title: "Send (Enter)",
+                    disabled: !can_send,
+                    onclick: on_send_click,
+                    "Send"
+                }
+            }
+        }
+    }
+}
+/// The composer's textarea, for reading the cursor and writing text.
+fn composer_element() -> Option<web_sys::HtmlTextAreaElement> {
+    let document = web_sys::window()?.document()?;
+    document
+        .get_element_by_id("composer-input")?
+        .dyn_ref::<web_sys::HtmlTextAreaElement>()
+        .cloned()
+}
+
+// -- Draft persistence --------------------------------------------------------
+
+fn draft_key(room_id: &str) -> String {
+    format!("{DRAFT_KEY_PREFIX}{room_id}")
+}
+
+fn local_storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok().flatten()
+}
+
+/// The room's saved draft, if any.
+fn load_draft(room_id: Option<&str>) -> String {
+    let Some(room_id) = room_id else {
+        return String::new();
+    };
+    let Some(storage) = local_storage() else {
+        return String::new();
+    };
+    storage
+        .get_item(&draft_key(room_id))
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// Persist (or, when empty, remove) the room's draft.
+fn save_draft(room_id: Option<&str>, text: &str) {
+    let Some(room_id) = room_id else {
+        return;
+    };
+    let Some(storage) = local_storage() else {
+        return;
+    };
+    let key = draft_key(room_id);
+    let result = if text.is_empty() {
+        storage.remove_item(&key)
+    } else {
+        storage.set_item(&key, text)
+    };
+    if let Err(source) = result {
+        tracing::warn!(error = ?source, "draft could not be saved");
+    }
+}
+
+// -- Emoji autocomplete -------------------------------------------------------
+
+/// The `:word:` being typed at the cursor, if any: the colon must start
+/// a token, and the word after it must be shortcode characters.
+fn emoji_trigger(text: &str, cursor: usize) -> Option<String> {
+    let before = before_cursor(text, cursor);
+    let colon = before.rfind(':')?;
+    if colon > 0
+        && !before[..colon]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace)
+    {
+        return None;
+    }
+    let word = &before[colon + 1..];
+    if word.is_empty()
+        || !word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '+' || c == '-')
+    {
+        return None;
+    }
+    Some(word.to_string())
+}
+
+/// Track the `:word:` trigger in the current text and cursor position.
+fn detect_emoji(mut query: Signal<Option<String>>, mut selected: Signal<usize>, text: &str) {
+    let cursor = composer_element()
+        .and_then(|element| element.selection_start().ok().flatten())
+        .map(|start| start as usize)
+        .unwrap_or_else(|| utf16_len(text));
+    match emoji_trigger(text, cursor) {
+        Some(word) => {
+            query.set(Some(word));
+            selected.set(0);
+        }
+        None => query.set(None),
+    }
+}
+
+/// Suggestions for the trigger word, in dataset order.
+fn emoji_matches(query: &str) -> Vec<(&'static str, &'static str)> {
+    let lowered = query.to_ascii_lowercase();
+    EMOJI
+        .iter()
+        .filter(|(name, _)| name.contains(&lowered))
+        .take(MAX_SUGGESTIONS)
+        .copied()
+        .collect()
+}
+
+/// Replace the `:word:` at the cursor with the suggestion's emoji, and
+/// report where the cursor lands after it — in UTF-16 code units, which
+/// is what the DOM counts.
+fn complete_selection(mut data: AppData, mut query: Signal<Option<String>>, index: usize) {
+    let Some(current) = query.peek().clone() else {
+        return;
+    };
+    let suggestions = emoji_matches(&current);
+    let Some((_, character)) = suggestions.get(index) else {
+        return;
+    };
+    let character = character.to_string();
+    let element = composer_element();
+    let text = element
+        .as_ref()
+        .map(|element| element.value())
+        .unwrap_or_else(|| data.draft.peek().clone());
+    let cursor = element
+        .as_ref()
+        .and_then(|element| element.selection_start().ok().flatten())
+        .map(|start| start as usize)
+        .unwrap_or_else(|| utf16_len(&text));
+    let Some((updated, cursor)) = apply_completion(&text, cursor, &character) else {
+        return;
+    };
+    data.draft.set(updated.clone());
+    data.composer_error.set(None);
+    save_draft(data.selected_room.peek().as_deref(), &updated);
+    if let Some(element) = composer_element() {
+        element.set_value(&updated);
+        let _ = element.set_selection_start(Some(cursor as u32));
+        let _ = element.focus();
+    }
+    query.set(None);
+}
+
+/// The text with the trigger's `:word:` replaced by `character`.
+fn apply_completion(text: &str, cursor: usize, character: &str) -> Option<(String, usize)> {
+    let before = before_cursor(text, cursor);
+    let colon = before.rfind(':')?;
+    let prefix = &text[..colon];
+    let updated = format!("{prefix}{character} {}", &text[before.len()..]);
+    let cursor = utf16_len(prefix) + utf16_len(character) + 1;
+    Some((updated, cursor))
+}
+
+/// The text up to a DOM cursor offset: the DOM counts UTF-16 code
+/// units, Rust strings count bytes.
+fn before_cursor(text: &str, cursor_utf16: usize) -> &str {
+    let mut seen = 0;
+    for (offset, character) in text.char_indices() {
+        if seen + character.len_utf16() > cursor_utf16 {
+            return &text[..offset];
+        }
+        seen += character.len_utf16();
+    }
+    text
+}
+
+/// A string's length in UTF-16 code units.
+fn utf16_len(text: &str) -> usize {
+    text.chars().map(char::len_utf16).sum()
+}
+
+// -- Typing notice ------------------------------------------------------------
+
+/// Sent on the first keystroke of a session and re-sent while the user
+/// keeps typing; the homeserver expires it once they stop.
+fn notice_typing(mut last_sent: Signal<f64>) {
+    let now = js_sys::Date::now();
+    if now - *last_sent.peek() < TYPING_RESEND_MS {
+        return;
+    }
+    last_sent.set(now);
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Err(message) = ipc::set_typing(true).await {
+            tracing::warn!(%message, "typing notice could not be sent");
+        }
+    });
+}
+
+// -- Preview -------------------------------------------------------------------
+
+/// Render the draft through the shell's markdown path — the same
+/// rendering the send uses.
+fn refresh_preview(mut preview: Signal<Option<String>>, text: &str) {
+    let text = text.to_string();
+    wasm_bindgen_futures::spawn_local(async move {
+        match ipc::render_markdown(&text).await {
+            Ok(MessageContent { formatted_body, .. }) => preview.set(formatted_body),
+            Err(message) => tracing::warn!(%message, "markdown preview could not render"),
+        }
+    });
+}
+
+// -- Sending -------------------------------------------------------------------
+
+/// Send the draft: an edit replaces the target message, anything else
+/// posts (optionally as a reply). A failed send leaves its echo in the
+/// timeline with a retry button, as in element — the composer clears;
+/// an edit has no echo to fall back on, so its text comes back.
+fn send(
+    mut data: AppData,
+    mut pre_edit: Signal<Option<String>>,
+    mut typing_last_sent: Signal<f64>,
+) {
+    let text = data.draft.peek().clone();
+    if text.trim().is_empty() {
+        return;
+    }
+    let room = data.selected_room.peek().clone();
+    let edit = data.edit_target.peek().clone();
+    let reply = data.reply_target.peek().clone();
+
+    data.draft.set(String::new());
+    data.reply_target.set(None);
+    data.edit_target.set(None);
+    data.composer_error.set(None);
+    pre_edit.set(None);
+    typing_last_sent.set(0.0);
+    if let Some(element) = composer_element() {
+        element.set_value("");
+    }
+    save_draft(room.as_deref(), "");
+
+    // The notice stops with the message.
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Err(message) = ipc::set_typing(false).await {
+            tracing::warn!(%message, "typing notice could not be cleared");
+        }
+    });
+
+    let mut data = data.clone();
+    wasm_bindgen_futures::spawn_local(async move {
+        let outcome = match &edit {
+            Some(target) => ipc::edit_message(&target.event_id, &text).await,
+            None => {
+                ipc::send_message(
+                    &text,
+                    reply.as_ref().map(|target| target.event_id.as_str()),
+                    reply.as_ref().map(|target| target.sender.as_str()),
+                )
+                .await
+            }
+        };
+        if let Err(message) = outcome {
+            tracing::warn!(%message, "message could not be sent");
+            if edit.is_some() {
+                // No echo carries an edit's text: put it back for retry.
+                data.draft.set(text.clone());
+                if let Some(element) = composer_element() {
+                    element.set_value(&text);
+                }
+                save_draft(room.as_deref(), &text);
+                data.composer_error.set(Some(message));
+            }
+        }
+    });
+}

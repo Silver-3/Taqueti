@@ -1,4 +1,5 @@
 mod app;
+mod html;
 mod ipc;
 mod store;
 mod views;

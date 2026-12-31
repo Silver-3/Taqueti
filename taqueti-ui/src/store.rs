@@ -9,6 +9,16 @@ use dioxus::prelude::*;
 
 use crate::ipc::{self, RoomListItem, SpaceNode, SyncStatus, TimelineSnapshot};
 
+/// What the composer is replying to or editing: enough to quote the
+/// message and carry its reply relation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerTarget {
+    pub event_id: String,
+    pub sender: String,
+    pub sender_name: String,
+    pub body: String,
+}
+
 #[derive(Clone)]
 pub struct AppData {
     /// The room list, in display order.
@@ -30,6 +40,14 @@ pub struct AppData {
     pub typing_names: Signal<Vec<String>>,
     /// Why the timeline could not load, if it could not.
     pub timeline_error: Signal<Option<String>>,
+    /// The selected room's unsent composer text.
+    pub draft: Signal<String>,
+    /// The message the composer is replying to, if any.
+    pub reply_target: Signal<Option<ComposerTarget>>,
+    /// The user's own message the composer is editing, if any.
+    pub edit_target: Signal<Option<ComposerTarget>>,
+    /// Why the last composer send failed, if it did.
+    pub composer_error: Signal<Option<String>>,
 }
 
 impl Default for AppData {
@@ -45,6 +63,10 @@ impl Default for AppData {
             timeline: Signal::new(None),
             typing_names: Signal::new(Vec::new()),
             timeline_error: Signal::new(None),
+            draft: Signal::new(String::new()),
+            reply_target: Signal::new(None),
+            edit_target: Signal::new(None),
+            composer_error: Signal::new(None),
         }
     }
 }
@@ -138,5 +160,9 @@ impl AppData {
         self.timeline.set(None);
         self.typing_names.set(Vec::new());
         self.timeline_error.set(None);
+        self.draft.set(String::new());
+        self.reply_target.set(None);
+        self.edit_target.set(None);
+        self.composer_error.set(None);
     }
 }

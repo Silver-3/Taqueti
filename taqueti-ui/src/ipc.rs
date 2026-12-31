@@ -136,6 +136,57 @@ pub async fn mark_room_read() -> Result<(), String> {
     call_no_args("mark_room_read").await
 }
 
+/// Send composer text to the selected room. A reply carries the target
+/// event's ID and sender as a pair.
+pub async fn send_message(
+    text: &str,
+    reply_event_id: Option<&str>,
+    reply_sender: Option<&str>,
+) -> Result<(), String> {
+    call(
+        "send_message",
+        &json!({
+            "text": text,
+            "replyEventId": reply_event_id,
+            "replySender": reply_sender,
+        }),
+    )
+    .await
+}
+
+/// Retry a failed send under its original transaction ID.
+pub async fn retry_message(echo_event_id: &str) -> Result<(), String> {
+    call("retry_message", &json!({ "echoEventId": echo_event_id })).await
+}
+
+/// React to an event with an emoji key.
+pub async fn react_to_message(event_id: &str, key: &str) -> Result<(), String> {
+    call(
+        "react_to_message",
+        &json!({ "eventId": event_id, "key": key }),
+    )
+    .await
+}
+
+/// Edit one of the user's own messages.
+pub async fn edit_message(target_event_id: &str, text: &str) -> Result<(), String> {
+    call(
+        "edit_message",
+        &json!({ "targetEventId": target_event_id, "text": text }),
+    )
+    .await
+}
+
+/// Send or clear the typing notice for the selected room.
+pub async fn set_typing(typing: bool) -> Result<(), String> {
+    call("set_typing", &json!({ "typing": typing })).await
+}
+
+/// Render composer text the way it will send, for the preview.
+pub async fn render_markdown(text: &str) -> Result<MessageContent, String> {
+    call("render_markdown", &json!({ "text": text })).await
+}
+
 /// Open a link in the user's default browser through the shell's opener
 /// plugin; links never navigate the app window itself.
 pub async fn open_url(url: &str) -> Result<(), String> {
@@ -372,4 +423,16 @@ pub enum SendState {
 pub struct TypingUpdate {
     pub room_id: String,
     pub names: Vec<String>,
+}
+
+/// Composer text as the shell renders it. Mirrors
+/// `taqueti_core::markdown::MessageContent`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MessageContent {
+    /// The message text as typed — every client's fallback.
+    pub body: String,
+    /// The HTML rendering, with format `org.matrix.custom.html`; `None`
+    /// when the text renders identically to plain escaped text.
+    pub formatted_body: Option<String>,
+    pub format: Option<String>,
 }

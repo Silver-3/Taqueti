@@ -41,6 +41,7 @@ fn main() {
             commands::react_to_message,
             commands::edit_message,
             commands::set_typing,
+            commands::render_markdown,
             commands::mark_room_read,
         ])
         .setup(|app| {
