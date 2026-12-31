@@ -12,6 +12,7 @@ repository = "https://github.com/Silver-3/Taqueti"
 [workspace.dependencies]
 taqueti-core = { path = "taqueti-core" }
 matrix-sdk = { version = "0.21.0", features = ["e2e-encryption", "sqlite", "qrcode"] }
+ruma = { version = "0.18", features = ["client-api-c"] }
 tauri = { version = "2.13.1", features = ["devtools"] }
 tauri-build = { version = "2", features = [] }
 tauri-plugin-deep-link = "2.6.3"

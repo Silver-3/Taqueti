@@ -5454,6 +5454,7 @@ version = "0.1.0"
 dependencies = [
  "keyring",
  "matrix-sdk",
+ "ruma",
  "rusqlite",
  "serde",
  "tempfile",
