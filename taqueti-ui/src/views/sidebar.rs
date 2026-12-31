@@ -448,7 +448,7 @@ async fn load_devices(mut devices: Signal<Vec<SessionDevice>>, mut error: Signal
 
 /// Avatar initials for a name (image avatars arrive with the mxc media
 /// pipeline in phase 6): up to two words' first letters.
-fn initials(name: &str) -> String {
+pub(crate) fn initials(name: &str) -> String {
     let mut initials = String::new();
     for word in name.split_whitespace() {
         if let Some(first) = word.chars().next() {

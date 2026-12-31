@@ -2,7 +2,7 @@
 
 use dioxus::prelude::*;
 
-use crate::ipc::{self, RoomListSnapshot, SessionInfo, SyncStatus};
+use crate::ipc::{self, RoomListSnapshot, SessionInfo, SyncStatus, TimelineSnapshot, TypingUpdate};
 use crate::store::AppData;
 use crate::views::login::LoginView;
 use crate::views::sessions::SignedInView;
@@ -39,6 +39,24 @@ pub fn App() -> Element {
                     let mut data = rooms_data;
                     data.reload_spaces().await;
                 });
+            })
+            .await;
+            let mut timeline_data = data.clone();
+            ipc::listen_event("timeline-update", move |snapshot: TimelineSnapshot| {
+                // The shell emits for the selected room only; a late
+                // event from a room the user already left must not
+                // overwrite the current timeline.
+                let selected = timeline_data.selected_room.read().clone();
+                if selected.as_deref() == Some(snapshot.room_id.as_str()) {
+                    timeline_data.timeline.set(Some(snapshot));
+                }
+            })
+            .await;
+            ipc::listen_event("typing-update", move |update: TypingUpdate| {
+                let selected = timeline_data.selected_room.read().clone();
+                if selected.as_deref() == Some(update.room_id.as_str()) {
+                    timeline_data.typing_names.set(update.names);
+                }
             })
             .await;
             ipc::listen_event("sync-status", move |status: SyncStatus| {

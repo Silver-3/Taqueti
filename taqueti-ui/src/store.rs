@@ -7,7 +7,7 @@
 
 use dioxus::prelude::*;
 
-use crate::ipc::{self, RoomListItem, SpaceNode, SyncStatus};
+use crate::ipc::{self, RoomListItem, SpaceNode, SyncStatus, TimelineSnapshot};
 
 #[derive(Clone)]
 pub struct AppData {
@@ -24,6 +24,12 @@ pub struct AppData {
     /// Client-side name filter.
     pub filter: Signal<String>,
     pub sync_status: Signal<SyncStatus>,
+    /// The selected room's timeline; `None` while it loads.
+    pub timeline: Signal<Option<TimelineSnapshot>>,
+    /// Display names of everyone typing in the selected room.
+    pub typing_names: Signal<Vec<String>>,
+    /// Why the timeline could not load, if it could not.
+    pub timeline_error: Signal<Option<String>>,
 }
 
 impl Default for AppData {
@@ -36,6 +42,9 @@ impl Default for AppData {
             selected_room: Signal::new(None),
             filter: Signal::new(String::new()),
             sync_status: Signal::new(SyncStatus::default()),
+            timeline: Signal::new(None),
+            typing_names: Signal::new(Vec::new()),
+            timeline_error: Signal::new(None),
         }
     }
 }
@@ -74,6 +83,31 @@ impl AppData {
         }
     }
 
+    /// Select a room and load its timeline. A reply that lands after the
+    /// user already moved on is dropped.
+    pub async fn select_room(&mut self, room_id: &str) {
+        self.timeline.set(None);
+        self.typing_names.set(Vec::new());
+        self.timeline_error.set(None);
+        match ipc::select_room(room_id).await {
+            Ok(snapshot) => {
+                // Read outside the `if`: a temporary in the condition
+                // would live through the body and block the borrow.
+                let selected = self.selected_room.read().clone();
+                if selected.as_deref() == Some(room_id) {
+                    self.timeline.set(Some(snapshot));
+                }
+            }
+            Err(message) => {
+                tracing::warn!(%message, "timeline load failed");
+                let selected = self.selected_room.read().clone();
+                if selected.as_deref() == Some(room_id) {
+                    self.timeline_error.set(Some(message));
+                }
+            }
+        }
+    }
+
     async fn load_space_rooms(&mut self, space_id: &str) {
         match ipc::get_space_rooms(space_id).await {
             Ok(room_ids) => self.space_rooms.set(room_ids),
@@ -101,5 +135,8 @@ impl AppData {
         self.selected_room.set(None);
         self.filter.set(String::new());
         self.sync_status.set(SyncStatus::default());
+        self.timeline.set(None);
+        self.typing_names.set(Vec::new());
+        self.timeline_error.set(None);
     }
 }

@@ -1,13 +1,13 @@
 //! The signed-in view: the left panel (sidebar) plus the main area.
-//! Phase 4's scope — the main area is a placeholder until phase 5's
-//! timeline. Session/device management lives in the account menu's
-//! dialog (see `views::sidebar`).
+//! The main area shows the selected room's timeline; session/device
+//! management lives in the account menu's dialog (see `views::sidebar`).
 
 use dioxus::prelude::*;
 
 use crate::ipc::SessionInfo;
 use crate::store::AppData;
 use crate::views::sidebar::{SessionsDialog, Sidebar};
+use crate::views::timeline::TimelineView;
 
 #[component]
 pub fn SignedInView(session: SessionInfo, on_signed_out: Callback) -> Element {
@@ -15,17 +15,7 @@ pub fn SignedInView(session: SessionInfo, on_signed_out: Callback) -> Element {
     let mut sessions_open = use_signal(|| false);
 
     let sync_status = data.sync_status.read().clone();
-    let selected_room = data.selected_room.read().clone();
-    let rooms = data.rooms.read().clone();
-
-    // The selected room's name, for the placeholder header.
-    let selected_name = selected_room.as_ref().map(|room_id| {
-        rooms
-            .iter()
-            .find(|room| &room.room_id == room_id)
-            .map(|room| room.name.clone())
-            .unwrap_or_else(|| room_id.clone())
-    });
+    let has_room = data.selected_room.read().is_some();
     let reconnect_text = format!("Reconnecting… (attempt {})", sync_status.attempt);
 
     rsx! {
@@ -35,24 +25,20 @@ pub fn SignedInView(session: SessionInfo, on_signed_out: Callback) -> Element {
                 on_signed_out,
                 on_open_sessions: Callback::new(move |_| sessions_open.set(true)),
             }
-            main { class: "content",
+            main {
+                class: if has_room { "content chat" } else { "content" },
                 if sync_status.reconnecting {
                     p { class: "banner", "{reconnect_text}" }
                 } else if let Some(message) = &sync_status.last_error {
                     p { class: "banner error", "{message}" }
                 }
-                if let Some(name) = &selected_name {
-                    div { class: "welcome",
-                        h1 { "{name}" }
-                        p { class: "muted", "The timeline arrives in phase 5." }
-                    }
+                if has_room {
+                    TimelineView {}
                 } else {
                     div { class: "welcome",
                         h1 { "Taqueti" }
                         p { class: "muted", "Signed in as {session.user_id}" }
-                        p { class: "muted",
-                            "Pick a room — timeline and messaging arrive in phase 5."
-                        }
+                        p { class: "muted", "Pick a room to start chatting." }
                     }
                 }
             }

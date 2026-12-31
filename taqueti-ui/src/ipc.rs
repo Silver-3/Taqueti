@@ -120,6 +120,32 @@ pub async fn get_sync_status() -> Result<SyncStatus, String> {
     call_no_args("get_sync_status").await
 }
 
+/// Select a room: the shell fetches its timeline and starts feeding
+/// `timeline-update` events for it.
+pub async fn select_room(room_id: &str) -> Result<TimelineSnapshot, String> {
+    call("select_room", &json!({ "roomId": room_id })).await
+}
+
+/// The next page of older events for the selected room.
+pub async fn load_older_messages() -> Result<TimelineSnapshot, String> {
+    call_no_args("load_older_messages").await
+}
+
+/// Move the selected room's read marker to its newest event.
+pub async fn mark_room_read() -> Result<(), String> {
+    call_no_args("mark_room_read").await
+}
+
+/// Open a link in the user's default browser through the shell's opener
+/// plugin; links never navigate the app window itself.
+pub async fn open_url(url: &str) -> Result<(), String> {
+    let args = to_value(&json!({ "url": url })).map_err(|source| source.to_string())?;
+    invoke_raw("plugin:opener|open_url", args)
+        .await
+        .map(|_| ())
+        .map_err(|source| js_to_string(&source))
+}
+
 #[wasm_bindgen]
 unsafe extern "C" {
     #[wasm_bindgen(js_namespace = ["window", "__TAURI__", "event"], js_name = listen)]
@@ -253,4 +279,97 @@ pub struct SessionDevice {
     pub last_seen_ip: Option<String>,
     pub last_seen_ts: Option<SystemTime>,
     pub is_current: bool,
+}
+
+/// A timeline ready to render. Mirrors
+/// `taqueti_core::timeline::TimelineSnapshot`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct TimelineSnapshot {
+    pub room_id: String,
+    pub events: Vec<DisplayEvent>,
+    pub has_more_history: bool,
+    pub read_marker_event_id: Option<String>,
+}
+
+/// One renderable timeline event. Mirrors
+/// `taqueti_core::timeline::DisplayEvent`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DisplayEvent {
+    pub event_id: String,
+    pub sender: String,
+    pub sender_name: String,
+    pub sender_avatar_url: Option<String>,
+    /// Milliseconds since the epoch.
+    pub ts: u64,
+    pub category: EventCategory,
+    pub content: Option<DisplayContent>,
+    pub reply_to: Option<ReplyPreview>,
+    pub reactions: Vec<Reaction>,
+    pub is_edited: bool,
+    pub send_state: Option<SendState>,
+    pub date_separator: Option<String>,
+    pub show_sender: bool,
+}
+
+/// What kind of thing an event is. Mirrors
+/// `taqueti_core::timeline::EventCategory`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventCategory {
+    Message,
+    System,
+    Unknown,
+}
+
+/// The renderable content of an event. Mirrors
+/// `taqueti_core::timeline::DisplayContent`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DisplayContent {
+    Message {
+        msgtype: String,
+        body: String,
+        formatted_body: Option<String>,
+        format: Option<String>,
+    },
+    System {
+        summary: String,
+    },
+    Unknown {
+        event_type: String,
+    },
+}
+
+/// A quote of the event being replied to. Mirrors
+/// `taqueti_core::timeline::ReplyPreview`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ReplyPreview {
+    pub event_id: String,
+    pub sender_name: Option<String>,
+    pub body: Option<String>,
+}
+
+/// One reaction emoji on an event, with everyone who reacted. Mirrors
+/// `taqueti_core::timeline::Reaction`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Reaction {
+    pub key: String,
+    pub senders: Vec<String>,
+}
+
+/// Local-echo delivery state of an event this client sent. Mirrors
+/// `taqueti_core::timeline::SendState`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SendState {
+    Sending,
+    Sent,
+    Failed { error: String },
+}
+
+/// Who is typing in a room — the shell's `typing-update` payload.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct TypingUpdate {
+    pub room_id: String,
+    pub names: Vec<String>,
 }
