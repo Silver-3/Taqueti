@@ -1,0 +1,12 @@
+[package]
+name = "taqueti-ui"
+description = "Dioxus frontend for Taqueti"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+dioxus = { version = "0.7.10", features = ["web"] }
+dioxus-logger = "0.7"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"

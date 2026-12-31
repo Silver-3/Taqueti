@@ -1,0 +1,43 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Taqueti",
+  "version": "0.1.0",
+  "identifier": "dev.taqueti",
+  "build": {
+    "beforeDevCommand": "cd taqueti-ui && dx serve --port 1420 --interactive false",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "cd taqueti-ui && dx bundle --release",
+    "frontendDist": "../taqueti-ui/dist/public"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "Taqueti",
+        "width": 1000,
+        "height": 700
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["taqueti"]
+      }
+    }
+  }
+}

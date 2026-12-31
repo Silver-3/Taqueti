@@ -1,0 +1,43 @@
+// Prevents additional console window on Windows in release, DO NOT REMOVE!!
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod logging;
+
+use tauri::Manager;
+use tauri::menu::{Menu, MenuItem, Submenu};
+
+#[tauri::command]
+fn app_version() -> String {
+    format!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_deep_link::init())
+        .on_menu_event(|app, event| {
+            if event.id() == "quit" {
+                app.exit(0);
+            }
+        })
+        .invoke_handler(tauri::generate_handler![app_version])
+        .setup(|app| {
+            let log_dir = app.path().app_data_dir()?.join("logs");
+            app.manage(logging::init(&log_dir).map_err(|err| err.to_string())?);
+
+            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let file_menu = Submenu::with_items(app, "File", true, &[&quit])?;
+            let menu = Menu::with_items(app, &[&file_menu])?;
+            menu.set_as_app_menu()?;
+
+            tracing::info!(
+                identifier = taqueti_core::APP_IDENTIFIER,
+                version = taqueti_core::VERSION,
+                "taqueti shell ready"
+            );
+
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

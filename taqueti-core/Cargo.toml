@@ -1,0 +1,11 @@
+[package]
+name = "taqueti-core"
+description = "UI-agnostic Matrix core: client, sync, store, settings, secrets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+matrix-sdk = { workspace = true }
+tracing = { workspace = true }

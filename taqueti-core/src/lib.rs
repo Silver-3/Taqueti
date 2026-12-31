@@ -1,0 +1,30 @@
+//! Taqueti's UI-agnostic core: every piece of Matrix logic — client, sync,
+//! store, settings, secrets — lives here. The crate has no Tauri or Dioxus
+//! dependencies: the shell (`src-tauri`) hosts it natively, the CLI
+//! (`taqueti-cli`) drives it headless, and the frontend only renders state
+//! and sends commands.
+
+/// The Matrix SDK this core is built on. Re-exported because `taqueti-core`
+/// owns the SDK dependency — the shell and CLI reach SDK types through here.
+pub use matrix_sdk;
+
+/// Tauri identifier behind bundle IDs and per-OS config/data directories.
+pub const APP_IDENTIFIER: &str = "dev.taqueti";
+
+/// Deep-link scheme for SSO/OIDC redirects (`taqueti://`).
+pub const DEEP_LINK_SCHEME: &str = "taqueti";
+
+/// Core crate version.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_constants() {
+        assert_eq!(APP_IDENTIFIER, "dev.taqueti");
+        assert_eq!(DEEP_LINK_SCHEME, "taqueti");
+        assert!(!VERSION.is_empty());
+    }
+}
