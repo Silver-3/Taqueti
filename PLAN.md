@@ -1,5 +1,7 @@
 # Taqueti — Development Plan
 
+> **Status:** Phase 0 complete (2026-12-31) — all stack decisions recorded in `docs/architecture.md`. Next: Phase 1. Don't redo Phase 0 work.
+
 > **Goal:** re-create [element-web](https://github.com/element-hq/element-web) as a desktop Matrix client written in Rust.
 >
 > **Reference:** `reference/` holds a clone of element-hq/element-web (git-ignored). It is the source of truth for behavior, UI, and feature coverage — check it before inventing anything.
@@ -29,7 +31,8 @@
 
 ## Phase 1 — Workspace & scaffolding
 
-- [ ] Create cargo workspace: `taqueti-core`, `taqueti-ui` (Dioxus frontend), `src-tauri` (Tauri shell), optional `taqueti-cli` for debugging — layout in `docs/architecture.md` §9
+- [ ] Toolchain setup: install rustup + add the `wasm32-unknown-unknown` target, and pinned `dioxus-cli` (dx) + `tauri-cli` (as of 2026-12-31: machine has Arch system rust only — no rustup, no wasm target, no dx/tauri-cli; `webkit2gtk-4.1`/`libsoup-3.0`/`javascriptcoregtk-4.1` dev deps are already installed)
+- [ ] Create cargo workspace: `taqueti-core`, `taqueti-ui` (Dioxus frontend), `src-tauri` (Tauri shell), optional `taqueti-cli` for debugging — layout in `docs/architecture.md` §9; replaces the current hello-world root package (`src/main.rs` is a placeholder)
 - [ ] Add `matrix-sdk` (≥0.21) with features: e2e-encryption, sqlite, qrcode — note: `image-proc` was removed from the SDK; thumbnails are app-side
 - [ ] Set up the chosen UI framework with window, menus, devtools
 - [ ] CI: `fmt` + `clippy` + tests on every push (GitHub Actions, `ubuntu-latest`; add the frontend build once scaffolded — Linux-only target, `docs/architecture.md` §9)
