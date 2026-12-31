@@ -1,6 +1,6 @@
 # Taqueti — Development Plan
 
-> **Status:** Phases 0–2 complete (2026-12-31) — stack decided in `docs/architecture.md`, scaffolding built and smoke-tested (workspace, Tauri shell, Dioxus UI, CI), config/storage/secrets implemented in `taqueti-core` (§4.1). Next: Phase 3. Don't redo Phase 0–2 work.
+> **Status:** Phases 0–3 complete (2026-12-31) — stack decided in `docs/architecture.md`, scaffolding built and smoke-tested (workspace, Tauri shell, Dioxus UI, CI), config/storage/secrets implemented in `taqueti-core` (§4.1), login & sessions end-to-end (§4.2). Next: Phase 4. Don't redo Phase 0–3 work.
 
 > **Goal:** re-create [element-web](https://github.com/element-hq/element-web) as a desktop Matrix client written in Rust.
 >
@@ -49,14 +49,16 @@
 
 ## Phase 3 — Login & sessions
 
-- [ ] Homeserver input + `.well-known` discovery
-- [ ] Password login via the SDK's `AuthenticationService`
-- [ ] SSO login (browser-based OIDC flow) — reference: `reference/apps/web/src/components/structures/auth/`
-- [ ] Interactive auth steps (captcha, email) in the login flow
-- [ ] Session persistence and resume on startup
-- [ ] Device list UI + "sign out other sessions"
-- [ ] Logout cleanup: stop sync, optionally wipe caches
-- [ ] Reference: `LoggedInView.tsx`, `auth/`
+- [x] Homeserver input + `.well-known` discovery
+- [x] Password login via the SDK's `MatrixAuth` (`client.matrix_auth()` — 0.21 has no `AuthenticationService`)
+- [x] SSO login (browser-based OIDC flow) — reference: `reference/apps/web/src/components/structures/auth/`
+- [ ] Interactive auth steps (captcha, email) in the login flow — UIA is implemented for device deletion (password stage) only; login-time UIA is still open
+- [x] Session persistence and resume on startup
+- [x] Device list UI + "sign out other sessions" (per-device, password-confirmed)
+- [x] Logout cleanup: token invalidation + SDK store and keyring wipe (stopping sync joins the logout call in Phase 4, once a SyncService exists)
+- [x] Reference: `LoggedInView.tsx`, `auth/`
+
+> Phase 3 testing note: core logic is unit-tested against a mock homeserver; the shell commands, the login screen, and the SSO browser round-trip have no headless test yet — smoke-test them with `cargo tauri dev` against a real homeserver.
 
 ## Phase 4 — Sync & room list
 

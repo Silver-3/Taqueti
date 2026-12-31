@@ -112,6 +112,19 @@ Everything resolves through `taqueti_core::paths` (XDG roots, `$HOME` fallbacks)
 - **SDK store** (`taqueti_core::client::build_client`): points the client at `<profile>/sdk/`; building is offline-safe (no `.well-known` or `/versions` call with an explicit homeserver URL).
 - **Startup order** (shell + CLI): resolve paths → load/write config → init logging → `Storage::init` (directories, DB migration, cache trim).
 
+### 4.2 Phase 3 implementation — login & sessions
+
+The auth path, end to end. Facts later phases build on:
+
+- **Discovery & probing** (`taqueti_core::auth`): `probe_homeserver` resolves `.well-known` (falling back to the typed URL as the homeserver) and reads `GET /_matrix/client/v3/login`, so the UI renders exactly the flows the server offers: password form, per-IdP SSO buttons, or a single default IdP.
+- **Login** runs through `client.matrix_auth()` (SDK 0.21's `MatrixAuth` builder — there is no `AuthenticationService`): `login_password` (user ID or localpart + password, refresh token requested) and `login_sso` (SDK `sso-login` feature: the shell injects how the redirect URL is opened — the system browser — and the SDK's loopback server catches the IdP's `loginToken` redirect). Failures map to `LoginError`: 401/403 → incorrect credentials, `M_USER_DEACTIVATED` → deactivated, transport → unreachable.
+- **Interactive auth** exists for device deletion only, password stage: first attempt without auth data, retry carrying the UIA session the server handed out; a second UIA prompt means the password was wrong. Login-time UIA (captcha, email) is still open (PLAN.md Phase 3).
+- **Session persistence** (`taqueti_core::session`): one flat JSON blob in the keyring (homeserver URL, user ID, device ID, access + refresh tokens) under the profile's service name. Resume on startup is offline-safe. Tokens never cross IPC: the shell hands the UI `SessionInfo { homeserver_url, user_id, device_id }`, never the `PersistedSession`.
+- **Devices** (`taqueti_core::devices`): the list comes from HTTP `GET /_matrix/client/v3/devices` — what element's `useOwnDevices` does; bulk deletion is `POST /_matrix/client/v3/delete_devices`. Crypto-store enrichment lands with Phase 7.
+- **Logout** follows element-web: best-effort `client.logout()` (a network failure never blocks signing out locally), then wipe the SDK store directory and clear the keyring blob. Stopping sync joins this call in Phase 4.
+- **Shell IPC** (`src-tauri/src/commands.rs`): `probe_homeserver`, `login_password`, `login_sso`, `resume_session`, `list_devices`, `delete_devices`, `logout`. Tauri delivers command arguments as camelCase keys; every command returns `Result<T, String>` so the UI renders errors as text and never sees a panic.
+- **UI** (`taqueti-ui`): a typed invoke layer over `window.__TAURI__.core.invoke` (`src/ipc.rs`, promise-based with `serde-wasm-bindgen` payloads), a two-step login screen (probe → SSO/password), and the signed-in sessions view — device list with last-seen info, per-device sign-out with password confirm, logout confirm. It is Phase 3's stand-in for the full app until Phase 4's room list.
+
 ## 5. Logging & error conventions ✅
 
 - **Logging**: `tracing` everywhere; `tracing-subscriber` with fmt + rotating file appender (`tracing-appender`) initialized in the Tauri shell and the CLI (Phase 1). Never log tokens, access tokens, or message bodies at default levels.
@@ -170,7 +183,7 @@ Not replicated (web-only): service worker push/decrypt pipeline (replaced by nat
 | Contenteditable composer | HTML composer inside the Dioxus webview — DOM APIs remain available |
 | iframe + postMessage widgets | Webview iframes driven by SDK `WidgetMachine` (§6) |
 | Notification API / favicon badge | `tauri-plugin-notification` + dock/taskbar badge (cf. Electron `badge.ts`) |
-| Browser-redirect SSO/OIDC | System browser launch + custom URI scheme via `tauri-plugin-deep-link`; SDK `sso-login` local-server feature |
+| Browser-redirect SSO/OIDC | System browser launch (the shell injects the opener); the SDK `sso-login` loopback server catches the IdP redirect (§4.2) |
 | fetch-based `config.json` | Bundled config + TOML config file (Phase 2) |
 
 ## 9. Workspace & crate layout (Phase 1 input)
@@ -193,7 +206,7 @@ Data flow: `matrix-rust-sdk` (in `taqueti-core`) → core store events → Tauri
 
 - **Target platform: Linux only for now** — Windows/macOS later, once parity is proven. Consequences: WebKitGTK is the only webview engine under test (§2 pitfalls), and Dioxus 0.8's Windows 7 drop is irrelevant for now.
 - **App identifier: `dev.taqueti`** — the Tauri `identifier` behind bundle IDs and per-OS config/data directories.
-- **Deep-link scheme: `taqueti://`** — SSO/OIDC redirect target via `tauri-plugin-deep-link` (Phase 3, §8).
+- **Deep-link scheme: `taqueti://`** — registered via `tauri-plugin-deep-link` for redirect flows; SSO landed on the SDK's loopback server instead (§4.2), so the scheme is reserved for future redirects (e.g. QR login).
 - **CI: GitHub Actions on `ubuntu-latest`** — `fmt` + `clippy` + tests on every push; extended with the Dioxus frontend build once the scaffold exists (Phase 1). A 3-OS matrix comes only with Windows/macOS targets.
 
 ## 10. Version pins (as of Phase 0)

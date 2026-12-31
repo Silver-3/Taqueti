@@ -8,6 +8,17 @@
 
 Desktop Matrix client: a Tauri v2 shell, a Dioxus frontend rendered in the webview, and `matrix-rust-sdk` behind a UI-agnostic core. Linux only for now — see `PLAN.md` for the roadmap and `docs/architecture.md` for the decisions.
 
+## What works today
+
+Sign in to a homeserver: type its address and the app discovers the login
+flows it offers, then sign in with a password or the server's SSO provider
+(the system browser handles the redirect). Sessions survive restarts —
+tokens live in the OS keyring, never in plaintext. The signed-in view lists
+every device you are signed in on with last-seen info, signs out individual
+sessions (password-confirmed, as the homeserver requires), and signs out of
+Taqueti itself, wiping local data. Sync, rooms, and messaging arrive in
+Phase 4+.
+
 ## Workspace
 
 | Crate | Role |
