@@ -1,4 +1,6 @@
 mod app;
+mod ipc;
+mod views;
 
 use app::App;
 use dioxus::prelude::*;

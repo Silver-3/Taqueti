@@ -27,3 +27,141 @@ body {
   color: #8a8a94;
   font-size: 0.9rem;
 }
+
+.login,
+.sessions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.6rem;
+  width: min(26rem, 88vw);
+}
+
+.lead {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.muted {
+  color: #8a8a94;
+  margin: 0;
+}
+
+h2 {
+  margin: 0.6rem 0 0;
+  font-size: 1rem;
+}
+
+.password {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+input.text {
+  background: #1e2028;
+  border: 1px solid #34363f;
+  border-radius: 8px;
+  color: inherit;
+  font: inherit;
+  padding: 0.5rem 0.65rem;
+}
+
+input.text:focus {
+  outline: 1px solid #4f6ef7;
+  border-color: #4f6ef7;
+}
+
+button {
+  background: #262833;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  padding: 0.45rem 0.9rem;
+}
+
+button:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+button.primary {
+  background: #4f6ef7;
+  color: #fff;
+}
+
+button.link {
+  background: none;
+  border: none;
+  color: #8a8a94;
+  padding: 0.2rem;
+  text-decoration: underline;
+}
+
+button.danger {
+  color: #e5484d;
+}
+
+.error {
+  color: #e5484d;
+  margin: 0;
+}
+
+.device {
+  border: 1px solid #262833;
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.6rem 0.75rem;
+}
+
+.device-main {
+  align-items: center;
+  display: flex;
+  justify-content: space-between;
+}
+
+.device-name {
+  font-weight: 500;
+}
+
+.device-meta {
+  color: #8a8a94;
+  font-size: 0.85rem;
+}
+
+.badge {
+  background: #262833;
+  border-radius: 999px;
+  color: #8a8a94;
+  font-size: 0.75rem;
+  padding: 0.1rem 0.5rem;
+}
+
+.confirm {
+  align-items: center;
+  border: 1px solid #262833;
+  border-radius: 8px;
+  display: flex;
+  gap: 0.5rem;
+  padding: 0.5rem 0.75rem;
+}
+
+.confirm input.text {
+  flex: 1;
+}
+
+.logout {
+  align-items: center;
+  display: flex;
+  gap: 0.5rem;
+  margin-top: 0.8rem;
+}
+
+.logout p {
+  flex: 1;
+  margin: 0;
+}
