@@ -9,6 +9,7 @@ pub mod client;
 pub mod config;
 pub mod db;
 pub mod devices;
+pub mod markdown;
 pub mod media_cache;
 pub mod paths;
 pub mod room_list;
@@ -17,6 +18,7 @@ pub mod session;
 pub mod spaces;
 pub mod storage;
 pub mod sync;
+pub mod timeline;
 
 #[cfg(test)]
 mod mock_hs;

@@ -1,0 +1,1712 @@
+//! Timeline: fetching a room's history and resolving it into the events
+//! the timeline renders.
+//!
+//! The shell owns one [`TimelineWindow`] per selected room: fetched pages
+//! merge into it, local echoes live in it, and [`TimelineWindow::snapshot`]
+//! resolves it into the serializable [`TimelineSnapshot`] the UI renders.
+//! Fetching goes through `/messages` (the SDK's `Room::messages`, which
+//! also decrypts); grouping — day separators and same-sender runs — and
+//! relation aggregation (replies, edits, reactions, redactions) are pure
+//! functions over the window, so they are unit-testable without a server.
+
+use std::collections::HashMap;
+
+use chrono::{Local, NaiveDate, TimeZone};
+use matrix_sdk::{Client, Room, deserialized_responses::TimelineEvent};
+use ruma::{
+    OwnedUserId, RoomId,
+    events::{
+        AnyMessageLikeEvent, AnySyncMessageLikeEvent, AnySyncStateEvent, AnySyncTimelineEvent,
+        AnyTimelineEvent, MessageLikeEvent, StateEvent, SyncMessageLikeEvent, SyncStateEvent,
+        room::member::{MembershipState, RoomMemberEventContent},
+        room::message::{MessageType, Relation, RoomMessageEventContent},
+        room::redaction::SyncRoomRedactionEvent,
+    },
+};
+use serde::Serialize;
+
+/// Events fetched per timeline page, mirroring element-web's legacy
+/// `PAGINATE_SIZE`.
+pub const PAGE_SIZE: u16 = 50;
+
+/// The window is capped so a long-open room cannot grow without bound;
+/// element-web's new timeline VM caps at 1000 messages.
+pub const WINDOW_LIMIT: usize = 500;
+
+// -- Display model (crosses IPC) ------------------------------------------
+
+/// A timeline ready to render: resolved events with their grouping
+/// decorations, plus the pagination and read-marker state the scroll UX
+/// needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TimelineSnapshot {
+    pub room_id: String,
+    /// Renderable events, oldest first, with decorations computed.
+    pub events: Vec<DisplayEvent>,
+    /// Older events exist: back-pagination can fetch more.
+    pub has_more_history: bool,
+    /// The event the read marker sits at (`m.fully_read`, else the latest
+    /// read receipt); `None` hides the "new messages" divider.
+    pub read_marker_event_id: Option<String>,
+}
+
+/// One renderable timeline event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DisplayEvent {
+    pub event_id: String,
+    pub sender: String,
+    pub sender_name: String,
+    pub sender_avatar_url: Option<String>,
+    /// Milliseconds since the epoch.
+    pub ts: u64,
+    pub category: EventCategory,
+    pub content: Option<DisplayContent>,
+    /// The event this one replies to, when known.
+    pub reply_to: Option<ReplyPreview>,
+    /// Reactions, one entry per distinct emoji key.
+    pub reactions: Vec<Reaction>,
+    /// True when an edit replaced this event's content.
+    pub is_edited: bool,
+    /// Local-echo delivery state; `None` for events that came from the
+    /// server.
+    pub send_state: Option<SendState>,
+    /// Day-separator label to render before this event, if any.
+    pub date_separator: Option<String>,
+    /// Show the sender header (avatar + name) on this event.
+    pub show_sender: bool,
+}
+
+/// What kind of thing an event is, which decides how the UI renders it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventCategory {
+    /// `m.room.message` and friends: rendered as a chat bubble.
+    Message,
+    /// Membership and room state changes: rendered as a centered line.
+    System,
+    /// Anything unrecognized: rendered as a placeholder line.
+    Unknown,
+}
+
+/// The renderable content of an event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DisplayContent {
+    Message {
+        /// The `msgtype` (`m.text`, `m.notice`, `m.emote`, media types…).
+        msgtype: String,
+        /// The plain-text fallback — always present on messages.
+        body: String,
+        /// HTML rendering when the sender provided one.
+        formatted_body: Option<String>,
+        format: Option<String>,
+    },
+    /// A pre-formatted system line ("Alice joined the room").
+    System { summary: String },
+    /// An event type this client does not know.
+    Unknown { event_type: String },
+}
+
+/// A quote of the event being replied to. The snippet is resolved when
+/// the quoted event is in the loaded window; otherwise the UI falls back
+/// to a generic quote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReplyPreview {
+    pub event_id: String,
+    pub sender_name: Option<String>,
+    pub body: Option<String>,
+}
+
+/// One reaction emoji on an event, with everyone who reacted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Reaction {
+    pub key: String,
+    pub senders: Vec<String>,
+}
+
+/// Local-echo delivery state of an event this client sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SendState {
+    Sending,
+    Sent,
+    Failed { error: String },
+}
+
+// -- Window model (shell-side state) --------------------------------------
+
+/// What a [`TimelineWindow`] holds between fetches: the merged, resolved
+/// events of one room, in timeline order (oldest first).
+#[derive(Debug, Clone)]
+pub struct TimelineWindow {
+    room_id: String,
+    events: Vec<WindowEvent>,
+    /// Token for the next back-pagination fetch (`None`: at the start).
+    back_token: Option<String>,
+    has_more_history: bool,
+}
+
+/// One event in a [`TimelineWindow`], resolved for display but not yet
+/// decorated or aggregated.
+#[derive(Debug, Clone)]
+pub struct WindowEvent {
+    pub event_id: String,
+    pub sender: String,
+    pub sender_name: String,
+    pub sender_avatar_url: Option<String>,
+    /// Milliseconds since the epoch.
+    pub ts: u64,
+    pub content: WindowContent,
+    /// The relation this event carries, if any.
+    pub relation: Option<WindowRelation>,
+    /// Local-echo state; `None` for server events.
+    pub echo: Option<EchoState>,
+}
+
+/// Resolved content of a window event.
+#[derive(Debug, Clone)]
+pub enum WindowContent {
+    Message {
+        msgtype: String,
+        body: String,
+        formatted_body: Option<String>,
+        format: Option<String>,
+    },
+    System {
+        summary: String,
+    },
+    Unknown {
+        event_type: String,
+    },
+    /// The event's content was redacted; element-web hides such events.
+    Redacted,
+}
+
+/// A relation between this event and another: what it quotes, replaces,
+/// annotates, or redacts.
+#[derive(Debug, Clone)]
+pub enum WindowRelation {
+    Reply {
+        target: String,
+    },
+    /// An edit: the target's content is replaced by `content`.
+    Replacement {
+        target: String,
+        content: WindowContent,
+    },
+    /// A reaction: `key` on the target event.
+    Annotation {
+        target: String,
+        key: String,
+    },
+    /// A redaction: the target event is removed from the timeline.
+    Redaction {
+        target: String,
+    },
+}
+
+/// Delivery state of a local echo, tracked until the server confirms (or
+/// rejects) the send.
+#[derive(Debug, Clone)]
+pub enum EchoState {
+    Sending,
+    Sent,
+    Failed { error: String },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TimelineError {
+    #[error("room {0} is not known to the client")]
+    UnknownRoom(String),
+    #[error(transparent)]
+    Sdk(#[from] matrix_sdk::Error),
+}
+
+// -- Fetching --------------------------------------------------------------
+
+/// What to fetch: a page of at most `limit` events, older than `before`
+/// (a pagination token or event ID); `None` fetches the latest page.
+#[derive(Debug, Clone, Default)]
+pub struct TimelineFetch {
+    pub before: Option<String>,
+    pub limit: u16,
+}
+
+impl TimelineFetch {
+    /// The latest page of `limit` events.
+    pub fn latest(limit: u16) -> Self {
+        Self {
+            before: None,
+            limit,
+        }
+    }
+
+    /// The page older than the given token.
+    pub fn older_than(token: impl Into<String>, limit: u16) -> Self {
+        Self {
+            before: Some(token.into()),
+            limit,
+        }
+    }
+}
+
+impl TimelineWindow {
+    /// An empty window for a room, ready for its first fetch.
+    pub fn new(room_id: impl Into<String>) -> Self {
+        Self {
+            room_id: room_id.into(),
+            events: Vec::new(),
+            back_token: None,
+            has_more_history: false,
+        }
+    }
+
+    pub fn room_id(&self) -> &str {
+        &self.room_id
+    }
+
+    /// Whether older events exist beyond the loaded window.
+    pub fn has_more_history(&self) -> bool {
+        self.has_more_history
+    }
+
+    /// The token for the next back-pagination fetch, if any.
+    pub fn back_token(&self) -> Option<&str> {
+        self.back_token.as_deref()
+    }
+
+    /// Fetch one page and merge it into the window.
+    ///
+    /// Back-pagination merges the page in front of what is loaded; the
+    /// latest page replaces the overlap with what it carries. The window
+    /// is capped at [`WINDOW_LIMIT`] events, trimming the oldest.
+    pub async fn fetch_page(
+        &mut self,
+        client: &Client,
+        fetch: TimelineFetch,
+    ) -> Result<(), TimelineError> {
+        let room = client
+            .get_room(
+                &RoomId::parse(&self.room_id)
+                    .map_err(|_| TimelineError::UnknownRoom(self.room_id.clone()))?,
+            )
+            .ok_or_else(|| TimelineError::UnknownRoom(self.room_id.clone()))?;
+        let is_back_pagination = fetch.before.is_some();
+        let page = fetch_page(&room, fetch).await?;
+
+        if is_back_pagination {
+            self.merge_older(page.events, page.end_token, page.has_more);
+        } else {
+            self.merge_latest(page.events, page.end_token, page.has_more);
+        }
+        Ok(())
+    }
+
+    /// Merge a freshly fetched latest page: everything at or after the
+    /// page's oldest event is replaced, so re-selecting a room does not
+    /// duplicate events.
+    fn merge_latest(
+        &mut self,
+        events: Vec<WindowEvent>,
+        end_token: Option<String>,
+        has_more: bool,
+    ) {
+        if let Some(first) = events.first()
+            && let Some(position) = self
+                .events
+                .iter()
+                .position(|event| event.event_id == first.event_id)
+        {
+            self.events.drain(position..);
+        }
+        self.events.extend(events);
+        trim_oldest(&mut self.events);
+        // Without an end token, paginate from the oldest event still
+        // loaded — after trimming, so the token names a real event.
+        self.back_token =
+            end_token.or_else(|| self.events.first().map(|event| event.event_id.clone()));
+        self.has_more_history = has_more;
+    }
+
+    /// Merge a back-pagination page in front of the loaded window;
+    /// trimming drops the oldest, as element's unpagination does.
+    fn merge_older(&mut self, events: Vec<WindowEvent>, end_token: Option<String>, has_more: bool) {
+        self.events.splice(0..0, events);
+        trim_oldest(&mut self.events);
+        self.back_token = end_token;
+        self.has_more_history = has_more;
+    }
+
+    /// Append a live event (arrived through sync) to the window.
+    ///
+    /// Events already in the window are ignored; an event whose
+    /// `transaction_id` matches a local echo replaces that echo — the
+    /// server's copy of a message this client sent. Echoes live under
+    /// the event ID `txn:<transaction id>` until the server confirms.
+    pub fn append_live(&mut self, event: WindowEvent, transaction_id: Option<&str>) {
+        if self
+            .events
+            .iter()
+            .any(|existing| existing.event_id == event.event_id)
+        {
+            return;
+        }
+        if let Some(txn) = transaction_id {
+            let echo_id = format!("txn:{txn}");
+            if let Some(echo) = self
+                .events
+                .iter_mut()
+                .find(|existing| existing.event_id == echo_id)
+            {
+                *echo = event;
+                return;
+            }
+        }
+        self.events.push(event);
+        trim_oldest(&mut self.events);
+    }
+
+    /// The renderable snapshot: relations aggregated, decorations
+    /// computed. `read_marker` is the event the read marker sits at.
+    pub fn snapshot(&self, read_marker: Option<&str>) -> TimelineSnapshot {
+        build_snapshot(
+            &self.room_id,
+            &self.events,
+            self.has_more_history,
+            read_marker,
+        )
+    }
+}
+
+fn trim_oldest(events: &mut Vec<WindowEvent>) {
+    let excess = events.len().saturating_sub(WINDOW_LIMIT);
+    if excess > 0 {
+        events.drain(0..excess);
+    }
+}
+
+/// One fetched page, before it joins the window.
+struct Page {
+    events: Vec<WindowEvent>,
+    /// Token for the next back-pagination step.
+    end_token: Option<String>,
+    has_more: bool,
+}
+
+/// Fetch one page of the room's timeline, oldest event first.
+async fn fetch_page(room: &Room, fetch: TimelineFetch) -> Result<Page, TimelineError> {
+    let mut options = matrix_sdk::room::MessagesOptions::backward();
+    options.limit = fetch.limit.into();
+    if let Some(before) = &fetch.before {
+        options = options.from(before.as_str());
+    }
+    let messages = room.messages(options).await?;
+
+    // `/messages` ordering is the server's; normalize to oldest-first by
+    // (timestamp, event ID) so pagination and grouping are deterministic.
+    let mut chunk = messages.chunk;
+    chunk.sort_by(|a, b| {
+        (timestamp_of(a), a.event_id().map(|id| id.to_string()))
+            .cmp(&(timestamp_of(b), b.event_id().map(|id| id.to_string())))
+    });
+
+    let senders = unique_senders(&chunk);
+    let names = resolve_sender_names(room, &senders).await;
+
+    let events = chunk
+        .iter()
+        .filter_map(|event| resolve_event(event, &names))
+        .collect();
+
+    // A full page means the server may have more history above it.
+    let has_more = chunk.len() as u16 == fetch.limit;
+
+    Ok(Page {
+        events,
+        end_token: messages.end.clone(),
+        has_more,
+    })
+}
+
+fn timestamp_of(event: &TimelineEvent) -> u64 {
+    event.timestamp.map_or(0, |ts| u64::from(ts.get()))
+}
+
+/// The distinct senders of a chunk, for batched name resolution.
+fn unique_senders(chunk: &[TimelineEvent]) -> Vec<String> {
+    let mut senders = Vec::new();
+    for event in chunk {
+        let sender = match &event.kind {
+            matrix_sdk::deserialized_responses::TimelineEventKind::PlainText { event } => event
+                .deserialize()
+                .ok()
+                .map(|event| event.sender().to_string()),
+            matrix_sdk::deserialized_responses::TimelineEventKind::Decrypted(decrypted) => {
+                decrypted
+                    .event
+                    .deserialize()
+                    .ok()
+                    .map(|event| event.sender().to_string())
+            }
+            // Unable-to-decrypt events carry no readable sender.
+            matrix_sdk::deserialized_responses::TimelineEventKind::UnableToDecrypt { .. } => None,
+        };
+        if let Some(sender) = sender
+            && !senders.contains(&sender)
+        {
+            senders.push(sender);
+        }
+    }
+    senders
+}
+
+/// Resolve display names from the room's synced members; senders whose
+/// membership was never synced fall back to their localpart.
+async fn resolve_sender_names(
+    room: &Room,
+    senders: &[String],
+) -> HashMap<String, (String, Option<String>)> {
+    let mut names = HashMap::new();
+    for sender in senders {
+        let Ok(user_id) = sender.parse::<OwnedUserId>() else {
+            continue;
+        };
+        let (display_name, avatar_url) = match room.get_member_no_sync(&user_id).await {
+            Ok(Some(member)) => (
+                member
+                    .display_name()
+                    .map(|name| name.to_string())
+                    .unwrap_or_else(|| user_id.localpart().to_string()),
+                member.avatar_url().map(|url| url.to_string()),
+            ),
+            _ => (user_id.localpart().to_string(), None),
+        };
+        names.insert(sender.clone(), (display_name, avatar_url));
+    }
+    names
+}
+
+/// Resolve one raw timeline event into a window event, or `None` when it
+/// carries nothing renderable.
+fn resolve_event(
+    event: &TimelineEvent,
+    names: &HashMap<String, (String, Option<String>)>,
+) -> Option<WindowEvent> {
+    let ts = event.timestamp.map_or(0, |ts| u64::from(ts.get()));
+    match &event.kind {
+        matrix_sdk::deserialized_responses::TimelineEventKind::PlainText { event } => {
+            let timeline = event.deserialize().ok()?;
+            resolve_sync_timeline(&timeline, names, ts)
+        }
+        matrix_sdk::deserialized_responses::TimelineEventKind::Decrypted(decrypted) => {
+            let timeline = decrypted.event.deserialize().ok()?;
+            resolve_plain_timeline(&timeline, names)
+        }
+        // Until Phase 7, encrypted rooms deliver undecryptable events;
+        // they stay out of the timeline rather than show as noise.
+        matrix_sdk::deserialized_responses::TimelineEventKind::UnableToDecrypt { .. } => None,
+    }
+}
+
+/// Everything a resolved event shares, whatever its exact type.
+#[derive(Clone)]
+struct EventBase {
+    event_id: String,
+    sender: String,
+    sender_name: String,
+    sender_avatar_url: Option<String>,
+    ts: u64,
+}
+
+impl EventBase {
+    fn window_event(
+        &self,
+        content: WindowContent,
+        relation: Option<WindowRelation>,
+    ) -> WindowEvent {
+        WindowEvent {
+            event_id: self.event_id.clone(),
+            sender: self.sender.clone(),
+            sender_name: self.sender_name.clone(),
+            sender_avatar_url: self.sender_avatar_url.clone(),
+            ts: self.ts,
+            content,
+            relation,
+            echo: None,
+        }
+    }
+}
+
+fn base_for(
+    event_id: &str,
+    sender: &str,
+    ts: u64,
+    names: &HashMap<String, (String, Option<String>)>,
+) -> EventBase {
+    let (sender_name, sender_avatar_url) = names.get(sender).cloned().unwrap_or_else(|| {
+        (
+            sender
+                .rsplit_once(':')
+                .map_or_else(|| sender.to_string(), |(name, _)| name.to_string()),
+            None,
+        )
+    });
+    EventBase {
+        event_id: event_id.to_string(),
+        sender: sender.to_string(),
+        sender_name,
+        sender_avatar_url,
+        ts,
+    }
+}
+
+fn resolve_sync_timeline(
+    timeline: &AnySyncTimelineEvent,
+    names: &HashMap<String, (String, Option<String>)>,
+    ts: u64,
+) -> Option<WindowEvent> {
+    match timeline {
+        AnySyncTimelineEvent::MessageLike(message) => {
+            let base = base_for(
+                message.event_id().as_ref(),
+                message.sender().as_ref(),
+                ts,
+                names,
+            );
+            match message {
+                AnySyncMessageLikeEvent::RoomMessage(SyncMessageLikeEvent::Original(original)) => {
+                    resolve_room_message(&base, &original.content)
+                }
+                AnySyncMessageLikeEvent::RoomMessage(SyncMessageLikeEvent::Redacted(_)) => {
+                    Some(base.window_event(WindowContent::Redacted, None))
+                }
+                AnySyncMessageLikeEvent::Reaction(SyncMessageLikeEvent::Original(original)) => {
+                    Some(base.window_event(
+                        WindowContent::Unknown {
+                            event_type: "m.reaction".to_string(),
+                        },
+                        Some(WindowRelation::Annotation {
+                            target: original.content.relates_to.event_id.to_string(),
+                            key: original.content.relates_to.key.clone(),
+                        }),
+                    ))
+                }
+                AnySyncMessageLikeEvent::Reaction(SyncMessageLikeEvent::Redacted(_)) => {
+                    Some(base.window_event(WindowContent::Redacted, None))
+                }
+                AnySyncMessageLikeEvent::RoomRedaction(SyncRoomRedactionEvent::Original(
+                    original,
+                )) => {
+                    Some(
+                        base.window_event(
+                            WindowContent::Unknown {
+                                event_type: "m.room.redaction".to_string(),
+                            },
+                            original.content.redacts.as_ref().map(|target| {
+                                WindowRelation::Redaction {
+                                    target: target.to_string(),
+                                }
+                            }),
+                        ),
+                    )
+                }
+                AnySyncMessageLikeEvent::RoomRedaction(SyncRoomRedactionEvent::Redacted(_)) => {
+                    Some(base.window_event(WindowContent::Redacted, None))
+                }
+                // Stickers, calls, polls, verification, MSC types: phase 6+.
+                other => Some(base.window_event(
+                    WindowContent::Unknown {
+                        event_type: other.event_type().to_string(),
+                    },
+                    None,
+                )),
+            }
+        }
+        AnySyncTimelineEvent::State(state) => {
+            let base = base_for(
+                state.event_id().as_ref(),
+                state.sender().as_ref(),
+                ts,
+                names,
+            );
+            Some(resolve_sync_state(state, base))
+        }
+    }
+}
+
+fn resolve_plain_timeline(
+    timeline: &AnyTimelineEvent,
+    names: &HashMap<String, (String, Option<String>)>,
+) -> Option<WindowEvent> {
+    match timeline {
+        AnyTimelineEvent::MessageLike(message) => {
+            let ts = u64::from(message.origin_server_ts().get());
+            let base = base_for(
+                message.event_id().as_ref(),
+                message.sender().as_ref(),
+                ts,
+                names,
+            );
+            match message {
+                AnyMessageLikeEvent::RoomMessage(MessageLikeEvent::Original(original)) => {
+                    resolve_room_message(&base, &original.content)
+                }
+                AnyMessageLikeEvent::RoomMessage(MessageLikeEvent::Redacted(_)) => {
+                    Some(base.window_event(WindowContent::Redacted, None))
+                }
+                AnyMessageLikeEvent::Reaction(MessageLikeEvent::Original(original)) => {
+                    Some(base.window_event(
+                        WindowContent::Unknown {
+                            event_type: "m.reaction".to_string(),
+                        },
+                        Some(WindowRelation::Annotation {
+                            target: original.content.relates_to.event_id.to_string(),
+                            key: original.content.relates_to.key.clone(),
+                        }),
+                    ))
+                }
+                AnyMessageLikeEvent::Reaction(MessageLikeEvent::Redacted(_)) => {
+                    Some(base.window_event(WindowContent::Redacted, None))
+                }
+                AnyMessageLikeEvent::RoomRedaction(
+                    ruma::events::room::redaction::RoomRedactionEvent::Original(original),
+                ) => {
+                    Some(
+                        base.window_event(
+                            WindowContent::Unknown {
+                                event_type: "m.room.redaction".to_string(),
+                            },
+                            original.content.redacts.as_ref().map(|target| {
+                                WindowRelation::Redaction {
+                                    target: target.to_string(),
+                                }
+                            }),
+                        ),
+                    )
+                }
+                AnyMessageLikeEvent::RoomRedaction(
+                    ruma::events::room::redaction::RoomRedactionEvent::Redacted(_),
+                ) => Some(base.window_event(WindowContent::Redacted, None)),
+                other => Some(base.window_event(
+                    WindowContent::Unknown {
+                        event_type: other.event_type().to_string(),
+                    },
+                    None,
+                )),
+            }
+        }
+        AnyTimelineEvent::State(state) => {
+            let ts = u64::from(state.origin_server_ts().get());
+            let base = base_for(
+                state.event_id().as_ref(),
+                state.sender().as_ref(),
+                ts,
+                names,
+            );
+            Some(resolve_plain_state(state, base))
+        }
+    }
+}
+
+fn resolve_room_message(
+    base: &EventBase,
+    content: &RoomMessageEventContent,
+) -> Option<WindowEvent> {
+    let relation = match content.relates_to.as_ref() {
+        Some(Relation::Reply(reply)) => Some(WindowRelation::Reply {
+            target: reply.in_reply_to.event_id.to_string(),
+        }),
+        Some(Relation::Replacement(replacement)) => {
+            // An edit carries the target's new content.
+            let new_content = message_content(&replacement.new_content.msgtype);
+            Some(WindowRelation::Replacement {
+                target: replacement.event_id.to_string(),
+                content: new_content,
+            })
+        }
+        // Thread relations and custom relation types: phase 9+.
+        _ => None,
+    };
+
+    Some(base.window_event(message_content(&content.msgtype), relation))
+}
+
+/// The display fields of a message: the msgtype string, the plain body,
+/// and the HTML rendering when the msgtype carries one.
+fn message_content(msgtype: &MessageType) -> WindowContent {
+    let formatted = match msgtype {
+        MessageType::Text(text) => text.formatted.as_ref(),
+        MessageType::Notice(notice) => notice.formatted.as_ref(),
+        MessageType::Emote(emote) => emote.formatted.as_ref(),
+        // Media msgtypes have no HTML rendering.
+        _ => None,
+    };
+    WindowContent::Message {
+        msgtype: msgtype.msgtype().to_string(),
+        body: msgtype.body().to_string(),
+        formatted_body: formatted.map(|formatted| formatted.body.clone()),
+        format: formatted.map(|_| "org.matrix.custom.html".to_string()),
+    }
+}
+
+fn resolve_sync_state(state: &AnySyncStateEvent, base: EventBase) -> WindowEvent {
+    match state {
+        AnySyncStateEvent::RoomMember(SyncStateEvent::Original(member)) => {
+            membership_event(base, &member.content)
+        }
+        AnySyncStateEvent::RoomMember(SyncStateEvent::Redacted(_)) => {
+            base.window_event(WindowContent::Redacted, None)
+        }
+        AnySyncStateEvent::RoomName(SyncStateEvent::Original(event)) => {
+            state_summary(base, &event.content.name, "changed the room name")
+        }
+        AnySyncStateEvent::RoomTopic(SyncStateEvent::Original(event)) => {
+            state_summary(base, &event.content.topic, "changed the room topic")
+        }
+        other => base.window_event(
+            WindowContent::Unknown {
+                event_type: other.event_type().to_string(),
+            },
+            None,
+        ),
+    }
+}
+
+fn resolve_plain_state(state: &ruma::events::AnyStateEvent, base: EventBase) -> WindowEvent {
+    match state {
+        ruma::events::AnyStateEvent::RoomMember(StateEvent::Original(member)) => {
+            membership_event(base, &member.content)
+        }
+        ruma::events::AnyStateEvent::RoomMember(StateEvent::Redacted(_)) => {
+            base.window_event(WindowContent::Redacted, None)
+        }
+        other => base.window_event(
+            WindowContent::Unknown {
+                event_type: other.event_type().to_string(),
+            },
+            None,
+        ),
+    }
+}
+
+fn membership_event(base: EventBase, content: &RoomMemberEventContent) -> WindowEvent {
+    match membership_summary(content) {
+        Some(summary) => base.window_event(WindowContent::System { summary }, None),
+        None => base.window_event(
+            WindowContent::Unknown {
+                event_type: "m.room.member".to_string(),
+            },
+            None,
+        ),
+    }
+}
+
+fn state_summary(base: EventBase, value: &str, fallback: &str) -> WindowEvent {
+    let summary = if value.is_empty() {
+        format!("{} {fallback}", base.sender_name)
+    } else {
+        format!("{} {fallback} to “{value}”", base.sender_name)
+    };
+    base.window_event(WindowContent::System { summary }, None)
+}
+
+/// A human-readable line for a membership change, element-web style.
+fn membership_summary(content: &RoomMemberEventContent) -> Option<String> {
+    let name = content.displayname.as_deref().unwrap_or("Someone");
+    let summary = match content.membership {
+        MembershipState::Join => format!("{name} joined the room"),
+        MembershipState::Invite => format!("{name} was invited"),
+        MembershipState::Leave => format!("{name} left the room"),
+        MembershipState::Ban => format!("{name} was banned"),
+        MembershipState::Knock => format!("{name} knocked"),
+        // Custom membership states: no known summary.
+        _ => return None,
+    };
+    Some(summary)
+}
+
+// -- Snapshot: aggregation + decoration ------------------------------------
+
+/// Aggregate the window's relations and decorate the result for display:
+/// day separators and same-sender runs (element-web's grouper rules),
+/// reaction chips, edit markers, reply quotes.
+fn build_snapshot(
+    room_id: &str,
+    window: &[WindowEvent],
+    has_more_history: bool,
+    read_marker: Option<&str>,
+) -> TimelineSnapshot {
+    // Index targets by event ID for relation lookups.
+    let mut by_id: HashMap<&str, usize> = HashMap::new();
+    for (index, event) in window.iter().enumerate() {
+        by_id.entry(event.event_id.as_str()).or_insert(index);
+    }
+
+    // Apply relations: edits replace, reactions collect, redactions hide.
+    let mut contents: Vec<WindowContent> =
+        window.iter().map(|event| event.content.clone()).collect();
+    let mut edited: Vec<bool> = vec![false; window.len()];
+    let mut hidden: Vec<bool> = vec![false; window.len()];
+    let mut reactions: Vec<Vec<Reaction>> = vec![Vec::new(); window.len()];
+
+    for (index, event) in window.iter().enumerate() {
+        match &event.relation {
+            Some(WindowRelation::Annotation { target, key }) => {
+                if let Some(&target_index) = by_id.get(target.as_str()) {
+                    add_reaction(&mut reactions[target_index], key, &event.sender_name);
+                }
+                hidden[index] = true; // reactions never render alone
+            }
+            Some(WindowRelation::Replacement { target, content }) => {
+                if let Some(&target_index) = by_id.get(target.as_str()) {
+                    contents[target_index] = content.clone();
+                    edited[target_index] = true;
+                }
+                hidden[index] = true; // edits never render alone
+            }
+            Some(WindowRelation::Redaction { target }) => {
+                if let Some(&target_index) = by_id.get(target.as_str()) {
+                    hidden[target_index] = true;
+                    reactions[target_index].clear();
+                }
+                hidden[index] = true; // redactions never render alone
+            }
+            Some(WindowRelation::Reply { .. }) | None => {}
+        }
+    }
+
+    // Redacted content hides too (element-web drops redacted events).
+    for (index, content) in contents.iter().enumerate() {
+        if matches!(content, WindowContent::Redacted) {
+            hidden[index] = true;
+        }
+    }
+
+    // Visible events, in order.
+    let visible: Vec<usize> = (0..window.len()).filter(|&index| !hidden[index]).collect();
+
+    let mut events = Vec::with_capacity(visible.len());
+    let mut previous: Option<(EventCategory, String, NaiveDate)> = None;
+    for &index in &visible {
+        let event = &window[index];
+        let date = local_date(event.ts);
+        let content = contents[index].clone();
+        let category = match &content {
+            WindowContent::Message { .. } => EventCategory::Message,
+            WindowContent::System { .. } => EventCategory::System,
+            WindowContent::Unknown { .. } | WindowContent::Redacted => EventCategory::Unknown,
+        };
+
+        // Day separator: a new calendar day, or the very beginning of
+        // the room's history (element-web's `wantsDateSeparator`).
+        let date_separator = match previous {
+            None if !has_more_history => Some(date_label(date)),
+            Some((_, _, previous_date)) if previous_date != date => Some(date_label(date)),
+            _ => None,
+        };
+
+        // Same-sender run: the header shows on the first message of a
+        // run; any non-message event or day change breaks the run.
+        let show_sender = !matches!(
+            (&category, &previous),
+            (
+                EventCategory::Message,
+                Some((EventCategory::Message, previous_sender, previous_date))
+            ) if previous_sender == &event.sender && previous_date == &date
+        );
+
+        let reply_to = match &event.relation {
+            Some(WindowRelation::Reply { target }) => {
+                let quoted = by_id.get(target.as_str()).and_then(|&target_index| {
+                    (!hidden[target_index]).then_some(&window[target_index])
+                });
+                Some(ReplyPreview {
+                    event_id: target.clone(),
+                    sender_name: quoted.map(|event| event.sender_name.clone()),
+                    body: quoted.and_then(|event| {
+                        match &contents[by_id[event.event_id.as_str()]] {
+                            WindowContent::Message { body, .. } => Some(body.clone()),
+                            _ => None,
+                        }
+                    }),
+                })
+            }
+            _ => None,
+        };
+
+        events.push(DisplayEvent {
+            event_id: event.event_id.clone(),
+            sender: event.sender.clone(),
+            sender_name: event.sender_name.clone(),
+            sender_avatar_url: event.sender_avatar_url.clone(),
+            ts: event.ts,
+            category,
+            content: Some(display_content(&content)),
+            reply_to,
+            reactions: reactions[index].clone(),
+            is_edited: edited[index],
+            send_state: event.echo.as_ref().map(SendState::from),
+            date_separator,
+            show_sender,
+        });
+
+        previous = Some((category, event.sender.clone(), date));
+    }
+
+    TimelineSnapshot {
+        room_id: room_id.to_string(),
+        events,
+        has_more_history,
+        read_marker_event_id: read_marker.map(str::to_string),
+    }
+}
+
+fn display_content(content: &WindowContent) -> DisplayContent {
+    match content {
+        WindowContent::Message {
+            msgtype,
+            body,
+            formatted_body,
+            format,
+        } => DisplayContent::Message {
+            msgtype: msgtype.clone(),
+            body: body.clone(),
+            formatted_body: formatted_body.clone(),
+            format: format.clone(),
+        },
+        WindowContent::System { summary } => DisplayContent::System {
+            summary: summary.clone(),
+        },
+        WindowContent::Unknown { event_type } => DisplayContent::Unknown {
+            event_type: event_type.clone(),
+        },
+        WindowContent::Redacted => DisplayContent::Unknown {
+            event_type: "redacted".to_string(),
+        },
+    }
+}
+
+fn add_reaction(reactions: &mut Vec<Reaction>, key: &str, sender_name: &str) {
+    if let Some(reaction) = reactions.iter_mut().find(|reaction| reaction.key == key) {
+        if !reaction.senders.iter().any(|sender| sender == sender_name) {
+            reaction.senders.push(sender_name.to_string());
+        }
+    } else {
+        reactions.push(Reaction {
+            key: key.to_string(),
+            senders: vec![sender_name.to_string()],
+        });
+    }
+}
+
+impl From<&EchoState> for SendState {
+    fn from(echo: &EchoState) -> Self {
+        match echo {
+            EchoState::Sending => SendState::Sending,
+            EchoState::Sent => SendState::Sent,
+            EchoState::Failed { error } => SendState::Failed {
+                error: error.clone(),
+            },
+        }
+    }
+}
+
+// -- Dates ------------------------------------------------------------------
+
+/// The calendar day a timestamp falls on, in the machine's timezone.
+fn local_date(ts: u64) -> NaiveDate {
+    match Local
+        .timestamp_millis_opt(ts.min(i64::MAX as u64) as i64)
+        .single()
+    {
+        Some(datetime) => datetime.date_naive(),
+        // A timestamp outside chrono's range: give it its own day so it
+        // still separates cleanly.
+        None => NaiveDate::from_ymd_opt(1970, 1, 1).unwrap(),
+    }
+}
+
+/// The separator label: Today / Yesterday / weekday within the week /
+/// full date — element-web's `DateSeparatorViewModel` rules.
+fn date_label(date: NaiveDate) -> String {
+    date_label_with(date, local_date(now_millis()))
+}
+
+fn date_label_with(date: NaiveDate, today: NaiveDate) -> String {
+    if date == today {
+        return "Today".to_string();
+    }
+    if let Some(yesterday) = today.checked_sub_days(chrono::Days::new(1))
+        && date == yesterday
+    {
+        return "Yesterday".to_string();
+    }
+    if (today - date).num_days() < 7 {
+        return date.format("%A").to_string();
+    }
+    date.format("%d %B %Y").to_string()
+}
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock_hs::{MockHomeserver, signed_in_client};
+    use chrono::Days;
+    use matrix_sdk::config::SyncSettings;
+
+    const SYNC_PATH: &str = "/_matrix/client/v3/sync";
+    const MESSAGES_PATH: &str = "/_matrix/client/v3/rooms/!general:example.org/messages";
+
+    /// Noon of `offset` days from today, in the machine's timezone, in
+    /// milliseconds since the epoch. Fixture timestamps anchor to it so
+    /// date-separator labels stay deterministic whenever tests run.
+    fn day_noon_ms(offset: i64) -> u64 {
+        let today = Local::now().date_naive();
+        let days = Days::new(offset.unsigned_abs());
+        let date = if offset < 0 {
+            today.checked_sub_days(days).expect("date in range")
+        } else {
+            today.checked_add_days(days).expect("date in range")
+        };
+        noon_ms(date)
+    }
+
+    fn noon_ms(date: NaiveDate) -> u64 {
+        let noon = date.and_hms_opt(12, 0, 0).expect("noon exists");
+        u64::try_from(
+            Local
+                .from_local_datetime(&noon)
+                .single()
+                .expect("noon is unambiguous")
+                .timestamp_millis(),
+        )
+        .expect("positive millis")
+    }
+
+    fn message_event(id: &str, sender_name: &str, ts: u64, body: &str) -> WindowEvent {
+        WindowEvent {
+            event_id: id.to_string(),
+            sender: format!("@{sender_name}:example.org"),
+            sender_name: sender_name.to_string(),
+            sender_avatar_url: None,
+            ts,
+            content: WindowContent::Message {
+                msgtype: "m.text".to_string(),
+                body: body.to_string(),
+                formatted_body: None,
+                format: None,
+            },
+            relation: None,
+            echo: None,
+        }
+    }
+
+    /// An event whose only content is its relation — reactions, edits and
+    /// redactions carry no renderable payload of their own.
+    fn relation_event(
+        id: &str,
+        sender_name: &str,
+        ts: u64,
+        relation: WindowRelation,
+    ) -> WindowEvent {
+        WindowEvent {
+            event_id: id.to_string(),
+            sender: format!("@{sender_name}:example.org"),
+            sender_name: sender_name.to_string(),
+            sender_avatar_url: None,
+            ts,
+            content: WindowContent::Unknown {
+                event_type: "m.room.message".to_string(),
+            },
+            relation: Some(relation),
+            echo: None,
+        }
+    }
+
+    fn event_ids(snapshot: &TimelineSnapshot) -> Vec<String> {
+        snapshot
+            .events
+            .iter()
+            .map(|event| event.event_id.clone())
+            .collect()
+    }
+
+    // -- Grouping + decoration ------------------------------------------------
+
+    #[test]
+    fn groups_consecutive_messages_from_one_sender() {
+        let noon = day_noon_ms(0);
+        let window = vec![
+            message_event("$1", "bob", noon - 3000, "one"),
+            message_event("$2", "bob", noon - 2000, "two"),
+            message_event("$3", "alice", noon - 1000, "three"),
+        ];
+        let snapshot = build_snapshot("!general:example.org", &window, false, None);
+        assert_eq!(event_ids(&snapshot), vec!["$1", "$2", "$3"]);
+        // The window starts here, so the first event carries the separator.
+        assert_eq!(snapshot.events[0].date_separator.as_deref(), Some("Today"));
+        assert!(snapshot.events[1].date_separator.is_none());
+        // The header shows on the first message of a same-sender run only.
+        assert!(snapshot.events[0].show_sender);
+        assert!(!snapshot.events[1].show_sender);
+        assert!(snapshot.events[2].show_sender);
+    }
+
+    #[test]
+    fn separates_days_and_breaks_sender_runs() {
+        let window = vec![
+            message_event("$1", "bob", day_noon_ms(-1), "yesterday"),
+            message_event("$2", "bob", day_noon_ms(-1) + 1000, "yesterday two"),
+            message_event("$3", "bob", day_noon_ms(0), "today"),
+        ];
+        let snapshot = build_snapshot("!general:example.org", &window, false, None);
+        assert_eq!(
+            snapshot.events[0].date_separator.as_deref(),
+            Some("Yesterday")
+        );
+        assert!(snapshot.events[1].date_separator.is_none());
+        assert_eq!(snapshot.events[2].date_separator.as_deref(), Some("Today"));
+        // A day change breaks the run even though bob sent both messages.
+        assert!(snapshot.events[2].show_sender);
+    }
+
+    #[test]
+    fn no_separator_when_history_continues_above() {
+        let noon = day_noon_ms(0);
+        let window = vec![message_event("$1", "bob", noon, "one")];
+        let snapshot = build_snapshot("!general:example.org", &window, true, None);
+        // Older events exist above: the loaded window is not the start.
+        assert!(snapshot.events[0].date_separator.is_none());
+        assert!(snapshot.has_more_history);
+    }
+
+    // -- Relations: edits, reactions, redactions --------------------------------
+
+    #[test]
+    fn edits_replace_target_content() {
+        let noon = day_noon_ms(0);
+        let window = vec![
+            message_event("$1", "bob", noon - 2000, "hello"),
+            relation_event(
+                "$2",
+                "bob",
+                noon - 1000,
+                WindowRelation::Replacement {
+                    target: "$1".to_string(),
+                    content: WindowContent::Message {
+                        msgtype: "m.text".to_string(),
+                        body: "hello edited".to_string(),
+                        formatted_body: None,
+                        format: None,
+                    },
+                },
+            ),
+        ];
+        let snapshot = build_snapshot("!general:example.org", &window, false, None);
+        // The edit itself never renders alone.
+        assert_eq!(event_ids(&snapshot), vec!["$1"]);
+        let edited = &snapshot.events[0];
+        assert!(edited.is_edited);
+        assert_eq!(
+            edited.content,
+            Some(DisplayContent::Message {
+                msgtype: "m.text".to_string(),
+                body: "hello edited".to_string(),
+                formatted_body: None,
+                format: None,
+            })
+        );
+    }
+
+    #[test]
+    fn reactions_collect_per_key() {
+        let noon = day_noon_ms(0);
+        let window = vec![
+            message_event("$1", "bob", noon - 4000, "hi"),
+            relation_event(
+                "$2",
+                "alice",
+                noon - 3000,
+                WindowRelation::Annotation {
+                    target: "$1".to_string(),
+                    key: "👍".to_string(),
+                },
+            ),
+            relation_event(
+                "$3",
+                "bob",
+                noon - 2000,
+                WindowRelation::Annotation {
+                    target: "$1".to_string(),
+                    key: "👍".to_string(),
+                },
+            ),
+            relation_event(
+                "$4",
+                "carol",
+                noon - 1000,
+                WindowRelation::Annotation {
+                    target: "$1".to_string(),
+                    key: "🎉".to_string(),
+                },
+            ),
+        ];
+        let snapshot = build_snapshot("!general:example.org", &window, false, None);
+        assert_eq!(event_ids(&snapshot), vec!["$1"]);
+        let reactions = &snapshot.events[0].reactions;
+        assert_eq!(reactions.len(), 2);
+        assert_eq!(reactions[0].key, "👍");
+        assert_eq!(
+            reactions[0].senders,
+            vec!["alice".to_string(), "bob".to_string()]
+        );
+        assert_eq!(reactions[1].key, "🎉");
+        assert_eq!(reactions[1].senders, vec!["carol".to_string()]);
+    }
+
+    #[test]
+    fn redactions_hide_their_target() {
+        let noon = day_noon_ms(0);
+        let window = vec![
+            message_event("$1", "bob", noon - 2000, "oops"),
+            relation_event(
+                "$2",
+                "bob",
+                noon - 1000,
+                WindowRelation::Redaction {
+                    target: "$1".to_string(),
+                },
+            ),
+            message_event("$3", "alice", noon, "still here"),
+        ];
+        let snapshot = build_snapshot("!general:example.org", &window, false, None);
+        assert_eq!(event_ids(&snapshot), vec!["$3"]);
+    }
+
+    #[test]
+    fn reply_previews_resolve_from_the_window() {
+        let noon = day_noon_ms(0);
+        let window = vec![
+            message_event("$1", "bob", noon - 3000, "hello there"),
+            relation_event(
+                "$2",
+                "alice",
+                noon - 2000,
+                WindowRelation::Reply {
+                    target: "$1".to_string(),
+                },
+            ),
+            relation_event(
+                "$3",
+                "alice",
+                noon - 1000,
+                WindowRelation::Reply {
+                    target: "$unloaded".to_string(),
+                },
+            ),
+        ];
+        let snapshot = build_snapshot("!general:example.org", &window, false, None);
+        // The quoted event renders too — a reply never hides its target.
+        assert_eq!(event_ids(&snapshot), vec!["$1", "$2", "$3"]);
+        let quoted = snapshot.events[1].reply_to.as_ref().expect("reply preview");
+        assert_eq!(quoted.event_id, "$1");
+        assert_eq!(quoted.sender_name.as_deref(), Some("bob"));
+        assert_eq!(quoted.body.as_deref(), Some("hello there"));
+        // The quoted event is outside the window: generic fallback.
+        let fallback = snapshot.events[2]
+            .reply_to
+            .as_ref()
+            .expect("fallback preview");
+        assert_eq!(fallback.event_id, "$unloaded");
+        assert_eq!(fallback.sender_name, None);
+        assert_eq!(fallback.body, None);
+    }
+
+    // -- Local echoes ------------------------------------------------------------
+
+    #[test]
+    fn echoes_carry_send_state() {
+        let noon = day_noon_ms(0);
+        let mut sending = message_event("txn:abc123", "alice", noon - 2000, "sending");
+        sending.echo = Some(EchoState::Sending);
+        let mut failed = message_event("txn:def456", "alice", noon - 1000, "failed");
+        failed.echo = Some(EchoState::Failed {
+            error: "network down".to_string(),
+        });
+        let window = vec![
+            sending,
+            failed,
+            message_event("$1", "bob", noon, "from the server"),
+        ];
+        let snapshot = build_snapshot("!general:example.org", &window, false, None);
+        assert_eq!(snapshot.events[0].send_state, Some(SendState::Sending));
+        assert_eq!(
+            snapshot.events[1].send_state,
+            Some(SendState::Failed {
+                error: "network down".to_string()
+            })
+        );
+        assert_eq!(snapshot.events[2].send_state, None);
+    }
+
+    // -- Window merging ------------------------------------------------------------
+
+    #[test]
+    fn latest_page_replaces_the_overlap() {
+        let mut window = TimelineWindow::new("!general:example.org");
+        let noon = day_noon_ms(0);
+        window.merge_latest(
+            vec![
+                message_event("$1", "bob", noon - 3000, "one"),
+                message_event("$2", "bob", noon - 2000, "two"),
+            ],
+            Some("t1".to_string()),
+            false,
+        );
+        // A refetch carries newer copies of overlapping events.
+        window.merge_latest(
+            vec![
+                message_event("$2", "bob", noon - 2000, "two v2"),
+                message_event("$3", "alice", noon - 1000, "three"),
+            ],
+            Some("t2".to_string()),
+            false,
+        );
+        let ids: Vec<String> = window
+            .events
+            .iter()
+            .map(|event| event.event_id.clone())
+            .collect();
+        assert_eq!(ids, vec!["$1", "$2", "$3"]);
+        assert_eq!(window.back_token(), Some("t2"));
+    }
+
+    #[test]
+    fn older_page_prepends() {
+        let mut window = TimelineWindow::new("!general:example.org");
+        let noon = day_noon_ms(0);
+        window.merge_latest(
+            vec![
+                message_event("$2", "bob", noon - 2000, "two"),
+                message_event("$3", "alice", noon - 1000, "three"),
+            ],
+            Some("t1".to_string()),
+            true,
+        );
+        window.merge_older(
+            vec![message_event("$1", "bob", noon - 3000, "one")],
+            None,
+            false,
+        );
+        let ids: Vec<String> = window
+            .events
+            .iter()
+            .map(|event| event.event_id.clone())
+            .collect();
+        assert_eq!(ids, vec!["$1", "$2", "$3"]);
+        assert!(!window.has_more_history());
+    }
+
+    #[test]
+    fn window_trims_oldest_events() {
+        let mut window = TimelineWindow::new("!general:example.org");
+        let noon = day_noon_ms(0);
+        let events: Vec<WindowEvent> = (0..=WINDOW_LIMIT)
+            .map(|index| message_event(&format!("$e{index}"), "bob", noon + index as u64, "msg"))
+            .collect();
+        window.merge_latest(events, None, false);
+        assert_eq!(window.events.len(), WINDOW_LIMIT);
+        // Trimming drops the oldest; the fallback token names the oldest
+        // event that survived.
+        assert_eq!(window.events.first().unwrap().event_id, "$e1");
+        assert_eq!(window.back_token(), Some("$e1"));
+    }
+
+    #[test]
+    fn live_events_dedupe_and_replace_echoes() {
+        let mut window = TimelineWindow::new("!general:example.org");
+        let noon = day_noon_ms(0);
+        let mut echo = message_event("txn:abc", "alice", noon - 1000, "hi");
+        echo.echo = Some(EchoState::Sending);
+        window.events.push(echo);
+
+        // A duplicate of an already-loaded event is ignored.
+        window.append_live(message_event("$1", "bob", noon, "one"), None);
+        window.append_live(message_event("$1", "bob", noon, "one again"), None);
+        assert_eq!(window.events.len(), 2);
+
+        // The server's copy of an echo replaces it in place.
+        window.append_live(message_event("$1", "alice", noon - 1000, "hi"), Some("abc"));
+        assert_eq!(window.events.len(), 2);
+        assert_eq!(window.events[1].event_id, "$1");
+        assert!(window.events[1].echo.is_none());
+    }
+
+    // -- Content summaries -----------------------------------------------------------
+
+    #[test]
+    fn membership_events_summarize() {
+        let join: RoomMemberEventContent =
+            serde_json::from_str(r#"{"membership": "join", "displayname": "Carol"}"#).unwrap();
+        assert_eq!(
+            membership_summary(&join).as_deref(),
+            Some("Carol joined the room")
+        );
+        let leave: RoomMemberEventContent =
+            serde_json::from_str(r#"{"membership": "leave"}"#).unwrap();
+        assert_eq!(
+            membership_summary(&leave).as_deref(),
+            Some("Someone left the room")
+        );
+    }
+
+    #[test]
+    fn state_events_summarize() {
+        let base = EventBase {
+            event_id: "$1".to_string(),
+            sender: "@alice:example.org".to_string(),
+            sender_name: "Alice".to_string(),
+            sender_avatar_url: None,
+            ts: 0,
+        };
+        let named = state_summary(base.clone(), "General", "changed the room name");
+        assert!(matches!(
+            named.content,
+            WindowContent::System { ref summary } if summary == "Alice changed the room name to “General”"
+        ));
+        let empty = state_summary(base, "", "changed the room name");
+        assert!(matches!(
+            empty.content,
+            WindowContent::System { ref summary } if summary == "Alice changed the room name"
+        ));
+    }
+
+    #[test]
+    fn unknown_events_render_as_placeholder() {
+        let noon = day_noon_ms(0);
+        let unknown = WindowEvent {
+            event_id: "$1".to_string(),
+            sender: "@bob:example.org".to_string(),
+            sender_name: "Bob".to_string(),
+            sender_avatar_url: None,
+            ts: noon,
+            content: WindowContent::Unknown {
+                event_type: "org.example.widget".to_string(),
+            },
+            relation: None,
+            echo: None,
+        };
+        let snapshot = build_snapshot("!general:example.org", &[unknown], false, None);
+        assert_eq!(snapshot.events[0].category, EventCategory::Unknown);
+        assert_eq!(
+            snapshot.events[0].content,
+            Some(DisplayContent::Unknown {
+                event_type: "org.example.widget".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn snapshot_carries_room_and_read_marker() {
+        let noon = day_noon_ms(0);
+        let window = vec![message_event("$1", "bob", noon, "hi")];
+        let snapshot = build_snapshot("!general:example.org", &window, false, Some("$1"));
+        assert_eq!(snapshot.room_id, "!general:example.org");
+        assert_eq!(snapshot.read_marker_event_id.as_deref(), Some("$1"));
+    }
+
+    // -- Date labels --------------------------------------------------------------------
+
+    #[test]
+    fn date_labels_follow_element_web_rules() {
+        let today = Local::now().date_naive();
+        assert_eq!(date_label_with(today, today), "Today");
+        assert_eq!(
+            date_label_with(today.checked_sub_days(Days::new(1)).unwrap(), today),
+            "Yesterday"
+        );
+        // Within the week: the weekday name.
+        let two_days_ago = today.checked_sub_days(Days::new(2)).unwrap();
+        assert_eq!(
+            date_label_with(two_days_ago, today),
+            two_days_ago.format("%A").to_string()
+        );
+        // Older than a week: the full date.
+        let ten_days_ago = today.checked_sub_days(Days::new(10)).unwrap();
+        assert_eq!(
+            date_label_with(ten_days_ago, today),
+            ten_days_ago.format("%d %B %Y").to_string()
+        );
+    }
+
+    // -- Fetching against the mock homeserver --------------------------------------------
+
+    /// A joined room with alice (no display name) and bob (display name Bob).
+    const ROOM_SYNC: &str = r#"{
+        "next_batch": "s1",
+        "rooms": {
+            "join": {
+                "!general:example.org": {
+                    "state": {"events": [
+                        {"type": "m.room.create", "state_key": "", "sender": "@alice:example.org",
+                         "content": {"creator": "@alice:example.org", "room_version": "10"},
+                         "event_id": "$create", "origin_server_ts": 1000},
+                        {"type": "m.room.member", "state_key": "@alice:example.org",
+                         "sender": "@alice:example.org",
+                         "content": {"membership": "join"},
+                         "event_id": "$ma", "origin_server_ts": 1001},
+                        {"type": "m.room.member", "state_key": "@bob:example.org",
+                         "sender": "@bob:example.org",
+                         "content": {"membership": "join", "displayname": "Bob"},
+                         "event_id": "$mb", "origin_server_ts": 1002}
+                    ]},
+                    "timeline": {"events": [], "limited": false},
+                    "unread_notifications": {"highlight_count": 0, "notification_count": 0}
+                }
+            }
+        }
+    }"#;
+
+    #[tokio::test]
+    async fn fetch_resolves_events_names_and_grouping() {
+        let mock = MockHomeserver::start();
+        mock.route(SYNC_PATH, 200, ROOM_SYNC);
+        // Timestamps stay safely in the past: the SDK clamps
+        // `origin_server_ts` to "now", which would collapse the ordering
+        // of future-dated fixtures.
+        let now = now_millis();
+        // The server answers newest-first; normalization flips it. Carol's
+        // join arrives inside the chunk, not via sync.
+        let page = format!(
+            r#"{{
+                "start": "s1",
+                "end": "s0",
+                "chunk": [
+                    {{"type": "m.room.member", "state_key": "@carol:example.org",
+                      "sender": "@carol:example.org",
+                      "content": {{"membership": "join", "displayname": "Carol"}},
+                      "event_id": "$s1", "origin_server_ts": {}}},
+                    {{"type": "m.room.message",
+                      "content": {{"msgtype": "m.emote", "body": "waves",
+                                   "format": "org.matrix.custom.html",
+                                   "formatted_body": "<em>waves</em>"}},
+                      "event_id": "$m2", "sender": "@bob:example.org",
+                      "origin_server_ts": {}}},
+                    {{"type": "m.room.message",
+                      "content": {{"msgtype": "m.text", "body": "hello"}},
+                      "event_id": "$m1", "sender": "@bob:example.org",
+                      "origin_server_ts": {}}}
+                ]
+            }}"#,
+            now - 1000,
+            now - 2000,
+            now - 3000
+        );
+        mock.route(MESSAGES_PATH, 200, &page);
+        let client = signed_in_client(&mock.base_url()).await;
+        client.sync_once(SyncSettings::default()).await.unwrap();
+
+        let mut window = TimelineWindow::new("!general:example.org");
+        window
+            .fetch_page(&client, TimelineFetch::latest(PAGE_SIZE))
+            .await
+            .unwrap();
+
+        let snapshot = window.snapshot(None);
+        assert!(!snapshot.has_more_history);
+        // Normalized to oldest-first.
+        assert_eq!(event_ids(&snapshot), vec!["$m1", "$m2", "$s1"]);
+        // The window starts here, so only the first event gets a separator;
+        // the label text itself is covered by the pure date-label tests.
+        assert!(snapshot.events[0].date_separator.is_some());
+        assert!(snapshot.events[1].date_separator.is_none());
+        assert!(snapshot.events[2].date_separator.is_none());
+        // Synced member names win; the unsynced sender falls back to localpart.
+        assert_eq!(snapshot.events[0].sender_name, "Bob");
+        assert_eq!(snapshot.events[2].sender_name, "carol");
+        // The emote continues bob's run; the state event breaks it.
+        assert!(!snapshot.events[1].show_sender);
+        assert!(snapshot.events[2].show_sender);
+        assert!(matches!(
+            snapshot.events[2].content,
+            Some(DisplayContent::System { ref summary }) if summary == "Carol joined the room"
+        ));
+        // The emote carries its HTML rendering.
+        assert_eq!(
+            snapshot.events[1].content,
+            Some(DisplayContent::Message {
+                msgtype: "m.emote".to_string(),
+                body: "waves".to_string(),
+                formatted_body: Some("<em>waves</em>".to_string()),
+                format: Some("org.matrix.custom.html".to_string()),
+            })
+        );
+        assert_eq!(window.back_token(), Some("s0"));
+    }
+
+    #[tokio::test]
+    async fn back_pagination_merges_older_events() {
+        let mock = MockHomeserver::start();
+        mock.route(SYNC_PATH, 200, ROOM_SYNC);
+        // In the past: the SDK clamps future timestamps to "now".
+        let now = now_millis();
+        let latest = format!(
+            r#"{{
+                "start": "s3",
+                "end": "t1",
+                "chunk": [
+                    {{"type": "m.room.message",
+                      "content": {{"msgtype": "m.text", "body": "three"}},
+                      "event_id": "$m3", "sender": "@alice:example.org",
+                      "origin_server_ts": {}}},
+                    {{"type": "m.room.message",
+                      "content": {{"msgtype": "m.text", "body": "two"}},
+                      "event_id": "$m2", "sender": "@bob:example.org",
+                      "origin_server_ts": {}}}
+                ]
+            }}"#,
+            now,
+            now - 1000
+        );
+        // No `end`: the start of history.
+        let older = format!(
+            r#"{{
+                "start": "t1",
+                "chunk": [
+                    {{"type": "m.room.message",
+                      "content": {{"msgtype": "m.text", "body": "one"}},
+                      "event_id": "$m1", "sender": "@carol:example.org",
+                      "origin_server_ts": {}}}
+                ]
+            }}"#,
+            now - 2000
+        );
+        mock.route_sequence(MESSAGES_PATH, vec![(200, latest), (200, older)]);
+        let client = signed_in_client(&mock.base_url()).await;
+        client.sync_once(SyncSettings::default()).await.unwrap();
+
+        let mut window = TimelineWindow::new("!general:example.org");
+        window
+            .fetch_page(&client, TimelineFetch::latest(PAGE_SIZE))
+            .await
+            .unwrap();
+        assert_eq!(window.back_token(), Some("t1"));
+
+        window
+            .fetch_page(&client, TimelineFetch::older_than("t1", PAGE_SIZE))
+            .await
+            .unwrap();
+
+        let snapshot = window.snapshot(None);
+        assert_eq!(event_ids(&snapshot), vec!["$m1", "$m2", "$m3"]);
+        // The older page was short: the start of history was reached.
+        assert!(!snapshot.has_more_history);
+        assert_eq!(window.back_token(), None);
+    }
+}
