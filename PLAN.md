@@ -1,6 +1,6 @@
 # Taqueti — Development Plan
 
-> **Status:** Phase 0 complete (2026-12-31) — all stack decisions recorded in `docs/architecture.md`. Next: Phase 1. Don't redo Phase 0 work.
+> **Status:** Phases 0–1 complete (2026-12-31) — stack decided in `docs/architecture.md`, scaffolding built and smoke-tested (workspace, Tauri shell, Dioxus UI, CI). Next: Phase 2. Don't redo Phase 0/1 work.
 
 > **Goal:** re-create [element-web](https://github.com/element-hq/element-web) as a desktop Matrix client written in Rust.
 >
@@ -31,13 +31,13 @@
 
 ## Phase 1 — Workspace & scaffolding
 
-- [ ] Toolchain setup: install rustup + add the `wasm32-unknown-unknown` target, and pinned `dioxus-cli` (dx) + `tauri-cli` (as of 2026-12-31: machine has Arch system rust only — no rustup, no wasm target, no dx/tauri-cli; `webkit2gtk-4.1`/`libsoup-3.0`/`javascriptcoregtk-4.1` dev deps are already installed)
-- [ ] Create cargo workspace: `taqueti-core`, `taqueti-ui` (Dioxus frontend), `src-tauri` (Tauri shell), optional `taqueti-cli` for debugging — layout in `docs/architecture.md` §9; replaces the current hello-world root package (`src/main.rs` is a placeholder)
-- [ ] Add `matrix-sdk` (≥0.21) with features: e2e-encryption, sqlite, qrcode — note: `image-proc` was removed from the SDK; thumbnails are app-side
-- [ ] Set up the chosen UI framework with window, menus, devtools
-- [ ] CI: `fmt` + `clippy` + tests on every push (GitHub Actions, `ubuntu-latest`; add the frontend build once scaffolded — Linux-only target, `docs/architecture.md` §9)
-- [ ] App identity: identifier `dev.taqueti`, deep links `taqueti://`, icon generated from `logo.png`, product name, per-OS app-data directories (`docs/architecture.md` §9)
-- [ ] Structured logging with rotating log files
+- [x] Toolchain setup: rustup + `wasm32-unknown-unknown` target; pinned `dioxus-cli` 0.7.10 (dx rejects mismatched patch versions against the `dioxus` crate) + `tauri-cli` 2.13.1; `webkit2gtk-4.1`/`libsoup-3.0`/`javascriptcoregtk-4.1` dev deps were already installed
+- [x] Cargo workspace: `taqueti-core`, `taqueti-ui` (Dioxus frontend — wasm-only, excluded from the root workspace), `src-tauri` (Tauri shell), `taqueti-cli` for debugging — layout in `docs/architecture.md` §9; replaces the hello-world root package
+- [x] `matrix-sdk` 0.21.0 with features: e2e-encryption, sqlite, qrcode — note: `image-proc` was removed from the SDK; thumbnails are app-side
+- [x] UI framework set up: window (1000×700), File→Quit menu, devtools (`tauri/devtools` feature); hot reload via `dx serve`
+- [x] CI: `fmt` + `clippy` + tests + wasm frontend build on every push (GitHub Actions, `ubuntu-latest`; Linux-only target, `docs/architecture.md` §9)
+- [x] App identity: identifier `dev.taqueti`, deep links `taqueti://` (`tauri-plugin-deep-link`), icon generated from `logo.png` (`cargo tauri icon`), product name Taqueti, per-OS app-data directories (`docs/architecture.md` §9)
+- [x] Structured logging with rotating log files (`tracing` + `tracing-appender`, daily rotation; shell + CLI)
 
 ## Phase 2 — Config, storage, secrets
 

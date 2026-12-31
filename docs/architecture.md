@@ -34,7 +34,7 @@ Verified versions (Dec 2026, crates.io/official sites):
 
 There is no `tauri` feature on `dioxus` and no first-party typed binding. The maintained pattern: Dioxus compiled to `wasm32-unknown-unknown` inside Tauri's webview, two crates in one workspace:
 
-- `tauri.conf.json`: `beforeDevCommand: cd taqueti-ui && dx serve --port 1420`, `devUrl: http://localhost:1420`, `frontendDist: ../taqueti-ui/target/dx/frontend/release/web/public`, **`withGlobalTauri: true` (mandatory in v2 — `window.__TAURI__` is otherwise undefined and WASM panics are silent)**.
+- `tauri.conf.json`: `beforeDevCommand: cd taqueti-ui && dx serve --port 1420 --interactive false`, `devUrl: http://localhost:1420`, `beforeBuildCommand: cd taqueti-ui && dx bundle --release`, `frontendDist: ../taqueti-ui/dist/public` (`dx bundle` copies the web build into `<ui>/dist/public`; `dx build` alone only writes the internal `target/dx/` tree), **`withGlobalTauri: true` (mandatory in v2 — `window.__TAURI__` is otherwise undefined and WASM panics are silent)**. Note: `tauri dev/build` runs `beforeDevCommand` from the repo root (frontend dir fallback — no `package.json` here), hence the `cd taqueti-ui`.
 - IPC: hand-rolled `wasm-bindgen` externs over `window.__TAURI__.core.invoke`, payloads via `serde-wasm-bindgen`. Keep the shim thin and typed on both sides.
 - `dx serve --hot-reload` for rsx hot reload; wry devtools in debug builds.
 
@@ -184,8 +184,9 @@ Data flow: `matrix-rust-sdk` (in `taqueti-core`) → core store events → Tauri
 | `matrix-sdk-ui` | 0.21.x (lockstep) | Experimental — wrap behind core traits, pin exactly |
 | `tauri` | 2.13.x | Stable line; tray/fixes landed in 2.13.1 |
 | `dioxus` | 0.7.x (0.7.10) | 0.8 alpha in flight — migrate when stable |
-| `dx` (CLI) | pinned per scaffold | Template broke with 0.7.3; interactive mode disabled since create-tauri-app 4.7.0 |
-| Rust toolchain | ≥ 1.96 (local: 1.101) | matrix-sdk MSRV |
+| `dx` (CLI) | 0.7.10 | Must match the `dioxus` crate version exactly — dx errors on mismatched patch versions; `--interactive false` keeps `dx serve` non-interactive in `tauri dev` |
+| `tauri-cli` | 2.13.1 | Matches the `tauri` pin; `cargo tauri dev/build/icon` |
+| Rust toolchain | ≥ 1.96 (local: rustup stable 1.101) | matrix-sdk MSRV |
 
 ## 11. Risks & open questions (updated from PLAN.md)
 

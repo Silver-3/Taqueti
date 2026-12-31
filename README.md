@@ -6,9 +6,34 @@
 
 <p align="center">🌮 A Matrix client inspired by <a href="https://element.io">Element</a>, written in Rust.</p>
 
+Desktop Matrix client: a Tauri v2 shell, a Dioxus frontend rendered in the webview, and `matrix-rust-sdk` behind a UI-agnostic core. Linux only for now — see `PLAN.md` for the roadmap and `docs/architecture.md` for the decisions.
+
+## Workspace
+
+| Crate | Role |
+| --- | --- |
+| `taqueti-core` | UI-agnostic Matrix core — all protocol logic; no Tauri/Dioxus deps |
+| `taqueti-ui` | Dioxus frontend (wasm32), rendered in the webview |
+| `src-tauri` | Tauri shell: window, menu, logging, IPC bridge |
+| `taqueti-cli` | Headless debug binary |
+
+## Prerequisites
+
+- Rust via [rustup](https://rustup.rs), with the `wasm32-unknown-unknown` target
+- Dioxus CLI: `cargo install dioxus-cli --version 0.7.10 --locked` (must match the `dioxus` crate version — dx rejects mismatched patch versions)
+- Tauri CLI: `cargo install tauri-cli --version 2.13.1 --locked`
+- Linux webview deps: `webkit2gtk-4.1`, `libsoup-3.0`, `javascriptcoregtk-4.1` (Arch: the `webkit2gtk-4.1` package)
+
 ## Build & run
 
 ```sh
-cargo build
-cargo run
+cargo build                 # workspace: core, shell, cli
+cargo test                  # workspace tests
+
+cargo tauri dev             # desktop app with hot reload (dx serve + webview)
+cargo tauri build           # release bundle
+
+cargo run -p taqueti-cli    # headless debug binary
 ```
+
+Logs rotate daily into `<data dir>/dev.taqueti/logs/taqueti.log` — on Linux `~/.local/share/dev.taqueti/logs/` (or `$XDG_DATA_HOME/dev.taqueti/logs/`). `RUST_LOG` controls verbosity.
