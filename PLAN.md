@@ -196,4 +196,4 @@
 - **Calls** are the riskiest parity item — acceptable to ship v1.0 without them.
 - **i18n volume:** element-web has dozens of locales; plan for community contribution rather than full coverage day one.
 - **UI framework choice** (Decision A: Tauri v2 + Dioxus) is load-bearing: if webview performance disappoints, the UI-agnostic core keeps a native-UI rewrite viable.
-- **Taqueti's license is undecided** — affects GPL deps (e.g. `dioxus_emoji_picker`); decide before Phase 12 (`docs/architecture.md` §11).
+- **License: MIT** (decided) — all planned deps verified compatible (crates.io, Dec 2026); no GPL deps in the distributed app, so the emoji picker is DIY on Unicode data (`docs/architecture.md` §11).

@@ -44,7 +44,7 @@ There is no `tauri` feature on `dioxus` and no first-party typed binding. The ma
 |---|---|---|
 | Virtualized message list | 🟡 new primitives | `dioxus-components` `VirtualList`/`RecycleList` (dynamic heights, scroll anchoring; stabilization debt into 2026) or `dioxus-virtual-window` (chat demo with sticky-bottom). Budget stabilization time |
 | Markdown rendering | 🔴 DIY | No maintained crate (`DioxusLabs/markdown` is alpha). `pulldown-cmark`/`comrak` → HTML → `dangerous_inner_html`, plus custom rsx for Matrix specifics (pills, `m.mentions`, `formatted_body`) |
-| Emoji picker | 🟡 tiny crate | `dioxus_emoji_picker` 0.5.2 is **GPL-3.0-or-later** — license check before use (see §11); webview JS picker is the escape hatch |
+| Emoji picker | 🔴 DIY (under MIT) | Taqueti is MIT (§11), so GPL-3.0-or-later `dioxus_emoji_picker` is off-limits — copyleft would force the whole distributed app GPL. Build our own Dioxus picker on Unicode emoji data (free to use), or embed a small JS picker in the webview |
 | Drag & drop | ✅ | HTML5 dnd in webview + Tauri window drag-drop events for OS files |
 | Tray / notifications / deep links | ✅ via Tauri | `TrayIconBuilder`, `tauri-plugin-notification`, `tauri-plugin-deep-link` (SSO redirect, §8) |
 
@@ -187,7 +187,7 @@ Data flow: `matrix-rust-sdk` (in `taqueti-core`) → core store events → Tauri
 - **Calls are the riskiest parity item** (confirmed): matrix-rust-rtc pulls libwebrtc, or embed widgets. Acceptable to ship v1.0 without.
 - **Widget plumbing is DIY**: SDK gives `WidgetMachine`, not element's `WidgetApi` ergonomics.
 - **Crypto UX volume**: the SDK does the protocol; the dialogs (SSSS, backup, verification, cross-signing reset, trust pinning) are all ours.
-- **Open: Taqueti's license.** Not yet chosen. Affects `dioxus_emoji_picker` (GPL-3.0-or-later) and any GPL deps; Slint's tri-license is moot (ruled out). Decide before Phase 12.
+- **License: MIT — decided.** Verified Dec 2026 against crates.io: every planned dep is MIT/Apache-2.0/BSD/public-domain (`matrix-sdk`/`vodozemac` Apache-2.0, `ruma` MIT, `tauri`/`wry`/`dioxus`/`keyring` MIT-or-Apache, `comrak` BSD-2, SQLite public domain). Consequence: **no GPL deps in the distributed app** — e.g. `dioxus_emoji_picker` (GPL-3.0-or-later) is excluded; the picker is DIY on Unicode data (§2). element-web's AGPL doesn't apply: Taqueti reimplements behavior from the git-ignored `reference/` clone without copying code. Still to verify when Phase 13 lands: `matrix-rust-rtc` repo license (not on crates.io).
 - **Open: matrix-sdk-ui adoption depth.** Experimental status means we may outgrow its `Timeline`; the core-trait wrapper (§3) is the hedge — revisit after Phase 5.
 - **i18n volume**: plan for community contribution rather than full coverage day one (unchanged).
 - **UI-agnostic core keeps a rewrite viable**: if webview performance disappoints, the core survives a native-UI rewrite (unchanged, now backed by the crate split in §9).
