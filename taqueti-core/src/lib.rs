@@ -8,6 +8,7 @@ pub mod auth;
 pub mod client;
 pub mod config;
 pub mod db;
+pub mod devices;
 pub mod media_cache;
 pub mod paths;
 pub mod secrets;

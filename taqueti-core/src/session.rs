@@ -2,10 +2,11 @@
 //!
 //! element-web keeps tokens in IndexedDB (optionally pickle-key encrypted)
 //! and the session variables in localStorage. Taqueti keeps one JSON blob
-//! per profile in the OS keyring — never plaintext on disk — and rebuilds
-//! the client from it at startup.
+//! per profile in the OS keyring — never plaintext on disk — rebuilds the
+//! client from it at startup, and wipes it together with the SDK store on
+//! sign-out.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use matrix_sdk::{Client, authentication::matrix::MatrixSession};
 use serde::{Deserialize, Serialize};
@@ -68,6 +69,44 @@ pub fn clear(secrets: &dyn SecretStore) -> Result<(), SecretsError> {
     secrets.delete(SESSION_KEY)
 }
 
+/// Sign out: invalidate the token at the server, then wipe every local trace
+/// of the session.
+///
+/// Element-web semantics — signing out locally always succeeds. An
+/// unreachable server means the token cannot be invalidated right now; the
+/// local data is still wiped, and the token dies whenever the server next
+/// sees it (or the user revokes it from another session).
+///
+/// The caller should stop any sync it runs before calling this: deleting
+/// the store from under a running sync is not supported.
+pub async fn logout(
+    client: &Client,
+    secrets: &dyn SecretStore,
+    sdk_store_dir: &Path,
+) -> Result<(), LogoutError> {
+    // Best effort: a failed invalidation must not block the local wipe.
+    let _ = client.logout().await;
+
+    // The store holds the bulky private data — event cache, state, crypto —
+    // so it goes before the credentials: a half-done sign-out then leaves
+    // no event data behind.
+    remove_store(sdk_store_dir)?;
+    clear(secrets)?;
+    Ok(())
+}
+
+fn remove_store(dir: &Path) -> Result<(), LogoutError> {
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        // A profile that never built a store has nothing to wipe.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(LogoutError::WipeStore {
+            path: dir.to_path_buf(),
+            source,
+        }),
+    }
+}
+
 /// Rebuild the client for a stored session and restore it.
 ///
 /// The client talks to the persisted homeserver URL directly — no discovery
@@ -98,9 +137,21 @@ pub enum RestoreError {
     Restore(#[from] matrix_sdk::Error),
 }
 
+#[derive(Debug, Error)]
+pub enum LogoutError {
+    #[error(transparent)]
+    Secrets(#[from] SecretsError),
+    #[error("could not wipe the SDK store at {}: {source}", .path.display())]
+    WipeStore {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mock_hs::MockHomeserver;
     use crate::secrets::MemorySecretStore;
     use matrix_sdk::{SessionMeta, SessionTokens};
     use ruma::{owned_device_id, owned_user_id};
@@ -183,5 +234,50 @@ mod tests {
         );
         assert_eq!(client.device_id().map(|id| id.as_str()), Some("DEV1"));
         assert_eq!(client.access_token().as_deref(), Some("s3cret"));
+    }
+
+    /// A store directory with one canned file in it, as a used profile has.
+    fn used_store_dir() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("sdk");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::write(store_dir.join("store.db"), b"cached events").unwrap();
+        (dir, store_dir)
+    }
+
+    #[tokio::test]
+    async fn logout_invalidates_the_token_and_wipes_local_data() {
+        let mock = MockHomeserver::start();
+        mock.route("/_matrix/client/v3/logout", 200, "{}");
+        let client = crate::mock_hs::signed_in_client(&mock.base_url()).await;
+
+        let (_dir, store_dir) = used_store_dir();
+        let secrets = MemorySecretStore::default();
+        save(&secrets, &fixture_session()).unwrap();
+
+        logout(&client, &secrets, &store_dir).await.unwrap();
+
+        let logouts = mock.requests_for("/_matrix/client/v3/logout");
+        assert_eq!(logouts.len(), 1);
+        assert_eq!(logouts[0].method, "POST");
+        assert!(load(&secrets).unwrap().is_none());
+        assert!(!store_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn logout_wipes_local_data_even_when_the_server_is_unreachable() {
+        // Element-web semantics: signing out locally always succeeds; an
+        // unreachable server just means the token lives on until it expires
+        // or gets revoked elsewhere.
+        let client = crate::mock_hs::signed_in_client("http://127.0.0.1:1").await;
+
+        let (_dir, store_dir) = used_store_dir();
+        let secrets = MemorySecretStore::default();
+        save(&secrets, &fixture_session()).unwrap();
+
+        logout(&client, &secrets, &store_dir).await.unwrap();
+
+        assert!(load(&secrets).unwrap().is_none());
+        assert!(!store_dir.exists());
     }
 }

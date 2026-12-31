@@ -5,7 +5,7 @@
 //! without a real homeserver. Unrouted paths answer `404 M_UNRECOGNIZED`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     sync::{
@@ -32,6 +32,7 @@ type Route = (u16, String);
 pub struct MockHomeserver {
     base_url: String,
     routes: Arc<Mutex<HashMap<String, Route>>>,
+    sequences: Arc<Mutex<HashMap<String, VecDeque<Route>>>>,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -48,6 +49,7 @@ impl MockHomeserver {
             .expect("nonblocking mock listener");
 
         let routes = Arc::new(Mutex::new(HashMap::new()));
+        let sequences = Arc::new(Mutex::new(HashMap::new()));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
 
@@ -62,15 +64,23 @@ impl MockHomeserver {
             ),
         );
 
-        let (loop_routes, loop_requests, loop_shutdown) =
-            (routes.clone(), requests.clone(), shutdown.clone());
+        let (loop_routes, loop_sequences, loop_requests, loop_shutdown) = (
+            routes.clone(),
+            sequences.clone(),
+            requests.clone(),
+            shutdown.clone(),
+        );
         let thread = thread::spawn(move || {
             while !loop_shutdown.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let (routes, requests) = (loop_routes.clone(), loop_requests.clone());
+                        let (routes, sequences, requests) = (
+                            loop_routes.clone(),
+                            loop_sequences.clone(),
+                            loop_requests.clone(),
+                        );
                         thread::spawn(move || {
-                            let _ = handle_connection(stream, &routes, &requests);
+                            let _ = handle_connection(stream, &routes, &sequences, &requests);
                         });
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -84,6 +94,7 @@ impl MockHomeserver {
         Self {
             base_url: format!("http://127.0.0.1:{port}"),
             routes,
+            sequences,
             requests,
             shutdown,
             thread: Some(thread),
@@ -102,6 +113,18 @@ impl MockHomeserver {
             .lock()
             .unwrap()
             .insert(path.to_string(), (status, body.to_string()));
+    }
+
+    /// Answer consecutive requests to `path` from `responses`: each request
+    /// consumes the next entry, and the last one sticks once the list runs
+    /// out. For flows whose answer depends on how often the server was
+    /// asked — interactive-auth retries, for example. Takes precedence over
+    /// [`MockHomeserver::route`] for the same path.
+    pub fn route_sequence(&self, path: &str, responses: Vec<(u16, String)>) {
+        self.sequences
+            .lock()
+            .unwrap()
+            .insert(path.to_string(), VecDeque::from(responses));
     }
 
     /// Everything the server has seen so far, in arrival order.
@@ -130,6 +153,7 @@ impl Drop for MockHomeserver {
 fn handle_connection(
     mut stream: TcpStream,
     routes: &Mutex<HashMap<String, Route>>,
+    sequences: &Mutex<HashMap<String, VecDeque<Route>>>,
     requests: &Mutex<Vec<RecordedRequest>>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -185,10 +209,24 @@ fn handle_connection(
         body: String::from_utf8_lossy(&body).to_string(),
     });
 
-    let (status, body) = routes.lock().unwrap().get(&path).cloned().unwrap_or((
-        404,
-        r#"{"errcode":"M_UNRECOGNIZED","error":"Unknown endpoint"}"#.to_string(),
-    ));
+    // Sequenced paths answer from their queue first; the queue's last
+    // response sticks once it runs out.
+    let sequenced = {
+        let mut sequences = sequences.lock().unwrap();
+        sequences.get_mut(&path).and_then(|queue| {
+            if queue.len() > 1 {
+                queue.pop_front()
+            } else {
+                queue.front().cloned()
+            }
+        })
+    };
+    let (status, body) = sequenced
+        .or_else(|| routes.lock().unwrap().get(&path).cloned())
+        .unwrap_or((
+            404,
+            r#"{"errcode":"M_UNRECOGNIZED","error":"Unknown endpoint"}"#.to_string(),
+        ));
 
     let reason = match status {
         200 => "OK",
@@ -304,4 +342,32 @@ fn percent_decode(input: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A client signed in as `@alice:example.org` on device `DEV1`, talking to
+/// `base_url` with in-memory storage — the standard setup for tests that
+/// exercise session flows without touching disk.
+pub async fn signed_in_client(base_url: &str) -> matrix_sdk::Client {
+    use matrix_sdk::{SessionMeta, SessionTokens, authentication::matrix::MatrixSession};
+    use ruma::{owned_device_id, owned_user_id};
+
+    let client = matrix_sdk::Client::builder()
+        .homeserver_url(base_url)
+        .build()
+        .await
+        .expect("build test client");
+    client
+        .restore_session(MatrixSession {
+            meta: SessionMeta {
+                user_id: owned_user_id!("@alice:example.org"),
+                device_id: owned_device_id!("DEV1"),
+            },
+            tokens: SessionTokens {
+                access_token: "s3cret".to_string(),
+                refresh_token: None,
+            },
+        })
+        .await
+        .expect("restore test session");
+    client
 }

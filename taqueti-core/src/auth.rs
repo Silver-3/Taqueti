@@ -163,6 +163,11 @@ impl LoginError {
 }
 
 fn classify_http(error: &matrix_sdk::HttpError) -> LoginError {
+    // The lazy versions probe caches its failure; look through it so the
+    // checks below see the real error.
+    if let matrix_sdk::HttpError::Cached(inner) = error {
+        return classify_http(inner);
+    }
     if let Some(api_error) = error.as_client_api_error() {
         // element-web treats 401 and 403 alike for login: Synapse answers a
         // wrong password with either, depending on version and configuration.
