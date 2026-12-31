@@ -33,6 +33,7 @@ pub struct MockHomeserver {
     base_url: String,
     routes: Arc<Mutex<HashMap<String, Route>>>,
     sequences: Arc<Mutex<HashMap<String, VecDeque<Route>>>>,
+    prefixes: Arc<Mutex<Vec<(String, Route)>>>,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -50,6 +51,7 @@ impl MockHomeserver {
 
         let routes = Arc::new(Mutex::new(HashMap::new()));
         let sequences = Arc::new(Mutex::new(HashMap::new()));
+        let prefixes = Arc::new(Mutex::new(Vec::new()));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
 
@@ -64,9 +66,10 @@ impl MockHomeserver {
             ),
         );
 
-        let (loop_routes, loop_sequences, loop_requests, loop_shutdown) = (
+        let (loop_routes, loop_sequences, loop_prefixes, loop_requests, loop_shutdown) = (
             routes.clone(),
             sequences.clone(),
+            prefixes.clone(),
             requests.clone(),
             shutdown.clone(),
         );
@@ -74,13 +77,16 @@ impl MockHomeserver {
             while !loop_shutdown.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let (routes, sequences, requests) = (
+                        let (routes, sequences, prefixes, requests) = (
                             loop_routes.clone(),
                             loop_sequences.clone(),
+                            loop_prefixes.clone(),
                             loop_requests.clone(),
                         );
                         thread::spawn(move || {
-                            let _ = handle_connection(stream, &routes, &sequences, &requests);
+                            let _ = handle_connection(
+                                stream, &routes, &sequences, &prefixes, &requests,
+                            );
                         });
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -95,6 +101,7 @@ impl MockHomeserver {
             base_url: format!("http://127.0.0.1:{port}"),
             routes,
             sequences,
+            prefixes,
             requests,
             shutdown,
             thread: Some(thread),
@@ -127,6 +134,17 @@ impl MockHomeserver {
             .insert(path.to_string(), VecDeque::from(responses));
     }
 
+    /// Answer every request whose path starts with `prefix` — for endpoints
+    /// whose URL carries a locally-generated piece the test cannot predict,
+    /// like the transaction ID of a send. Checked after exact routes and
+    /// sequences; among prefixes, the most recently registered match wins.
+    pub fn route_prefix(&self, prefix: &str, status: u16, body: &str) {
+        self.prefixes
+            .lock()
+            .unwrap()
+            .push((prefix.to_string(), (status, body.to_string())));
+    }
+
     /// Everything the server has seen so far, in arrival order.
     pub fn requests(&self) -> Vec<RecordedRequest> {
         self.requests.lock().unwrap().clone()
@@ -154,6 +172,7 @@ fn handle_connection(
     mut stream: TcpStream,
     routes: &Mutex<HashMap<String, Route>>,
     sequences: &Mutex<HashMap<String, VecDeque<Route>>>,
+    prefixes: &Mutex<Vec<(String, Route)>>,
     requests: &Mutex<Vec<RecordedRequest>>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -221,8 +240,18 @@ fn handle_connection(
             }
         })
     };
+    // Prefix routes cover endpoints with unpredictable path tails; the
+    // most recently registered match wins.
+    let prefixed = prefixes
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(prefix, _)| path.starts_with(prefix.as_str()))
+        .map(|(_, route)| route.clone());
     let (status, body) = sequenced
         .or_else(|| routes.lock().unwrap().get(&path).cloned())
+        .or(prefixed)
         .unwrap_or((
             404,
             r#"{"errcode":"M_UNRECOGNIZED","error":"Unknown endpoint"}"#.to_string(),

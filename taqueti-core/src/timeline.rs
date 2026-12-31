@@ -214,6 +214,12 @@ pub enum EchoState {
     Failed { error: String },
 }
 
+/// The echo ID an event with this transaction ID lives under until the
+/// server's sync copy replaces it.
+pub fn echo_id(txn_id: &str) -> String {
+    format!("txn:{txn_id}")
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum TimelineError {
     #[error("room {0} is not known to the client")]
@@ -352,7 +358,7 @@ impl TimelineWindow {
             return;
         }
         if let Some(txn) = transaction_id {
-            let echo_id = format!("txn:{txn}");
+            let echo_id = echo_id(txn);
             if let Some(echo) = self
                 .events
                 .iter_mut()
@@ -364,6 +370,15 @@ impl TimelineWindow {
         }
         self.events.push(event);
         trim_oldest(&mut self.events);
+    }
+
+    /// Move a local echo to a new delivery state, once the send request
+    /// completes.
+    pub fn set_echo_state(&mut self, txn_id: &str, state: EchoState) {
+        let id = echo_id(txn_id);
+        if let Some(event) = self.events.iter_mut().find(|event| event.event_id == id) {
+            event.echo = Some(state);
+        }
     }
 
     /// The renderable snapshot: relations aggregated, decorations
@@ -1047,7 +1062,7 @@ fn date_label_with(date: NaiveDate, today: NaiveDate) -> String {
     date.format("%d %B %Y").to_string()
 }
 
-fn now_millis() -> u64 {
+pub(crate) fn now_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
