@@ -2,3 +2,4 @@ target/
 /reference/
 /taqueti-ui/dist/
 /src-tauri/gen/schemas/
+*.txt
