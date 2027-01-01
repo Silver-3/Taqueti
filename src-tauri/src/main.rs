@@ -50,6 +50,7 @@ fn main() {
             commands::render_markdown,
             commands::mark_room_read,
             commands::request_media,
+            commands::request_preview_media,
             commands::download_media,
         ])
         .setup(|app| {

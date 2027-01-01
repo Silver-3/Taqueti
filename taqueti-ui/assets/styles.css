@@ -1028,6 +1028,84 @@ button.danger {
   font-size: 0.85rem;
 }
 
+/* Content-embedded link previews: element's media-preview tile — a
+   banner over an icon-and-text row, capped at element's preview
+   width. */
+.url-preview-card {
+  background: #1b1c23;
+  border: 1px solid #34363f;
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  margin-top: 0.4rem;
+  max-width: 478px;
+  overflow: clip;
+  width: 478px;
+}
+
+.url-preview-banner {
+  display: block;
+  max-height: 100px;
+  object-fit: cover;
+  width: 100%;
+}
+
+.url-preview-row {
+  display: flex;
+  gap: 0.5rem;
+  margin: 0.6rem;
+}
+
+.url-preview-icon {
+  align-items: center;
+  aspect-ratio: 1;
+  background: #23242c;
+  border: 1px solid #34363f;
+  border-radius: 6px;
+  display: flex;
+  height: 2rem;
+  justify-content: center;
+  width: 2rem;
+}
+
+.url-preview-icon svg {
+  fill: #8a8a94;
+  height: 57%;
+  width: 57%;
+}
+
+.url-preview-text {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  min-width: 0;
+}
+
+.url-preview-title {
+  background: none;
+  border: none;
+  color: #e8e8ec;
+  cursor: pointer;
+  font-weight: 600;
+  overflow: hidden;
+  padding: 0;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.url-preview-title:hover {
+  color: #4f6ef7;
+}
+
+.url-preview-body {
+  color: #8a8a94;
+  font-size: 0.85rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .emoji-name {
   color: #8a8a94;
   font-size: 0.8rem;

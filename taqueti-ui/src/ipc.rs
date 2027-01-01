@@ -149,6 +149,17 @@ pub async fn request_media(event_id: &str, full: bool) -> Result<RequestedMedia,
     .await
 }
 
+/// Ensure a link preview's image is cached, downloading it when it is
+/// not. The UI asks by the event and the preview's matched URL; the
+/// reply and the `media-update` events work as for [`request_media`].
+pub async fn request_preview_media(event_id: &str, link: &str) -> Result<RequestedMedia, String> {
+    call(
+        "request_preview_media",
+        &json!({ "eventId": event_id, "link": link }),
+    )
+    .await
+}
+
 /// Save one event's full media file to a location the user picks, via
 /// the shell's native save dialog.
 pub async fn download_media(event_id: &str) -> Result<(), String> {
@@ -449,6 +460,8 @@ pub enum DisplayContent {
         format: Option<String>,
         /// The message's media attachment, for media msgtypes.
         media: Option<DisplayMedia>,
+        /// The content-embedded link previews below the message.
+        url_previews: Vec<DisplayUrlPreview>,
     },
     System {
         summary: String,
@@ -516,6 +529,30 @@ pub struct DisplayMedia {
     /// parses; both `None` together when it does not.
     pub geo_lat: Option<f64>,
     pub geo_lon: Option<f64>,
+}
+
+/// A content-embedded link preview as the UI sees it. Mirrors
+/// `taqueti_core::timeline::DisplayUrlPreview`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct DisplayUrlPreview {
+    /// The URL the preview is for — the card's click target.
+    pub link: String,
+    pub title: String,
+    pub site_name: String,
+    pub description: Option<String>,
+    pub image: Option<DisplayPreviewImage>,
+}
+
+/// A preview card's image. Mirrors
+/// `taqueti_core::timeline::DisplayPreviewImage`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct DisplayPreviewImage {
+    /// The image's `mxc://` URI, when unencrypted.
+    pub url: Option<String>,
+    /// True when the image is end-to-end encrypted.
+    pub encrypted: bool,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
 }
 
 /// What a media download is doing. Mirrors

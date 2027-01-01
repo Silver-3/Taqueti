@@ -95,7 +95,7 @@
 - [x] Stickers and emotes — bundled hand-drawn SVG set with an upload-once picker
 - [x] Polls (`m.poll`) — send/disclose/vote/tally
 - [x] Location pins — static pin tile opening OpenStreetMap (no embedded map)
-- [ ] Link previews (OpenGraph) and embeds
+- [x] Link previews (OpenGraph) and embeds — content-embedded bundles (MSC4095 + beeper); server `preview_url` fetching out of scope
 - [ ] Fallback rendering for unknown event types (raw JSON view)
 
 ## Phase 7 — End-to-end encryption 🎯 *Milestone 2: private by default*

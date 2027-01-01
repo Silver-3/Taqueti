@@ -74,6 +74,9 @@ pub struct AppData {
     pub media: Signal<HashMap<String, EventMedia>>,
     /// The same for the full files the lightbox downloads.
     pub media_full: Signal<HashMap<String, EventMedia>>,
+    /// The same for link-preview images, keyed by "{event_id}|{link}"
+    /// — one message can carry several previews.
+    pub preview_media: Signal<HashMap<String, EventMedia>>,
     /// The open lightbox, if any.
     pub lightbox: Signal<Option<Lightbox>>,
     /// The event whose audio player holds the room's playback slot; the
@@ -103,6 +106,7 @@ impl Default for AppData {
             composer_error: Signal::new(None),
             media: Signal::new(HashMap::new()),
             media_full: Signal::new(HashMap::new()),
+            preview_media: Signal::new(HashMap::new()),
             lightbox: Signal::new(None),
             now_playing: Signal::new(None),
             upload: Signal::new(None),
@@ -187,11 +191,15 @@ impl AppData {
     }
 
     /// Record a media state change for every event tracking `mxc`, in
-    /// both the display-copy and the full-file bookkeeping. The shell
+    /// the display-copy, full-file, and preview bookkeeping. The shell
     /// broadcasts downloads by URI; events learn their URI with the
     /// first [`ipc::request_media`] reply.
     pub fn record_media_update(&mut self, mxc: &str, state: MediaState) {
-        for mut media in [self.media.write(), self.media_full.write()] {
+        for mut media in [
+            self.media.write(),
+            self.media_full.write(),
+            self.preview_media.write(),
+        ] {
             for entry in media.values_mut() {
                 if entry.mxc.as_deref() == Some(mxc) {
                     entry.state = Some(state.clone());
@@ -219,6 +227,7 @@ impl AppData {
         self.composer_error.set(None);
         self.media.set(HashMap::new());
         self.media_full.set(HashMap::new());
+        self.preview_media.set(HashMap::new());
         self.lightbox.set(None);
         self.now_playing.set(None);
         self.upload.set(None);

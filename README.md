@@ -41,7 +41,9 @@ picker with search and recents — pick one and it sends as a sticker
 message, uploading once per session. The poll button creates a poll —
 question and options — and poll tiles show vote bars once you've voted
 or the poll has ended. Location messages show a pin you can click to
-open the spot on OpenStreetMap.
+open the spot on OpenStreetMap. Messages carrying content-embedded link
+previews show them as cards — banner image, title, and description —
+below the text; the title opens the link.
 Typing notices go
 out while you type, the room is marked read when you open it and when you
 scroll to the bottom, and unsent drafts persist per room. Encrypted rooms

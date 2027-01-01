@@ -1109,6 +1109,38 @@ pub async fn request_media(
     })
 }
 
+/// Ensure a link preview's image is cached. The UI asks by the event
+/// and the preview's matched URL; the shell resolves the image's
+/// [`ruma::events::room::MediaSource`] — encrypted key material
+/// included — from the selected room's window. Preview banners are
+/// small by CSS, so the full file is the download; the queue dedupes
+/// against any request already in flight.
+#[tauri::command]
+pub async fn request_preview_media(
+    state: State<'_, ShellState>,
+    event_id: String,
+    link: String,
+) -> Result<RequestedMedia, String> {
+    let client = state.client().ok_or("not signed in")?;
+    let selection = state.timelines.selected().ok_or("no room is selected")?;
+
+    let (mxc, source) = {
+        let window = selection.window.lock().await;
+        let image = window
+            .preview_image_of(&event_id, &link)
+            .ok_or_else(|| format!("event {event_id} has no preview image for {link}"))?;
+        let source = &image.source;
+        let mxc = source_mxc(source).ok_or("preview image carries no mxc URI")?;
+        (mxc.to_string(), source.clone())
+    };
+
+    let download = state.media.request(&client, &mxc, source, None);
+    Ok(RequestedMedia {
+        mxc,
+        state: download,
+    })
+}
+
 /// Save one event's full media file to a location the user picks. A file
 /// row's click lands here whether or not the shell has the bytes yet: an
 /// uncached file is downloaded first — the queue dedupes against any

@@ -119,6 +119,13 @@ run should walk:
 - A room with location messages: the tile shows a pin and coordinates;
   clicking it opens OpenStreetMap centered on the spot. A message whose
   `geo:` URI does not parse falls back to a plain-text bubble.
+- A text message carrying an `m.url_previews` bundle (most clients do
+  not send one — POST it via `/_matrix/client/v3/rooms/{roomId}/send`
+  with the bundle in content, or use a client that embeds previews):
+  the card shows below the text with its banner image once the download
+  finishes, the title opens the link in a new tab, and the body line
+  reads the description or the site name. An encrypted bundle image
+  (`matrix:image:encrypted`) renders after the SDK decrypts it.
 - A room with video messages: the poster (or blurhash placeholder) shows
   while the full file downloads with a progress label, then native
   controls appear and the video plays; nothing autoplays.

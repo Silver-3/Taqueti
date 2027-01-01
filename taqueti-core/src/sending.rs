@@ -499,6 +499,7 @@ async fn insert_sticker_echo(
                     },
                     geo_uri: None,
                 })),
+                url_previews: Vec::new(),
             },
             relation: None,
             echo: Some(EchoState::Sending),
@@ -815,6 +816,7 @@ async fn insert_media_echo(
                     },
                     geo_uri: None,
                 })),
+                url_previews: Vec::new(),
             },
             relation,
             echo: Some(EchoState::Sending),
@@ -853,6 +855,7 @@ async fn insert_echo(
                 formatted_body: markdown.formatted_body.clone(),
                 format: markdown.format.map(str::to_string),
                 media: None,
+                url_previews: Vec::new(),
             },
             relation,
             echo: Some(EchoState::Sending),
@@ -1078,6 +1081,7 @@ mod tests {
                 formatted_body: None,
                 format: None,
                 media: None,
+                url_previews: Vec::new(),
             })
         );
     }
@@ -1824,6 +1828,7 @@ mod tests {
                 formatted_body: None,
                 format: None,
                 media: None,
+                url_previews: Vec::new(),
             })
         );
 

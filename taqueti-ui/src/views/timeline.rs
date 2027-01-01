@@ -11,8 +11,8 @@ use wasm_bindgen::JsCast;
 
 use crate::html::render_message_html;
 use crate::ipc::{
-    self, DisplayContent, DisplayEvent, DisplayMedia, EventCategory, MediaState, PollAnswer,
-    Reaction, ReplyPreview, SendState,
+    self, DisplayContent, DisplayEvent, DisplayMedia, DisplayUrlPreview, EventCategory, MediaState,
+    PollAnswer, Reaction, ReplyPreview, SendState,
 };
 use crate::store::{AppData, ComposerTarget, EventMedia, Lightbox};
 use crate::views::composer::{ComposerView, quick_reactions};
@@ -188,21 +188,42 @@ pub fn TimelineView(own_user: String) -> Element {
             // for again.
             media_data.media.write().clear();
             media_data.media_full.write().clear();
+            media_data.preview_media.write().clear();
             return;
         };
         // (event id, full-file flag) pairs the snapshot has not asked
         // for yet, in timeline order.
         let mut requests: Vec<(String, bool)> = Vec::new();
+        // Preview images the snapshot has not asked for yet, as
+        // (event id, matched URL) pairs.
+        let mut preview_requests: Vec<(String, String)> = Vec::new();
         {
             let mut media = media_data.media.write();
             let mut media_full = media_data.media_full.write();
+            let mut preview_media = media_data.preview_media.write();
             for event in &snapshot.events {
                 let Some(DisplayContent::Message {
                     msgtype,
-                    media: Some(meta),
+                    media: attachment,
+                    url_previews,
                     ..
                 }) = &event.content
                 else {
+                    continue;
+                };
+                for preview in url_previews {
+                    if preview.image.is_none() {
+                        continue;
+                    }
+                    let entry = preview_media
+                        .entry(preview_key(&event.event_id, &preview.link))
+                        .or_default();
+                    if !entry.requested {
+                        entry.requested = true;
+                        preview_requests.push((event.event_id.clone(), preview.link.clone()));
+                    }
+                }
+                let Some(meta) = attachment.as_ref() else {
                     continue;
                 };
                 if matches!(msgtype.as_str(), "m.image" | "m.sticker" | "m.video") {
@@ -225,6 +246,9 @@ pub fn TimelineView(own_user: String) -> Element {
         }
         for (event_id, full) in requests {
             spawn_media_request(media_data.clone(), event_id, full);
+        }
+        for (event_id, link) in preview_requests {
+            spawn_preview_request(media_data.clone(), event_id, link);
         }
     });
 
@@ -514,6 +538,7 @@ fn MessageBody(event: &DisplayEvent) -> Element {
             formatted_body,
             format,
             media,
+            url_previews,
         }) => {
             if msgtype == "m.emote" {
                 return rsx! {
@@ -591,6 +616,14 @@ fn MessageBody(event: &DisplayEvent) -> Element {
                 }
                 if event.is_edited {
                     span { class: "edited-note", " (edited)" }
+                }
+                // Content-embedded link previews render below the text,
+                // element's placement.
+                for preview in url_previews {
+                    UrlPreviewCard {
+                        event_id: event.event_id.clone(),
+                        preview: preview.clone(),
+                    }
                 }
             }
         }
@@ -770,6 +803,65 @@ fn LocationTile(lat: f64, lon: f64) -> Element {
 /// coordinates at map zoom 16.
 fn map_link(lat: f64, lon: f64) -> String {
     format!("https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=16/{lat}/{lon}")
+}
+
+/// One content-embedded link preview: element's media-preview tile —
+/// the banner image on top once cached, a link icon beside the title
+/// and description below, and the title opening the link in a new tab.
+/// The body line falls back to the site name, element's rule.
+#[component]
+fn UrlPreviewCard(event_id: String, preview: DisplayUrlPreview) -> Element {
+    let data = use_context::<AppData>();
+    // Read, not peek: download progress re-renders the card.
+    let entry = data
+        .preview_media
+        .read()
+        .get(&preview_key(&event_id, &preview.link))
+        .cloned();
+    let banner = entry.as_ref().and_then(|entry| ready_path(Some(entry)));
+    let link = preview.link.clone();
+    let on_open = move |_| {
+        let link = link.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Err(message) = ipc::open_url(&link).await {
+                tracing::warn!(%message, "preview link could not be opened");
+            }
+        });
+    };
+    let body_line = preview
+        .description
+        .as_deref()
+        .filter(|description| !description.is_empty())
+        .unwrap_or(preview.site_name.as_str());
+    rsx! {
+        div { class: "url-preview-card",
+            if let Some(path) = banner {
+                img {
+                    class: "url-preview-banner",
+                    src: "{ipc::asset_url(path)}",
+                    alt: "{preview.title}",
+                }
+            }
+            div { class: "url-preview-row",
+                span { class: "url-preview-icon",
+                    svg { view_box: "0 0 24 24",
+                        path {
+                            d: "M3.9 12c0-1.71 1.39-3.1 3.1-3.1h4V7H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1zM8 13h8v-2H8v2zm9-6h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1s-1.39 3.1-3.1 3.1h-4V17h4c2.76 0 5-2.24 5-5s-2.24-5-5-5z",
+                        }
+                    }
+                }
+                div { class: "url-preview-text",
+                    button {
+                        class: "url-preview-title",
+                        title: "{preview.link}",
+                        onclick: on_open,
+                        "{preview.title}"
+                    }
+                    div { class: "url-preview-body", "{body_line}" }
+                }
+            }
+        }
+    }
 }
 
 /// One image or sticker message: the cached file once the shell has it,
@@ -1276,6 +1368,40 @@ async fn request_media_into(data: &AppData, event_id: &str, full: bool) {
 fn spawn_media_request(data: AppData, event_id: String, full: bool) {
     wasm_bindgen_futures::spawn_local(async move {
         request_media_into(&data, &event_id, full).await;
+    });
+}
+
+/// The preview bookkeeping key: one message can carry several preview
+/// images, so the event ID alone does not identify one.
+fn preview_key(event_id: &str, link: &str) -> String {
+    format!("{event_id}|{link}")
+}
+
+async fn request_preview_into(data: &AppData, event_id: &str, link: &str) {
+    let key = preview_key(event_id, link);
+    let result = ipc::request_preview_media(event_id, link).await;
+    let mut signal = data.preview_media;
+    let mut media = signal.write();
+    match result {
+        Ok(requested) => {
+            if let Some(entry) = media.get_mut(&key) {
+                entry.mxc = Some(requested.mxc.clone());
+                entry.state = Some(requested.state);
+            }
+        }
+        Err(message) => {
+            tracing::warn!(%message, event_id, link, "preview image request failed");
+            if let Some(entry) = media.get_mut(&key) {
+                entry.state = Some(MediaState::Failed { error: message });
+            }
+        }
+    }
+}
+
+/// The preview request, spawned: the timeline effect fires and forgets.
+fn spawn_preview_request(data: AppData, event_id: String, link: String) {
+    wasm_bindgen_futures::spawn_local(async move {
+        request_preview_into(&data, &event_id, &link).await;
     });
 }
 

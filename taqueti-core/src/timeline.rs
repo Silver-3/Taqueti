@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use chrono::{Local, NaiveDate, TimeZone};
 use matrix_sdk::{Client, Room, deserialized_responses::TimelineEvent};
 use ruma::{
-    OwnedUserId, RoomId, UInt,
+    OwnedMxcUri, OwnedUserId, RoomId, UInt,
     events::{
         AnyMessageLikeEvent, AnySyncMessageLikeEvent, AnySyncStateEvent, AnySyncTimelineEvent,
         AnyTimelineEvent, MessageLikeEvent, StateEvent, SyncMessageLikeEvent, SyncStateEvent,
@@ -24,10 +24,10 @@ use ruma::{
             start::{PollContentBlock, PollKind},
             unstable_start::{UnstablePollStartContentBlock, UnstablePollStartEventContent},
         },
-        room::MediaSource,
         room::member::{MembershipState, RoomMemberEventContent},
         room::message::{MessageType, Relation, RoomMessageEventContent},
         room::redaction::SyncRoomRedactionEvent,
+        room::{EncryptedFile, MediaSource},
         sticker::StickerEventContent,
     },
 };
@@ -110,6 +110,8 @@ pub enum DisplayContent {
         format: Option<String>,
         /// The message's media attachment, for media msgtypes.
         media: Option<Box<DisplayMedia>>,
+        /// The content-embedded link previews below the message.
+        url_previews: Vec<DisplayUrlPreview>,
     },
     /// A pre-formatted system line ("Alice joined the room").
     System { summary: String },
@@ -167,6 +169,30 @@ pub struct DisplayMedia {
     /// parses; both `None` together when it does not.
     pub geo_lat: Option<f64>,
     pub geo_lon: Option<f64>,
+}
+
+/// A content-embedded link preview as the UI sees it: the card data
+/// plus the image, with the URI convention [`DisplayMedia`] uses —
+/// encrypted images carry no URI.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DisplayUrlPreview {
+    /// The URL the preview is for — the card's click target.
+    pub link: String,
+    pub title: String,
+    pub site_name: String,
+    pub description: Option<String>,
+    pub image: Option<DisplayPreviewImage>,
+}
+
+/// A preview card's image, mirroring the window's `PreviewImage`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DisplayPreviewImage {
+    /// The image's `mxc://` URI, when unencrypted.
+    pub url: Option<String>,
+    /// True when the image is end-to-end encrypted.
+    pub encrypted: bool,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
 }
 
 /// A quote of the event being replied to. The snippet is resolved when
@@ -253,6 +279,9 @@ pub enum WindowContent {
         format: Option<String>,
         /// The message's media attachment, for media msgtypes.
         media: Option<Box<WindowMedia>>,
+        /// The content-embedded link previews a text message carries
+        /// (MSC4095 bundles), parsed from the raw event JSON.
+        url_previews: Vec<UrlPreview>,
     },
     System {
         summary: String,
@@ -359,6 +388,51 @@ fn parse_leading_float(token: &str) -> Option<f64> {
         .find(|c: char| !(c.is_numeric() || matches!(c, '.' | '+' | '-' | 'e' | 'E')))
         .unwrap_or(token.len());
     token[..end].parse().ok()
+}
+
+/// One content-embedded link preview (an MSC4095 bundle entry): the
+/// card data below a message, plus its image when the bundle carries a
+/// usable one.
+#[derive(Debug, Clone)]
+pub struct UrlPreview {
+    /// The URL the preview is for — the card's click target.
+    pub link: String,
+    pub title: String,
+    /// The site name, derived from the link's hostname.
+    pub site_name: String,
+    pub description: Option<String>,
+    pub image: Option<PreviewImage>,
+}
+
+impl UrlPreview {
+    /// The display copy: the image's URI convention matches
+    /// [`DisplayMedia`]'s — encrypted images carry no URI.
+    fn display(&self) -> DisplayUrlPreview {
+        DisplayUrlPreview {
+            link: self.link.clone(),
+            title: self.title.clone(),
+            site_name: self.site_name.clone(),
+            description: self.description.clone(),
+            image: self.image.as_ref().map(|image| DisplayPreviewImage {
+                url: match &image.source {
+                    MediaSource::Plain(uri) => Some(uri.to_string()),
+                    MediaSource::Encrypted(_) => None,
+                },
+                encrypted: matches!(image.source, MediaSource::Encrypted(_)),
+                width: image.width,
+                height: image.height,
+            }),
+        }
+    }
+}
+
+/// A preview card's image: the source keeps the crypto material so the
+/// shell can queue the download like any other media.
+#[derive(Debug, Clone)]
+pub struct PreviewImage {
+    pub source: MediaSource,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
 }
 
 /// Media metadata, flattened from whichever info type the event
@@ -705,6 +779,23 @@ impl TimelineWindow {
             })
     }
 
+    /// A link preview image's download source, found by the event and
+    /// the preview's matched URL. The shell resolves it the same way as
+    /// [`TimelineWindow::media_of`], so encrypted preview images keep
+    /// their key material out of IPC.
+    pub fn preview_image_of(&self, event_id: &str, link: &str) -> Option<&PreviewImage> {
+        self.events
+            .iter()
+            .find(|event| event.event_id == event_id)
+            .and_then(|event| match &event.content {
+                WindowContent::Message { url_previews, .. } => url_previews
+                    .iter()
+                    .find(|preview| preview.link == link)
+                    .and_then(|preview| preview.image.as_ref()),
+                _ => None,
+            })
+    }
+
     /// Absorb a chunk of live events from a sync update for this room.
     ///
     /// Sender names and renderable content are resolved as for fetched
@@ -850,7 +941,7 @@ fn resolve_event(
     names: &HashMap<String, (String, Option<String>)>,
 ) -> Option<WindowEvent> {
     let ts = event.timestamp.map_or(0, |ts| u64::from(ts.get()));
-    match &event.kind {
+    let mut resolved = match &event.kind {
         matrix_sdk::deserialized_responses::TimelineEventKind::PlainText { event } => {
             let timeline = event.deserialize().ok()?;
             resolve_sync_timeline(&timeline, names, ts)
@@ -862,7 +953,20 @@ fn resolve_event(
         // Until Phase 7, encrypted rooms deliver undecryptable events;
         // they stay out of the timeline rather than show as noise.
         matrix_sdk::deserialized_responses::TimelineEventKind::UnableToDecrypt { .. } => None,
+    }?;
+    // Link-preview bundles ride in content keys ruma drops, so they
+    // parse from the raw JSON and attach to the text message.
+    if let WindowContent::Message {
+        msgtype,
+        body,
+        url_previews,
+        ..
+    } = &mut resolved.content
+        && msgtype == "m.text"
+    {
+        *url_previews = parse_url_previews(event.raw().json().get(), body);
     }
+    Some(resolved)
 }
 
 /// The transaction ID a message event carries in `unsigned` — the one
@@ -1365,6 +1469,8 @@ fn message_content(msgtype: &MessageType) -> WindowContent {
         formatted_body: formatted.map(|formatted| formatted.body.clone()),
         format: formatted.map(|_| "org.matrix.custom.html".to_string()),
         media: message_media(msgtype).map(Box::new),
+        // Previews parse from the raw event JSON after resolution.
+        url_previews: Vec::new(),
     }
 }
 
@@ -1511,6 +1617,7 @@ fn sticker_window_event(base: &EventBase, content: &StickerEventContent) -> Wind
                 info,
                 geo_uri: None,
             })),
+            url_previews: Vec::new(),
         },
         None,
     )
@@ -1595,6 +1702,169 @@ fn location_window_content(text: &TextContentBlock, location: &LocationContent) 
             info: MediaInfo::default(),
             geo_uri: Some(location.uri.clone()),
         })),
+        url_previews: Vec::new(),
+    }
+}
+
+/// The most previews one message shows; element caps at two with a
+/// "show N more" toggle Taqueti does not have.
+const MAX_URL_PREVIEWS: usize = 2;
+
+/// element's floor for rejecting a favicon-sized preview image: below
+/// it the picture is a site icon, not a card banner.
+const MIN_PREVIEW_IMAGE_PX: u64 = 96;
+const MIN_PREVIEW_IMAGE_BYTES: u64 = 8192;
+
+/// Parse the content-embedded link previews a message carries: the
+/// MSC4095 `m.url_previews` bundle when present, else beeper's
+/// `com.beeper.linkpreviews`. Both are arrays of entries, and ruma
+/// drops these unknown content keys, so the parse reads the raw event
+/// JSON. element's rules minus the server-fetch fallback: the matched
+/// URL must appear in the body, an entry carrying nothing but its
+/// matched URL skips (no fetch would fill it in), and at most
+/// [`MAX_URL_PREVIEWS`] cards show. An empty array is the sender's
+/// opt-out — it yields no previews on its own.
+fn parse_url_previews(raw_json: &str, body: &str) -> Vec<UrlPreview> {
+    let Ok(raw) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return Vec::new();
+    };
+    let Some(entries) = raw
+        .get("content")
+        .and_then(|content| {
+            content
+                .get("m.url_previews")
+                .or_else(|| content.get("com.beeper.linkpreviews"))
+        })
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut previews = Vec::new();
+    for entry in entries {
+        if previews.len() >= MAX_URL_PREVIEWS {
+            break;
+        }
+        if let Some(preview) = parse_url_preview(entry, body) {
+            previews.push(preview);
+        }
+    }
+    previews
+}
+
+/// One bundle entry as one card. The matched URL's key differs per
+/// bundle shape — `matrix:matched_url` on the stable, `matched_url` on
+/// beeper's — while the OpenGraph fields are shared.
+fn parse_url_preview(entry: &serde_json::Value, body: &str) -> Option<UrlPreview> {
+    let link = entry
+        .get("matrix:matched_url")
+        .or_else(|| entry.get("matched_url"))
+        .and_then(serde_json::Value::as_str)?
+        .to_string();
+    // element only previews URLs the body literally carries.
+    if !body.contains(&link) {
+        return None;
+    }
+    let image = preview_image(entry);
+    let og_title = og_str(entry, "og:title");
+    let og_description = og_str(entry, "og:description");
+    // An entry carrying nothing but its matched URL asks the sender's
+    // client to fetch it server-side; Taqueti has no fetch path.
+    if og_title.is_none() && og_description.is_none() && image.is_none() {
+        return None;
+    }
+    let site_name = hostname_of(&link);
+    // element's title chain: og:title → og:description → site name →
+    // the link. A card whose title fell all the way back to the link
+    // carries nothing worth showing.
+    let title = match (&og_title, &og_description, &site_name) {
+        (Some(title), _, _) => title.clone(),
+        (None, Some(description), _) => description.clone(),
+        (None, None, Some(site)) => site.clone(),
+        (None, None, None) => link.clone(),
+    };
+    if title == link && image.is_none() {
+        return None;
+    }
+    // A description that only repeats the site name adds nothing.
+    let description = og_description.filter(|description| {
+        !site_name
+            .as_deref()
+            .is_some_and(|site| description.eq_ignore_ascii_case(site))
+    });
+    Some(UrlPreview {
+        link,
+        title,
+        site_name: site_name.unwrap_or_default(),
+        description,
+        image,
+    })
+}
+
+/// The bundle's image: `og:image` as an mxc URI, plain or encrypted
+/// (the stable `matrix:image:encrypted`, beeper's `beeper:image:
+/// encryption`). A non-mxc image URL is no image — element loads
+/// preview images through the media repo only — and a favicon-sized
+/// one is a site icon, not a banner.
+fn preview_image(entry: &serde_json::Value) -> Option<PreviewImage> {
+    let uri = entry.get("og:image").and_then(serde_json::Value::as_str)?;
+    let width = og_num(entry, "og:image:width");
+    let height = og_num(entry, "og:image:height");
+    let size = og_num(entry, "matrix:image:size");
+    let too_small = width.is_some_and(|width| width < MIN_PREVIEW_IMAGE_PX)
+        || height.is_some_and(|height| height < MIN_PREVIEW_IMAGE_PX)
+        || size.is_some_and(|size| size < MIN_PREVIEW_IMAGE_BYTES);
+    if too_small {
+        return None;
+    }
+    let source = match entry
+        .get("matrix:image:encrypted")
+        .or_else(|| entry.get("beeper:image:encryption"))
+    {
+        Some(file) => MediaSource::Encrypted(Box::new(
+            serde_json::from_value::<EncryptedFile>(file.clone()).ok()?,
+        )),
+        // element loads preview images through the media repo only, so
+        // a plain image that is not an mxc URI is no image.
+        None if !uri.starts_with("mxc://") => return None,
+        None => MediaSource::Plain(OwnedMxcUri::from(uri)),
+    };
+    Some(PreviewImage {
+        source,
+        width,
+        height,
+    })
+}
+
+/// An OpenGraph string field.
+fn og_str(entry: &serde_json::Value, key: &str) -> Option<String> {
+    entry.get(key)?.as_str().map(str::to_string)
+}
+
+/// An OpenGraph numeric field, which arrives as a number or a string.
+fn og_num(entry: &serde_json::Value, key: &str) -> Option<u64> {
+    match entry.get(key)? {
+        serde_json::Value::Number(number) => number.as_u64(),
+        serde_json::Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// A URL's hostname — the part between the scheme and the next `/`,
+/// `?`, or `#`, without userinfo or port — which becomes the card's
+/// site name.
+fn hostname_of(link: &str) -> Option<String> {
+    let after_scheme = link.split_once("://").map_or(link, |(_, rest)| rest);
+    let authority = after_scheme.split(['/', '?', '#']).next()?;
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = authority
+        .split_once(':')
+        .map_or(authority, |(host, _)| host);
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
     }
 }
 
@@ -1857,6 +2127,7 @@ fn build_snapshot(
                 formatted_body: None,
                 format: None,
                 media: None,
+                url_previews: Vec::new(),
             },
             _ => display_content(&content),
         };
@@ -1896,12 +2167,14 @@ fn display_content(content: &WindowContent) -> DisplayContent {
             formatted_body,
             format,
             media,
+            url_previews,
         } => DisplayContent::Message {
             msgtype: msgtype.clone(),
             body: body.clone(),
             formatted_body: formatted_body.clone(),
             format: format.clone(),
             media: media.as_ref().map(|media| Box::new(media.display())),
+            url_previews: url_previews.iter().map(UrlPreview::display).collect(),
         },
         WindowContent::System { summary } => DisplayContent::System {
             summary: summary.clone(),
@@ -2099,6 +2372,7 @@ mod tests {
                 formatted_body: None,
                 format: None,
                 media: None,
+                url_previews: Vec::new(),
             },
             relation: None,
             echo: None,
@@ -2203,6 +2477,7 @@ mod tests {
                         formatted_body: None,
                         format: None,
                         media: None,
+                        url_previews: Vec::new(),
                     },
                 },
             ),
@@ -2220,6 +2495,7 @@ mod tests {
                 formatted_body: None,
                 format: None,
                 media: None,
+                url_previews: Vec::new(),
             })
         );
     }
@@ -2616,6 +2892,7 @@ mod tests {
             formatted_body: None,
             format: None,
             media,
+            url_previews: Vec::new(),
         };
         window.append_live(image, None);
         window.append_live(message_event("$text", "bob", day_noon_ms(0), "hi"), None);
@@ -2847,6 +3124,213 @@ mod tests {
             panic!("expected a message");
         };
         assert_eq!(body, "geo:52.52,13.405");
+    }
+
+    // -- Content-embedded link previews --------------------------------------------------
+
+    /// Wrap bundle entries in a raw event JSON string the way a synced
+    /// message would carry them.
+    fn bundle_raw(entries: serde_json::Value) -> String {
+        serde_json::json!({
+            "content": { "msgtype": "m.text", "m.url_previews": entries }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn url_previews_parse_a_stable_bundle_entry() {
+        let raw = bundle_raw(serde_json::json!([{
+            "matrix:matched_url": "https://example.com/post",
+            "og:title": "Example Post",
+            "og:description": "A description",
+            "og:image": "mxc://example.org/img",
+            "og:image:width": 800,
+            "og:image:height": 400
+        }]));
+        let previews = parse_url_previews(&raw, "look at https://example.com/post");
+        assert_eq!(previews.len(), 1);
+        let preview = &previews[0];
+        assert_eq!(preview.link, "https://example.com/post");
+        assert_eq!(preview.title, "Example Post");
+        assert_eq!(preview.site_name, "example.com");
+        assert_eq!(preview.description.as_deref(), Some("A description"));
+        let image = preview.image.as_ref().expect("preview image");
+        assert_eq!(image.width, Some(800));
+        assert_eq!(image.height, Some(400));
+        assert!(matches!(image.source, MediaSource::Plain(_)));
+        // The display copy keeps the URI for a plain image.
+        let display = preview.display();
+        assert_eq!(
+            display.image.as_ref().unwrap().url.as_deref(),
+            Some("mxc://example.org/img")
+        );
+        assert!(!display.image.as_ref().unwrap().encrypted);
+    }
+
+    #[test]
+    fn url_previews_drop_entries_element_drops() {
+        // The matched URL is not literally in the body.
+        let raw = bundle_raw(serde_json::json!([{
+            "matrix:matched_url": "https://other.com/x",
+            "og:title": "Other"
+        }]));
+        assert!(parse_url_previews(&raw, "look at https://example.com/post").is_empty());
+
+        // An entry carrying nothing but its matched URL asks for a
+        // server fetch Taqueti does not do, so it drops.
+        let raw =
+            bundle_raw(serde_json::json!([{ "matrix:matched_url": "https://example.com/post" }]));
+        assert!(parse_url_previews(&raw, "https://example.com/post").is_empty());
+
+        // A title that is just the link, with no image, is nothing
+        // worth showing.
+        let raw = bundle_raw(serde_json::json!([{
+            "matrix:matched_url": "https://example.com/post",
+            "og:title": "https://example.com/post"
+        }]));
+        assert!(parse_url_previews(&raw, "https://example.com/post").is_empty());
+
+        // A description that only repeats the site name adds nothing.
+        let raw = bundle_raw(serde_json::json!([{
+            "matrix:matched_url": "https://example.com/post",
+            "og:title": "Example Post",
+            "og:description": "Example.com"
+        }]));
+        let previews = parse_url_previews(&raw, "https://example.com/post");
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].description, None);
+    }
+
+    #[test]
+    fn url_previews_keep_an_image_only_entry_under_its_site_name() {
+        // No og:title or og:description: the title falls back to the
+        // site name, and the card shows because the image is there.
+        let raw = bundle_raw(serde_json::json!([{
+            "matrix:matched_url": "https://example.com/post",
+            "og:image": "mxc://example.org/img"
+        }]));
+        let previews = parse_url_previews(&raw, "https://example.com/post");
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].title, "example.com");
+        assert!(previews[0].image.is_some());
+    }
+
+    #[test]
+    fn url_previews_reject_small_and_non_mxc_images() {
+        let body = "https://example.com/post";
+        // Favicon-sized by width.
+        let raw = bundle_raw(serde_json::json!([{
+            "matrix:matched_url": "https://example.com/post",
+            "og:title": "T", "og:image": "mxc://example.org/img", "og:image:width": 50
+        }]));
+        assert!(parse_url_previews(&raw, body)[0].image.is_none());
+        // Favicon-sized by byte count.
+        let raw = bundle_raw(serde_json::json!([{
+            "matrix:matched_url": "https://example.com/post",
+            "og:title": "T", "og:image": "mxc://example.org/img", "matrix:image:size": 100
+        }]));
+        assert!(parse_url_previews(&raw, body)[0].image.is_none());
+        // A plain https image is not loadable through the media repo.
+        let raw = bundle_raw(serde_json::json!([{
+            "matrix:matched_url": "https://example.com/post",
+            "og:title": "T", "og:image": "https://example.com/img.png"
+        }]));
+        assert!(parse_url_previews(&raw, body)[0].image.is_none());
+        // OpenGraph numerics may arrive as strings.
+        let raw = bundle_raw(serde_json::json!([{
+            "matrix:matched_url": "https://example.com/post",
+            "og:title": "T", "og:image": "mxc://example.org/img", "og:image:width": "800"
+        }]));
+        assert_eq!(
+            parse_url_previews(&raw, body)[0]
+                .image
+                .as_ref()
+                .unwrap()
+                .width,
+            Some(800)
+        );
+    }
+
+    #[test]
+    fn url_previews_read_encrypted_and_beeper_bundles() {
+        use ruma::events::room::{
+            EncryptedFile, EncryptedFileHashes, EncryptedFileInfo, V2EncryptedFileInfo,
+        };
+        let body = "https://example.com/post";
+        // An encrypted image carries no URI and marks itself encrypted.
+        let file = EncryptedFile::new(
+            ruma::OwnedMxcUri::from("mxc://example.org/enc"),
+            EncryptedFileInfo::V2(V2EncryptedFileInfo::encode([7u8; 32], [3u8; 16])),
+            EncryptedFileHashes::with_sha256([9u8; 32]),
+        );
+        let raw = bundle_raw(serde_json::json!([{
+            "matrix:matched_url": "https://example.com/post",
+            "og:title": "T",
+            "og:image": "mxc://example.org/enc",
+            "matrix:image:encrypted": serde_json::to_value(&file).unwrap()
+        }]));
+        let previews = parse_url_previews(&raw, body);
+        assert!(matches!(
+            previews[0].image.as_ref().unwrap().source,
+            MediaSource::Encrypted(_)
+        ));
+        let display = previews[0].display();
+        assert_eq!(display.image.as_ref().unwrap().url, None);
+        assert!(display.image.as_ref().unwrap().encrypted);
+
+        // beeper's unstable bundle shape: `com.beeper.linkpreviews`,
+        // `matched_url`, and `beeper:image:encryption`.
+        let raw = serde_json::json!({
+            "content": { "msgtype": "m.text", "com.beeper.linkpreviews": [{
+                "matched_url": "https://example.com/post",
+                "og:title": "Beeper Post"
+            }]}
+        })
+        .to_string();
+        let previews = parse_url_previews(&raw, body);
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].title, "Beeper Post");
+
+        // The stable bundle wins when both are present.
+        let raw = serde_json::json!({
+            "content": { "msgtype": "m.text",
+                "m.url_previews": [{ "matrix:matched_url": "https://example.com/post", "og:title": "Stable" }],
+                "com.beeper.linkpreviews": [{ "matched_url": "https://example.com/post", "og:title": "Beeper" }]
+            }
+        })
+        .to_string();
+        assert_eq!(parse_url_previews(&raw, body)[0].title, "Stable");
+
+        // At most two cards show.
+        let raw = bundle_raw(serde_json::json!([
+            { "matrix:matched_url": "https://example.com/1", "og:title": "One" },
+            { "matrix:matched_url": "https://example.com/2", "og:title": "Two" },
+            { "matrix:matched_url": "https://example.com/3", "og:title": "Three" }
+        ]));
+        let body3 = "https://example.com/1 https://example.com/2 https://example.com/3";
+        assert_eq!(parse_url_previews(&raw, body3).len(), 2);
+
+        // An empty array is the sender's opt-out.
+        let raw = bundle_raw(serde_json::json!([]));
+        assert!(parse_url_previews(&raw, body).is_empty());
+    }
+
+    #[test]
+    fn hostname_of_strips_scheme_userinfo_port_and_path() {
+        assert_eq!(
+            hostname_of("https://example.com/post"),
+            Some("example.com".into())
+        );
+        assert_eq!(
+            hostname_of("http://example.com:8080/x?y=1#z"),
+            Some("example.com".into())
+        );
+        assert_eq!(
+            hostname_of("https://user@example.com/x"),
+            Some("example.com".into())
+        );
+        assert_eq!(hostname_of("example.com"), Some("example.com".into()));
+        assert_eq!(hostname_of("https:///path"), None);
     }
 
     #[test]
@@ -3212,6 +3696,7 @@ mod tests {
                 formatted_body: Some("<em>waves</em>".to_string()),
                 format: Some("org.matrix.custom.html".to_string()),
                 media: None,
+                url_previews: Vec::new(),
             })
         );
         assert_eq!(window.back_token(), Some("s0"));
@@ -3330,6 +3815,7 @@ mod tests {
                     formatted_body: None,
                     format: None,
                     media: None,
+                    url_previews: Vec::new(),
                 },
                 relation: None,
                 echo: Some(EchoState::Sending),
