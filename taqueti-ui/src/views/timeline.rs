@@ -568,6 +568,15 @@ fn MessageBody(event: &DisplayEvent) -> Element {
                     }
                 };
             }
+            // A location message renders as a pin tile opening the spot
+            // on OpenStreetMap; an unparseable geo URI falls through to
+            // the plain-text bubble carrying the raw body.
+            if msgtype == "m.location"
+                && let Some(media) = media
+                && let (Some(lat), Some(lon)) = (media.geo_lat, media.geo_lon)
+            {
+                return rsx! { LocationTile { lat, lon } };
+            }
             // Sender-provided Matrix HTML renders as markup; everything
             // else stays plain text.
             let html = formatted_body
@@ -731,6 +740,36 @@ fn votes_label(count: usize) -> String {
     } else {
         format!("{count} votes")
     }
+}
+
+/// A location message: element renders a Leaflet map with a marker in
+/// the bubble; Taqueti carries no map library, so the tile is a static
+/// pin whose click opens the spot on OpenStreetMap.
+#[component]
+fn LocationTile(lat: f64, lon: f64) -> Element {
+    let onclick = move |_| {
+        let url = map_link(lat, lon);
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Err(message) = ipc::open_url(&url).await {
+                tracing::warn!(%message, "map link could not be opened");
+            }
+        });
+    };
+    rsx! {
+        button {
+            class: "location-tile",
+            title: "Open in OpenStreetMap",
+            onclick,
+            span { class: "location-pin", "📍" }
+            span { class: "location-coords", "{lat:.4}, {lon:.4}" }
+        }
+    }
+}
+
+/// element's makeMapSiteLink: the OpenStreetMap view centered on the
+/// coordinates at map zoom 16.
+fn map_link(lat: f64, lon: f64) -> String {
+    format!("https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=16/{lat}/{lon}")
 }
 
 /// One image or sticker message: the cached file once the shell has it,

@@ -93,8 +93,8 @@
 - [ ] Audio playback; voice-message waveform metadata
 - [ ] Video playback, GIF autoplay behavior
 - [x] Stickers and emotes — bundled hand-drawn SVG set with an upload-once picker
-- [x] Polls (`m.poll`) — send/disclose/vote/tally; location pins still open
-- [ ] Location pins (static map)
+- [x] Polls (`m.poll`) — send/disclose/vote/tally
+- [x] Location pins — static pin tile opening OpenStreetMap (no embedded map)
 - [ ] Link previews (OpenGraph) and embeds
 - [ ] Fallback rendering for unknown event types (raw JSON view)
 

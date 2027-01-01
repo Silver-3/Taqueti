@@ -399,7 +399,7 @@ pub struct SessionDevice {
 
 /// A timeline ready to render. Mirrors
 /// `taqueti_core::timeline::TimelineSnapshot`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct TimelineSnapshot {
     pub room_id: String,
     pub events: Vec<DisplayEvent>,
@@ -409,7 +409,7 @@ pub struct TimelineSnapshot {
 
 /// One renderable timeline event. Mirrors
 /// `taqueti_core::timeline::DisplayEvent`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct DisplayEvent {
     pub event_id: String,
     pub sender: String,
@@ -439,7 +439,7 @@ pub enum EventCategory {
 
 /// The renderable content of an event. Mirrors
 /// `taqueti_core::timeline::DisplayContent`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DisplayContent {
     Message {
@@ -486,7 +486,7 @@ pub struct PollResult {
 
 /// A message's media attachment as the UI sees it. Mirrors
 /// `taqueti_core::timeline::DisplayMedia`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct DisplayMedia {
     /// The file's `mxc://` URI, when unencrypted.
     pub url: Option<String>,
@@ -512,6 +512,10 @@ pub struct DisplayMedia {
     pub filename: Option<String>,
     /// A location message's `geo:` URI.
     pub geo_uri: Option<String>,
+    /// The location's coordinates, parsed from the geo URI when it
+    /// parses; both `None` together when it does not.
+    pub geo_lat: Option<f64>,
+    pub geo_lon: Option<f64>,
 }
 
 /// What a media download is doing. Mirrors

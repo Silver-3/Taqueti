@@ -1009,6 +1009,25 @@ button.danger {
   position: relative;
 }
 
+.location-tile {
+  align-items: center;
+  background: #1b1c23;
+  border: 1px solid #34363f;
+  border-radius: 8px;
+  display: flex;
+  gap: 0.4rem;
+  padding: 0.5rem 0.7rem;
+}
+
+.location-tile:hover {
+  border-color: #4f6ef7;
+}
+
+.location-coords {
+  color: #8a8a94;
+  font-size: 0.85rem;
+}
+
 .emoji-name {
   color: #8a8a94;
   font-size: 0.8rem;

@@ -35,7 +35,7 @@ pub struct EventMedia {
 
 /// What the lightbox shows: the navigable image events of the timeline
 /// it was opened from (oldest first), and which one is current.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Lightbox {
     pub events: Vec<ipc::DisplayEvent>,
     pub index: usize,

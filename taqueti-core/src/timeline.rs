@@ -18,6 +18,8 @@ use ruma::{
     events::{
         AnyMessageLikeEvent, AnySyncMessageLikeEvent, AnySyncStateEvent, AnySyncTimelineEvent,
         AnyTimelineEvent, MessageLikeEvent, StateEvent, SyncMessageLikeEvent, SyncStateEvent,
+        location::LocationContent,
+        message::TextContentBlock,
         poll::{
             start::{PollContentBlock, PollKind},
             unstable_start::{
@@ -46,7 +48,7 @@ pub const WINDOW_LIMIT: usize = 500;
 /// A timeline ready to render: resolved events with their grouping
 /// decorations, plus the pagination and read-marker state the scroll UX
 /// needs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TimelineSnapshot {
     pub room_id: String,
     /// Renderable events, oldest first, with decorations computed.
@@ -59,7 +61,7 @@ pub struct TimelineSnapshot {
 }
 
 /// One renderable timeline event.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DisplayEvent {
     pub event_id: String,
     pub sender: String,
@@ -97,7 +99,7 @@ pub enum EventCategory {
 }
 
 /// The renderable content of an event.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DisplayContent {
     Message {
@@ -137,7 +139,7 @@ pub enum DisplayContent {
 /// what to ask the shell to download. Encrypted files carry no URI —
 /// the UI requests them by event ID and the shell resolves the source
 /// (keeping crypto material out of IPC).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DisplayMedia {
     /// The file's `mxc://` URI, when unencrypted.
     pub url: Option<String>,
@@ -163,6 +165,10 @@ pub struct DisplayMedia {
     pub filename: Option<String>,
     /// A location message's `geo:` URI.
     pub geo_uri: Option<String>,
+    /// The location's coordinates, parsed from the geo URI when it
+    /// parses; both `None` together when it does not.
+    pub geo_lat: Option<f64>,
+    pub geo_lon: Option<f64>,
 }
 
 /// A quote of the event being replied to. The snippet is resolved when
@@ -307,6 +313,11 @@ impl WindowMedia {
             Some(MediaSource::Plain(url)) => Some(url.to_string()),
             _ => None,
         };
+        let (geo_lat, geo_lon) = self
+            .geo_uri
+            .as_deref()
+            .and_then(parse_geo_uri)
+            .map_or((None, None), |(lat, lon)| (Some(lat), Some(lon)));
         DisplayMedia {
             url,
             encrypted,
@@ -322,8 +333,34 @@ impl WindowMedia {
             waveform: self.info.waveform.clone(),
             filename: self.info.filename.clone(),
             geo_uri: self.geo_uri.clone(),
+            geo_lat,
+            geo_lon,
         }
     }
+}
+
+/// Parse a `geo:` URI into (latitude, longitude), mirroring element's
+/// parseGeoUri: the coordinates sit before any `;` parameters, and each
+/// parses parseFloat-style — a leading number wins over trailing junk
+/// like a `?z=14` query.
+fn parse_geo_uri(uri: &str) -> Option<(f64, f64)> {
+    let uri = uri.trim();
+    let Some(rest) = uri.strip_prefix("geo:") else {
+        return None;
+    };
+    let mut coords = rest.split(';').next()?.split(',');
+    let latitude = parse_leading_float(coords.next()?)?;
+    let longitude = parse_leading_float(coords.next()?)?;
+    Some((latitude, longitude))
+}
+
+/// parseFloat's leniency: the longest leading run of numeric characters
+/// parses, so `13.405?z=14` yields 13.405.
+fn parse_leading_float(token: &str) -> Option<f64> {
+    let end = token
+        .find(|c: char| !(c.is_numeric() || matches!(c, '.' | '+' | '-' | 'e' | 'E')))
+        .unwrap_or(token.len());
+    token[..end].parse().ok()
 }
 
 /// Media metadata, flattened from whichever info type the event
@@ -947,6 +984,34 @@ fn resolve_sync_timeline(
                 AnySyncMessageLikeEvent::Sticker(SyncMessageLikeEvent::Redacted(_)) => {
                     Some(base.window_event(WindowContent::Redacted, None))
                 }
+                AnySyncMessageLikeEvent::Location(SyncMessageLikeEvent::Original(original)) => {
+                    let relation = match original.content.relates_to.as_ref() {
+                        Some(Relation::Reply(reply)) => Some(WindowRelation::Reply {
+                            target: reply.in_reply_to.event_id.to_string(),
+                            sender: None,
+                        }),
+                        Some(Relation::Replacement(replacement)) => {
+                            Some(WindowRelation::Replacement {
+                                target: replacement.event_id.to_string(),
+                                content: location_window_content(
+                                    &replacement.new_content.text,
+                                    &replacement.new_content.location,
+                                ),
+                            })
+                        }
+                        _ => None,
+                    };
+                    Some(base.window_event(
+                        location_window_content(
+                            &original.content.text,
+                            &original.content.location,
+                        ),
+                        relation,
+                    ))
+                }
+                AnySyncMessageLikeEvent::Location(SyncMessageLikeEvent::Redacted(_)) => {
+                    Some(base.window_event(WindowContent::Redacted, None))
+                }
                 AnySyncMessageLikeEvent::PollStart(SyncMessageLikeEvent::Original(original)) => {
                     let replacement = match &original.content.relates_to {
                         Some(Relation::Replacement(replacement)) => {
@@ -1113,6 +1178,34 @@ fn resolve_plain_timeline(
                     Some(sticker_window_event(&base, &original.content))
                 }
                 AnyMessageLikeEvent::Sticker(MessageLikeEvent::Redacted(_)) => {
+                    Some(base.window_event(WindowContent::Redacted, None))
+                }
+                AnyMessageLikeEvent::Location(MessageLikeEvent::Original(original)) => {
+                    let relation = match original.content.relates_to.as_ref() {
+                        Some(Relation::Reply(reply)) => Some(WindowRelation::Reply {
+                            target: reply.in_reply_to.event_id.to_string(),
+                            sender: None,
+                        }),
+                        Some(Relation::Replacement(replacement)) => {
+                            Some(WindowRelation::Replacement {
+                                target: replacement.event_id.to_string(),
+                                content: location_window_content(
+                                    &replacement.new_content.text,
+                                    &replacement.new_content.location,
+                                ),
+                            })
+                        }
+                        _ => None,
+                    };
+                    Some(base.window_event(
+                        location_window_content(
+                            &original.content.text,
+                            &original.content.location,
+                        ),
+                        relation,
+                    ))
+                }
+                AnyMessageLikeEvent::Location(MessageLikeEvent::Redacted(_)) => {
                     Some(base.window_event(WindowContent::Redacted, None))
                 }
                 AnyMessageLikeEvent::PollStart(MessageLikeEvent::Original(original)) => {
@@ -1473,6 +1566,24 @@ fn poll_start_window_event(
             Some(WindowRelation::Replacement { target, content }),
         ),
         None => base.window_event(content, None),
+    }
+}
+
+/// The window content of an MSC3488 location message: the geo URI
+/// carried as the message's media, the plain-text fallback — or the URI
+/// itself when no text rides along — as the body.
+fn location_window_content(text: &TextContentBlock, location: &LocationContent) -> WindowContent {
+    WindowContent::Message {
+        msgtype: "m.location".to_string(),
+        body: text.find_plain().unwrap_or(&location.uri).to_string(),
+        formatted_body: None,
+        format: None,
+        media: Some(Box::new(WindowMedia {
+            source: None,
+            thumbnail: None,
+            info: MediaInfo::default(),
+            geo_uri: Some(location.uri.clone()),
+        })),
     }
 }
 
@@ -2658,6 +2769,62 @@ mod tests {
         assert_eq!(media.geo_uri.as_deref(), Some("geo:52.52,13.405?z=14"));
         // A location carries no file to download.
         assert!(media.source.is_none());
+        // The display form parses the URI the way element's does: the
+        // trailing `?z=14` query junk does not defeat the coordinates.
+        let display = media.display();
+        assert_eq!(display.geo_lat, Some(52.52));
+        assert_eq!(display.geo_lon, Some(13.405));
+    }
+
+    #[test]
+    fn geo_uris_parse_the_way_element_parses_them() {
+        assert_eq!(parse_geo_uri("geo:52.52,13.405"), Some((52.52, 13.405)));
+        // Trailing query junk: parseFloat stops at the first invalid run.
+        assert_eq!(parse_geo_uri("geo:52.52,13.405?z=14"), Some((52.52, 13.405)));
+        // The `;u=` uncertainty parameter and surrounding space are ignored.
+        assert_eq!(parse_geo_uri("  geo:52.52,13.405;u=30  "), Some((52.52, 13.405)));
+        // Negative coordinates parse.
+        assert_eq!(parse_geo_uri("geo:-3.7038,37.4885"), Some((-3.7038, 37.4885)));
+        // Altitude rides along as a third coordinate and is ignored.
+        assert_eq!(parse_geo_uri("geo:52.52,13.405,30"), Some((52.52, 13.405)));
+        // No geo: scheme, no coordinates, or unparseable numbers: none.
+        assert_eq!(parse_geo_uri("52.52,13.405"), None);
+        assert_eq!(parse_geo_uri("geo:"), None);
+        assert_eq!(parse_geo_uri("geo:52.52"), None);
+        assert_eq!(parse_geo_uri("geo:north,west"), None);
+    }
+
+    #[test]
+    fn msc3488_location_events_resolve_as_location_messages() {
+        let content: ruma::events::location::LocationEventContent = serde_json::from_str(
+            r#"{
+                "org.matrix.msc1767.text": [{ "body": "Berlin" }],
+                "m.location": { "uri": "geo:52.52,13.405" }
+            }"#,
+        )
+        .unwrap();
+        let WindowContent::Message {
+            msgtype,
+            body,
+            media,
+            ..
+        } = location_window_content(&content.text, &content.location)
+        else {
+            panic!("expected a message");
+        };
+        assert_eq!(msgtype, "m.location");
+        assert_eq!(body, "Berlin");
+        let media = media.expect("location media");
+        assert_eq!(media.geo_uri.as_deref(), Some("geo:52.52,13.405"));
+        // Without text, the URI itself stands as the body fallback.
+        let WindowContent::Message { body, .. } = location_window_content(
+            &Default::default(),
+            &content.location,
+        )
+        else {
+            panic!("expected a message");
+        };
+        assert_eq!(body, "geo:52.52,13.405");
     }
 
     #[test]
