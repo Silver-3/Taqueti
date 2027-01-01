@@ -154,6 +154,15 @@ button.danger {
   flex: 1;
 }
 
+/* Account-level encryption section, separated from the device list. */
+.cross-signing-setup {
+  border-top: 1px solid #262833;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding-top: 0.6rem;
+}
+
 .logout {
   align-items: center;
   display: flex;

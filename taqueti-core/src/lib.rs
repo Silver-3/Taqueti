@@ -9,6 +9,7 @@ pub mod client;
 pub mod config;
 pub mod db;
 pub mod devices;
+pub mod encryption;
 pub mod markdown;
 pub mod media;
 pub mod media_cache;

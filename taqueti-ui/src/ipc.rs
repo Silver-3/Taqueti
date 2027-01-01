@@ -95,6 +95,12 @@ pub async fn delete_devices(password: &str, device_ids: &[String]) -> Result<(),
     .await
 }
 
+/// Create the account's cross-signing keys, if it lacks them; the password
+/// confirms the interactive auth the homeserver requires for the upload.
+pub async fn bootstrap_cross_signing(password: &str) -> Result<(), String> {
+    call("bootstrap_cross_signing", &json!({ "password": password })).await
+}
+
 /// Sign out: invalidate the token and wipe the local session.
 pub async fn logout() -> Result<(), String> {
     call_no_args("logout").await

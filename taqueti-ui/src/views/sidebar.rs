@@ -323,6 +323,11 @@ pub fn SessionsDialog(on_close: Callback) -> Element {
     let mut confirm_password = use_signal(String::new);
     let mut busy = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
+    // Cross-signing setup: its own password prompt, kept apart from the
+    // sign-out confirmation so the two never share a field.
+    let mut cross_signing_prompt = use_signal(|| false);
+    let mut cross_signing_password = use_signal(String::new);
+    let mut cross_signing_done = use_signal(|| false);
 
     use_effect(move || {
         wasm_bindgen_futures::spawn_local(load_devices(devices, devices_error));
@@ -334,6 +339,9 @@ pub fn SessionsDialog(on_close: Callback) -> Element {
     let confirm_password_value = confirm_password.read().to_string();
     let busy_now = *busy.read();
     let error_now = error.read().clone();
+    let cross_signing_prompt_now = *cross_signing_prompt.read();
+    let cross_signing_password_now = cross_signing_password.read().to_string();
+    let cross_signing_done_now = *cross_signing_done.read();
 
     rsx! {
         div {
@@ -368,12 +376,72 @@ pub fn SessionsDialog(on_close: Callback) -> Element {
                                 class: "link danger",
                                 onclick: move |_| {
                                     let device_id = device.device_id.clone();
+                                    cross_signing_prompt.set(false);
                                     confirming.set(Some(device_id));
                                     confirm_password.set(String::new());
                                     error.set(None);
                                 },
                                 "Sign out"
                             }
+                        }
+                    }
+                }
+
+                // Account-level encryption: cross-signing lets the user's
+                // devices verify one another. element walks this right after
+                // login; Taqueti offers it here until a security screen exists.
+                div { class: "cross-signing-setup",
+                    if cross_signing_done_now {
+                        p { class: "muted", "Cross-signing is set up — your devices can verify each other." }
+                    } else if cross_signing_prompt_now {
+                        div { class: "confirm",
+                            p { "Set up cross-signing so your devices can verify each other. Enter your password to confirm." }
+                            input {
+                                class: "text",
+                                r#type: "password",
+                                placeholder: "Your password",
+                                value: "{cross_signing_password_now}",
+                                oninput: move |evt| cross_signing_password.set(evt.data.value()),
+                            }
+                            button {
+                                disabled: busy_now,
+                                onclick: move |_| {
+                                    if *busy.read() {
+                                        return;
+                                    }
+                                    let password = cross_signing_password.read().to_string();
+                                    busy.set(true);
+                                    error.set(None);
+                                    wasm_bindgen_futures::spawn_local(async move {
+                                        match ipc::bootstrap_cross_signing(&password).await {
+                                            Ok(()) => {
+                                                cross_signing_prompt.set(false);
+                                                cross_signing_done.set(true);
+                                            }
+                                            Err(message) => error.set(Some(message)),
+                                        }
+                                        busy.set(false);
+                                    });
+                                },
+                                if busy_now { "Setting up…" } else { "Set up" }
+                            }
+                            button {
+                                class: "link",
+                                onclick: move |_| cross_signing_prompt.set(false),
+                                "Cancel"
+                            }
+                        }
+                    } else {
+                        button {
+                            class: "link",
+                            onclick: move |_| {
+                                confirming.set(None);
+                                cross_signing_done.set(false);
+                                cross_signing_password.set(String::new());
+                                error.set(None);
+                                cross_signing_prompt.set(true);
+                            },
+                            "Set up cross-signing"
                         }
                     }
                 }

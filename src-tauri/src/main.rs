@@ -30,6 +30,7 @@ fn main() {
             commands::resume_session,
             commands::list_devices,
             commands::delete_devices,
+            commands::bootstrap_cross_signing,
             commands::logout,
             commands::get_room_list,
             commands::get_space_tree,

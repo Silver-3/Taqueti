@@ -101,7 +101,7 @@
 ## Phase 7 — End-to-end encryption 🎯 *Milestone 2: private by default*
 
 - [ ] Enable crypto on the account; device tracking
-- [ ] Cross-signing: create keys, self-verify — reference: `CreateCrossSigning.ts`
+- [x] Cross-signing: create keys, self-verify — reference: `CreateCrossSigning.ts` — bootstrap via the SDK's `bootstrap_cross_signing_if_needed` with the password UIA retry; trigger is a sessions-dialog button until a security screen exists
 - [ ] Session verification: emoji decimal + verification request send/receive
 - [ ] Key backup: enable (recovery key + passphrase), restore, status checks — reference: `hooks/useKeyBackupStatus.ts`
 - [ ] Transparent encrypt/decrypt in the timeline; verified/unverified identity badges

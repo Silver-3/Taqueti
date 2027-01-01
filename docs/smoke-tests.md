@@ -173,10 +173,18 @@ device-list updates. The next `cargo tauri dev` run should walk:
 - An encrypted room whose room key has been shared (by a sender's device or by
   key backup) decrypts and renders; the `Can't find the room key` noise should
   shrink for those rooms.
+- Account menu → Sessions & devices → "Set up cross-signing": the password
+  prompt appears, the setup runs, and the section flips to "Cross-signing is
+  set up — your devices can verify each other." Reopening the dialog shows the
+  button again — bootstrap is idempotent, the SDK skips the upload when the
+  account already has its keys.
+- A wrong password on the prompt surfaces the error ("incorrect password"), and
+  the prompt stays open.
 
 Expected-but-alarming: on a fresh account with no key backup, messages sent
 *before* this account received the room key stay undecryptable — that is what
-the upcoming cross-signing and key-backup commits address, not a regression.
-The rest of Phase 7 (cross-signing, self-verification, key backup, identity
-badges) is not implemented yet; this run only verifies the transport fix.
+the upcoming key-backup commit addresses, not a regression. The rest of
+Phase 7 (device verification badges, SAS verification, key backup) is not
+implemented yet; this run covers the transport fix and cross-signing
+bootstrap.
 

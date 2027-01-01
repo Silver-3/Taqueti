@@ -16,6 +16,7 @@ use taqueti_core::{
     auth::{self, DEFAULT_DEVICE_NAME},
     client::build_client,
     devices::{self, SessionDevice},
+    encryption,
     markdown::MessageContent,
     matrix_sdk::{Client, Room, ruma, sync::RoomUpdate},
     media::{MediaQueue, MediaState},
@@ -653,6 +654,19 @@ pub async fn delete_devices(
 ) -> Result<(), String> {
     let client = state.client().ok_or("not signed in")?;
     devices::delete_devices(&client, &password, &device_ids)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Create the account's cross-signing keys, if it lacks them — the password
+/// confirms the interactive auth the homeserver requires for the upload.
+#[tauri::command]
+pub async fn bootstrap_cross_signing(
+    state: State<'_, ShellState>,
+    password: String,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    encryption::bootstrap_cross_signing(&client, &password)
         .await
         .map_err(|source| source.to_string())
 }

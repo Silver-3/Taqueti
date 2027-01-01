@@ -15,7 +15,8 @@ flows it offers, then sign in with a password or the server's SSO provider
 (the system browser handles the redirect). Sessions survive restarts —
 tokens live in the OS keyring, never in plaintext. The signed-in view lists
 every device you are signed in on with last-seen info, signs out individual
-sessions (password-confirmed, as the homeserver requires), and signs out of
+sessions (password-confirmed, as the homeserver requires), sets up
+cross-signing so your devices can verify each other, and signs out of
 Taqueti itself, wiping local data. After sign-in the app syncs (sliding
 sync where the homeserver supports it, sync v2 otherwise) and shows the
 room list: invites, favourites, DMs, spaces as folders, unread and mention
