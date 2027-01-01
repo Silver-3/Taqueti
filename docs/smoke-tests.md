@@ -21,6 +21,11 @@ Walk the phase's checklist, then record below: what was verified, what failed,
 and any *expected-but-alarming* output so later runs don't chase it as a
 regression.
 
+Items that assume two clients — typing, DMs, invites, poll tallies, SAS
+verification, key restore — need a second signed-in instance: run another
+`cargo tauri dev` under a different `XDG_CONFIG_HOME`; the config's
+`profile` key selects the data dir, and two instances must not share one.
+
 ## Phase 4 — sync & room list
 
 Verified against a real homeserver that supports MSC4186 (sliding sync):
@@ -69,6 +74,12 @@ against a mock; the next `cargo tauri dev` run should walk:
   sits at the right place, grouping and day separators look right.
 - Send plain and markdown text: echo appears immediately, server copy
   replaces it, no duplicate. `m.emote` renders as an action.
+- The composer's 👁 toggle renders the draft through the send path — the
+  markup matches the sent message — and updates as you type; ✏️ switches
+  back to editing with the draft intact.
+- Typing `:word:` in the composer opens emoji suggestions; ↓/↑ move the
+  selection, Enter/Tab (or a click) replaces the trigger with the emoji,
+  Escape dismisses.
 - Send while offline/blocked (e.g. network off): echo fails with the error
   text, Retry re-posts under the same transaction — one message, not two.
 - Reply, edit (own messages only), react: relations render and aggregate;
@@ -76,7 +87,9 @@ against a mock; the next `cargo tauri dev` run should walk:
 - Typing: two clients in one room see each other's notices; they expire
   when typing stops.
 - Scroll: back-pagination keeps position, jump-to-latest pill counts new
-  messages, scroll-to-bottom clears unread.
+  messages. Scrolling to the bottom resets only that local counter — the
+  `m.fully_read` marker rides the Jump-to-latest click, so a second
+  client sees the unread clear there, not on a plain scroll.
 - Drafts survive a room switch and an app restart (localStorage).
 
 Expected-but-alarming: the Phase 4 encrypted-room decryption noise applies
@@ -109,13 +122,18 @@ run should walk:
   native save dialog pre-named with the event's filename; the copied file
   matches the cache entry.
 - Stickers render borderless at sticker size.
+- The composer's sticker button opens the bundled picker: the search box
+  filters by name, recently-sent stickers sort first and survive a
+  restart, and clicking one sends it — each sticker uploads once per
+  session, later sends reuse the upload.
 - The composer's poll button: create a poll with a question and two
-  options — the tile reads "N votes cast. Vote to see the results"
-  until you vote, then bars and counts appear and clicking your
-  current choice sends nothing. From a second account, vote on the
-  poll: the tally updates without a restart. A poll another client
-  ended shows "Final result based on N votes" with the winners
-  flagged and no further votes accepted.
+  options — the tile reads "No votes cast" until the first vote, then
+  "N votes cast. Vote to see the results" until you vote; voting
+  switches it to the bars and counts under "Based on N votes", and
+  clicking your current choice sends nothing. From a second account,
+  vote on the poll: the tally updates without a restart. A poll
+  another client ended shows "Final result based on N votes" with the
+  winners flagged and no further votes accepted.
 - A room with location messages: the tile shows a pin and coordinates;
   clicking it opens OpenStreetMap centered on the spot. A message whose
   `geo:` URI does not parse falls back to a plain-text bubble.
@@ -155,7 +173,9 @@ run should walk:
   or `/me ` sends as ordinary text. Editing your own emote loads
   `/me waves` into the composer; saving keeps it an emote, and removing
   the prefix turns the edit into plain text.
-- Cache cap: set `storage.media_cache_max_size_mib` low, restart, and
+- Cache cap: set `storage.media_cache_max_size_mib` low in the config
+  file (`~/.config/dev.taqueti/config.toml`, not the profile dir — an
+  unknown key fails startup, so mind the spelling), restart, and
   confirm the oldest files are evicted (startup trim).
 
 ## Phase 7 — end-to-end encryption (pending run)
@@ -341,6 +361,23 @@ the Phase 4 section above.
   spaces too). Remove a room and it drops out of the list and the tree
   (sub-spaces leave the tree as well). A space the account can't write
   `m.space.child` to surfaces the permission error inside the dialog.
+- People panel: the room header's member-count button opens the People
+  panel beside the timeline — hidden for DMs — joined members first,
+  then invited, each sorted by power level then name, under
+  Owner/Admin/Moderator badges (invited rows read "Invited"), an "N
+  Members" count, and a "Search room members" filter. Your own row
+  carries no actions; the others carry a Message button plus the gates
+  the room's power levels give you: Remove (Disinvite for an invited
+  member) and Ban appear only when allowed, and the Invite button
+  disables with "You do not have permission to invite users" when
+  invites are forbidden. The confirmations read "Remove from {room}"
+  and "Ban from {room}" with an optional reason, "Disinvite from
+  {room}" asks for none; "Invite to {room}" opens with a "User
+  address" field whose Invite button stays disabled until an address
+  is typed. A completed action lands in the list on the next sync
+  tick; a permission failure surfaces its error inside the dialog.
+  Server-side checks: the kick/ban/invite POSTs carry the reason when
+  given.
 - DMs: in a room shared with another account, the member's "Message"
   button opens a direct message — the first press creates the room
   (server-side: the `m.direct` account data maps the user to the room,
@@ -352,14 +389,19 @@ the Phase 4 section above.
 - Room lifecycle: a joined room's ⋯ button opens its menu. "Mark as
   unread" writes the `m.marked_unread` flag — the row's dot appears on
   the next sync tick, since the flag rides the server's account data —
-  and the menu then offers "Mark as read", which clears the flag (the
-  receipt and read-marker half of the action waits on the event cache's
-  latest-event feed). "Leave room" asks "Leave 'X'?" first — with the
-  only-person warning when the room holds just you — and confirming
-  drops the room from the list; leaving the room on screen lands on the
-  empty view. Server-side checks: the leave POST, the flag's account-data
-  PUT, and — on a second account — that a declined invite vanishes from
-  both lists.
+  and the menu then offers "Mark as read", which clears the flag and
+  sends the `m.read` receipt plus the `m.fully_read` marker — both
+  anchored on the room's latest event, so with no cached latest event
+  (Phase 4's `Room is unknown` noise) only the flag clears. "Leave
+  room" asks "Leave 'X'?" first — with the only-person warning when
+  the room holds just you — and confirming drops the room from the
+  list; leaving the room on screen lands on the empty view.
+  Server-side checks: the leave POST, the flag's account-data PUT, and
+  — on a second account — that a declined invite vanishes from both
+  lists.
+
+## Phase 9 — threads (pending run)
+
 - Threads: send a message from a second account, then reply to it with
   a thread relation (a thread-capable client, or a hand-sent
   `m.relates_to` with `rel_type: m.thread`); once the homeserver bundles
