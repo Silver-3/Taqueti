@@ -489,6 +489,25 @@ pub async fn load_older_messages() -> Result<TimelineSnapshot, String> {
     call_no_args("load_older_messages").await
 }
 
+/// Open a thread beside the timeline: its root event and replies.
+pub async fn open_thread(room_id: &str, root_event_id: &str) -> Result<ThreadSnapshot, String> {
+    call(
+        "open_thread",
+        &json!({ "roomId": room_id, "rootEventId": root_event_id }),
+    )
+    .await
+}
+
+/// The next page of older replies for the open thread.
+pub async fn load_thread_older() -> Result<ThreadSnapshot, String> {
+    call_no_args("load_thread_older").await
+}
+
+/// Close the open thread; its observer ends.
+pub async fn close_thread() -> Result<(), String> {
+    call_no_args("close_thread").await
+}
+
 /// Move the selected room's read marker to its newest event.
 pub async fn mark_room_read() -> Result<(), String> {
     call_no_args("mark_room_read").await
@@ -841,6 +860,16 @@ pub struct TimelineSnapshot {
     pub events: Vec<DisplayEvent>,
     pub has_more_history: bool,
     pub read_marker_event_id: Option<String>,
+}
+
+/// A thread ready to render: the root event first, then its replies.
+/// Mirrors `taqueti_core::timeline::ThreadSnapshot`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ThreadSnapshot {
+    pub room_id: String,
+    pub root_event_id: String,
+    pub events: Vec<DisplayEvent>,
+    pub has_more_history: bool,
 }
 
 /// One renderable timeline event. Mirrors

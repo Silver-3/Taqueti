@@ -32,7 +32,10 @@ use taqueti_core::{
     sending::{self, ReplyTarget},
     session::{self, PersistedSession},
     spaces, sync,
-    timeline::{MediaInfo, PAGE_SIZE, TimelineFetch, TimelineSnapshot, TimelineWindow},
+    timeline::{
+        MediaInfo, PAGE_SIZE, ThreadSnapshot, ThreadWindow, TimelineFetch, TimelineSnapshot,
+        TimelineWindow,
+    },
     verification::{self, VerificationHub, VerificationSummary},
 };
 use tauri::{Emitter, State};
@@ -65,6 +68,7 @@ pub struct ShellState {
     client: Mutex<Option<Client>>,
     sync: sync::SyncService,
     timelines: TimelineHub,
+    threads: ThreadHub,
     media: MediaQueue,
     /// Each bundled sticker's uploaded mxc, so a sticker uploads once
     /// per session; plaintext URIs only.
@@ -97,6 +101,7 @@ impl ShellState {
             client: Mutex::new(None),
             sync: sync::SyncService::new(),
             timelines: TimelineHub::default(),
+            threads: ThreadHub::default(),
             media: MediaQueue::new(media_cache),
             sticker_cache: Mutex::new(HashMap::new()),
             verification,
@@ -120,6 +125,7 @@ impl ShellState {
             client: Mutex::new(None),
             sync: sync::SyncService::new(),
             timelines: TimelineHub::default(),
+            threads: ThreadHub::default(),
             media: MediaQueue::new(media_cache),
             sticker_cache: Mutex::new(HashMap::new()),
             verification,
@@ -612,6 +618,140 @@ impl TimelineHub {
                             let _ = app.emit("typing-update", &typing);
                         }
                         let _ = Self::emit(&app, &selection, &room).await;
+                    }
+                    _ = cancel.changed() => break,
+                }
+            }
+        });
+    }
+}
+
+/// The open thread's live panel: its window plus the signal that ends
+/// its observer when the thread closes.
+struct ThreadSelection {
+    window: Arc<tokio::sync::Mutex<ThreadWindow>>,
+    cancel: tokio::sync::watch::Sender<bool>,
+}
+
+/// The shell's thread state: the thread the UI shows, its window fed by
+/// fetches and a live observer, emitted to the UI as `thread-update`
+/// events.
+#[derive(Default)]
+pub struct ThreadHub {
+    selection: Mutex<Option<Arc<ThreadSelection>>>,
+}
+
+impl ThreadHub {
+    /// Open a thread: seed its window — root first, latest replies below
+    /// — emit the snapshot, and start observing live replies for it. The
+    /// previous thread's observer ends.
+    async fn open(
+        &self,
+        app: &tauri::AppHandle,
+        client: &Client,
+        room_id: &str,
+        root_event_id: &str,
+    ) -> Result<ThreadSnapshot, String> {
+        let room = TimelineHub::room(client, room_id)?;
+        let root = ruma::EventId::parse(root_event_id).map_err(|source| source.to_string())?;
+
+        // Opening another thread ends the previous one's observer.
+        if let Some(previous) = self.selection.lock().unwrap().take() {
+            let _ = previous.cancel.send(true);
+        }
+
+        let mut window = ThreadWindow::new(room_id, root);
+        if let Some(user) = client.user_id() {
+            window.set_own_user(user.to_owned());
+        }
+        window
+            .fetch_initial(client)
+            .await
+            .map_err(|source| source.to_string())?;
+
+        let (cancel, cancel_rx) = tokio::sync::watch::channel(false);
+        let selection = Arc::new(ThreadSelection {
+            window: Arc::new(tokio::sync::Mutex::new(window)),
+            cancel,
+        });
+        let snapshot = Self::emit(app, &selection).await;
+        Self::observe(app, room, Arc::clone(&selection), cancel_rx);
+        *self.selection.lock().unwrap() = Some(selection);
+        Ok(snapshot)
+    }
+
+    /// The next page of older replies for the open thread.
+    async fn load_older(
+        &self,
+        app: &tauri::AppHandle,
+        client: &Client,
+    ) -> Result<ThreadSnapshot, String> {
+        let selection = self.selected().ok_or("no thread is open")?;
+        {
+            let mut window = selection.window.lock().await;
+            if window.has_more_history() {
+                window
+                    .fetch_older(client)
+                    .await
+                    .map_err(|source| source.to_string())?;
+            }
+        }
+        Ok(Self::emit(app, &selection).await)
+    }
+
+    /// End the open thread and its observer — sign-out tears the thread
+    /// state down with the client.
+    fn clear(&self) {
+        if let Some(selection) = self.selection.lock().unwrap().take() {
+            let _ = selection.cancel.send(true);
+        }
+    }
+
+    fn selected(&self) -> Option<Arc<ThreadSelection>> {
+        self.selection.lock().unwrap().clone()
+    }
+
+    /// The window's current snapshot to the UI.
+    async fn emit(app: &tauri::AppHandle, selection: &ThreadSelection) -> ThreadSnapshot {
+        let snapshot = selection.window.lock().await.snapshot();
+        let _ = app.emit("thread-update", &snapshot);
+        snapshot
+    }
+
+    /// The live observer: sync updates for the room feed the thread
+    /// window — replies to this thread join it — until the thread
+    /// closes.
+    fn observe(
+        app: &tauri::AppHandle,
+        room: Room,
+        selection: Arc<ThreadSelection>,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let mut updates = room.subscribe_to_updates();
+        let app = app.clone();
+        let window = Arc::clone(&selection.window);
+        tauri::async_runtime::spawn(async move {
+            while !*cancel.borrow_and_update() {
+                tokio::select! {
+                    received = updates.recv() => {
+                        let update = match received {
+                            Ok(update) => update,
+                            Err(error) => {
+                                if matches!(error, broadcast::error::RecvError::Closed) {
+                                    break;
+                                }
+                                // Lagged: a batch was dropped; keep observing.
+                                continue;
+                            }
+                        };
+                        let RoomUpdate::Joined { updates, .. } = update else {
+                            continue;
+                        };
+                        {
+                            let mut window = window.lock().await;
+                            window.absorb_live(&room, &updates.timeline.events).await;
+                        }
+                        let _ = Self::emit(&app, &selection).await;
                     }
                     _ = cancel.changed() => break,
                 }
@@ -1259,6 +1399,7 @@ pub async fn cancel_sas(state: State<'_, ShellState>, flow_id: String) -> Result
 pub async fn logout(state: State<'_, ShellState>) -> Result<(), String> {
     state.sync.stop();
     state.timelines.clear();
+    state.threads.clear();
     let client = state.client().ok_or("not signed in")?;
     session::logout(&client, state.secrets(), state.sdk_store_dir())
         .await
@@ -1397,6 +1538,39 @@ pub async fn load_older_messages(
 ) -> Result<TimelineSnapshot, String> {
     let client = state.client().ok_or("not signed in")?;
     state.timelines.load_older(&app, &client).await
+}
+
+/// Open a thread beside the timeline: its root event and replies, with a
+/// live observer keeping them current.
+#[tauri::command]
+pub async fn open_thread(
+    state: State<'_, ShellState>,
+    app: tauri::AppHandle,
+    room_id: String,
+    root_event_id: String,
+) -> Result<ThreadSnapshot, String> {
+    let client = state.client().ok_or("not signed in")?;
+    state
+        .threads
+        .open(&app, &client, &room_id, &root_event_id)
+        .await
+}
+
+/// The next page of older replies for the open thread.
+#[tauri::command]
+pub async fn load_thread_older(
+    state: State<'_, ShellState>,
+    app: tauri::AppHandle,
+) -> Result<ThreadSnapshot, String> {
+    let client = state.client().ok_or("not signed in")?;
+    state.threads.load_older(&app, &client).await
+}
+
+/// Close the open thread; its observer ends.
+#[tauri::command]
+pub async fn close_thread(state: State<'_, ShellState>) -> Result<(), String> {
+    state.threads.clear();
+    Ok(())
 }
 
 /// Send a message in the selected room. `reply_event_id` and

@@ -61,6 +61,9 @@ pub struct AppData {
     pub sync_status: Signal<SyncStatus>,
     /// The selected room's timeline; `None` while it loads.
     pub timeline: Signal<Option<TimelineSnapshot>>,
+    /// The thread panel beside the timeline: its root and replies, or
+    /// `None` when no thread is open.
+    pub thread: Signal<Option<ipc::ThreadSnapshot>>,
     /// Display names of everyone typing in the selected room.
     pub typing_names: Signal<Vec<String>>,
     /// Why the timeline could not load, if it could not.
@@ -109,6 +112,7 @@ impl Default for AppData {
             filter: Signal::new(String::new()),
             sync_status: Signal::new(SyncStatus::default()),
             timeline: Signal::new(None),
+            thread: Signal::new(None),
             typing_names: Signal::new(Vec::new()),
             timeline_error: Signal::new(None),
             draft: Signal::new(String::new()),
@@ -168,6 +172,12 @@ impl AppData {
         self.timeline.set(None);
         self.typing_names.set(Vec::new());
         self.timeline_error.set(None);
+        // Switching rooms closes the thread panel: its observer belongs
+        // to the room being left.
+        self.thread.set(None);
+        if let Err(message) = ipc::close_thread().await {
+            tracing::warn!(%message, "thread close failed");
+        }
         match ipc::select_room(room_id).await {
             Ok(snapshot) => {
                 // Read outside the `if`: a temporary in the condition
@@ -183,6 +193,27 @@ impl AppData {
                 if selected.as_deref() == Some(room_id) {
                     self.timeline_error.set(Some(message));
                 }
+            }
+        }
+    }
+
+    /// Open a thread beside the timeline. A reply that lands after the
+    /// user already moved to another room is dropped, like the timeline's.
+    /// Returns whether the thread opened and still belongs on screen.
+    pub async fn open_thread(&mut self, room_id: &str, root_event_id: &str) -> bool {
+        match ipc::open_thread(room_id, root_event_id).await {
+            Ok(snapshot) => {
+                let selected = self.selected_room.read().clone();
+                if selected.as_deref() == Some(room_id) {
+                    self.thread.set(Some(snapshot));
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(message) => {
+                tracing::warn!(%message, "thread open failed");
+                false
             }
         }
     }
@@ -294,6 +325,7 @@ impl AppData {
         self.filter.set(String::new());
         self.sync_status.set(SyncStatus::default());
         self.timeline.set(None);
+        self.thread.set(None);
         self.typing_names.set(Vec::new());
         self.timeline_error.set(None);
         self.draft.set(String::new());

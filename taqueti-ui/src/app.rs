@@ -3,8 +3,8 @@
 use dioxus::prelude::*;
 
 use crate::ipc::{
-    self, MediaUpdate, RoomListSnapshot, SessionInfo, SyncStatus, TimelineSnapshot, TypingUpdate,
-    UploadUpdate, VerificationSummary,
+    self, MediaUpdate, RoomListSnapshot, SessionInfo, SyncStatus, ThreadSnapshot, TimelineSnapshot,
+    TypingUpdate, UploadUpdate, VerificationSummary,
 };
 use crate::store::AppData;
 use crate::views::login::LoginView;
@@ -59,6 +59,18 @@ pub fn App() -> Element {
                 let selected = timeline_data.selected_room.read().clone();
                 if selected.as_deref() == Some(update.room_id.as_str()) {
                     timeline_data.typing_names.set(update.names);
+                }
+            })
+            .await;
+            let mut thread_data = data;
+            ipc::listen_event("thread-update", move |snapshot: ThreadSnapshot| {
+                // The shell emits for the open thread only; a late
+                // event from a room the user already left must not
+                // overwrite the panel. The view drops snapshots whose
+                // root no longer matches the open thread.
+                let selected = thread_data.selected_room.read().clone();
+                if selected.as_deref() == Some(snapshot.room_id.as_str()) {
+                    thread_data.thread.set(Some(snapshot));
                 }
             })
             .await;

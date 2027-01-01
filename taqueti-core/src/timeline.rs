@@ -17,7 +17,7 @@ use matrix_sdk::{
     deserialized_responses::{ShieldState, ShieldStateCode, TimelineEvent, VerificationState},
 };
 use ruma::{
-    OwnedMxcUri, OwnedUserId, RoomId, UInt,
+    OwnedEventId, OwnedMxcUri, OwnedUserId, RoomId, UInt,
     events::{
         AnyMessageLikeEvent, AnySyncMessageLikeEvent, AnySyncStateEvent, AnySyncTimelineEvent,
         AnyTimelineEvent, MessageLikeEvent, StateEvent, SyncMessageLikeEvent, SyncStateEvent,
@@ -59,6 +59,19 @@ pub struct TimelineSnapshot {
     /// The event the read marker sits at (`m.fully_read`, else the latest
     /// read receipt); `None` hides the "new messages" divider.
     pub read_marker_event_id: Option<String>,
+}
+
+/// A thread ready to render: the root event first — element's thread view
+/// always shows the message the thread grew from — then its replies, with
+/// the pagination state the scroll UX needs.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ThreadSnapshot {
+    pub room_id: String,
+    pub root_event_id: String,
+    /// Renderable events, oldest first: the root, then the replies.
+    pub events: Vec<DisplayEvent>,
+    /// Older replies exist: back-pagination can fetch more.
+    pub has_more_history: bool,
 }
 
 /// One renderable timeline event.
@@ -950,6 +963,202 @@ impl TimelineWindow {
             self.own_user.as_deref(),
         )
     }
+}
+
+// -- Thread window (shell-side state) ----------------------------------------
+
+/// A thread's window: the root event pinned at the top and its replies,
+/// resolved for display but not yet decorated or aggregated. Replies load
+/// like a room's timeline — the latest page first, pagination walking
+/// backwards — while the root seeds the window, so element's thread view
+/// always shows the message the thread grew from.
+pub struct ThreadWindow {
+    room_id: String,
+    root_event_id: OwnedEventId,
+    /// The signed-in user, so the snapshot can flag the user's own poll
+    /// selections; set once the shell opens the thread.
+    own_user: Option<String>,
+    /// The thread's root event, resolved once by the first fetch.
+    root: Option<WindowEvent>,
+    /// The thread's replies, oldest first.
+    events: Vec<WindowEvent>,
+    /// Token for the next back-pagination fetch (`None`: at the start).
+    back_token: Option<String>,
+    has_more_history: bool,
+}
+
+impl ThreadWindow {
+    pub fn new(room_id: impl Into<String>, root_event_id: OwnedEventId) -> Self {
+        Self {
+            room_id: room_id.into(),
+            root_event_id,
+            own_user: None,
+            root: None,
+            events: Vec::new(),
+            back_token: None,
+            has_more_history: false,
+        }
+    }
+
+    pub fn set_own_user(&mut self, user: OwnedUserId) {
+        self.own_user = Some(user.to_string());
+    }
+
+    pub fn room_id(&self) -> &str {
+        &self.room_id
+    }
+
+    pub fn root_event_id(&self) -> &str {
+        self.root_event_id.as_str()
+    }
+
+    pub fn has_more_history(&self) -> bool {
+        self.has_more_history
+    }
+
+    pub fn back_token(&self) -> Option<&str> {
+        self.back_token.as_deref()
+    }
+
+    /// Seed the window: resolve the root event once — a root the client
+    /// cannot fetch leaves the window without one, and the thread renders
+    /// its replies alone — then fetch the thread's latest replies below it.
+    pub async fn fetch_initial(&mut self, client: &Client) -> Result<(), TimelineError> {
+        let room = room_of(client, &self.room_id)?;
+        if self.root.is_none() {
+            self.root = resolve_thread_root(&room, &self.root_event_id).await;
+        }
+        let page = fetch_thread_page(&room, &self.root_event_id, None, PAGE_SIZE).await?;
+        self.events = page.events;
+        self.back_token = page.end_token;
+        self.has_more_history = page.has_more;
+        Ok(())
+    }
+
+    /// The next page of older replies, merged in front of the loaded ones;
+    /// the root stays pinned at the top and trimming drops the oldest
+    /// replies, as the room window's does.
+    pub async fn fetch_older(&mut self, client: &Client) -> Result<(), TimelineError> {
+        let room = room_of(client, &self.room_id)?;
+        let token = self
+            .back_token
+            .clone()
+            .ok_or_else(|| TimelineError::UnknownRoom(self.room_id.clone()))?;
+        let page = fetch_thread_page(&room, &self.root_event_id, Some(&token), PAGE_SIZE).await?;
+        self.events.splice(0..0, page.events);
+        trim_oldest(&mut self.events);
+        self.back_token = page.end_token;
+        self.has_more_history = page.has_more;
+        Ok(())
+    }
+
+    /// Absorb a chunk of live events from a sync update for this room: a
+    /// reply to this thread joins the window; anything else belongs to the
+    /// room timeline, whose observer keeps the root's summary current.
+    pub async fn absorb_live(&mut self, room: &Room, chunk: &[TimelineEvent]) {
+        let senders = unique_senders(chunk);
+        let names = resolve_sender_names(room, &senders).await;
+        for event in chunk {
+            if let Some(window_event) = resolve_event(event, &names) {
+                let is_reply = matches!(
+                    &window_event.relation,
+                    Some(WindowRelation::Thread { root, .. }) if root == self.root_event_id.as_str()
+                );
+                if is_reply
+                    && !self
+                        .events
+                        .iter()
+                        .any(|existing| existing.event_id == window_event.event_id)
+                {
+                    self.events.push(window_event);
+                    trim_oldest(&mut self.events);
+                }
+            }
+        }
+    }
+
+    /// The renderable snapshot: the root first, then the replies, with the
+    /// same decorations a room timeline computes.
+    pub fn snapshot(&self) -> ThreadSnapshot {
+        let mut all = Vec::with_capacity(self.events.len() + 1);
+        all.extend(self.root.iter().cloned());
+        all.extend(self.events.iter().cloned());
+        let snapshot = build_snapshot(
+            &self.room_id,
+            &all,
+            self.has_more_history,
+            None,
+            self.own_user.as_deref(),
+        );
+        ThreadSnapshot {
+            room_id: self.room_id.clone(),
+            root_event_id: self.root_event_id.to_string(),
+            events: snapshot.events,
+            has_more_history: self.has_more_history,
+        }
+    }
+}
+
+/// The client's copy of a room, by ID.
+fn room_of(client: &Client, room_id: &str) -> Result<Room, TimelineError> {
+    client
+        .get_room(
+            &RoomId::parse(room_id).map_err(|_| TimelineError::UnknownRoom(room_id.to_string()))?,
+        )
+        .ok_or_else(|| TimelineError::UnknownRoom(room_id.to_string()))
+}
+
+/// Resolve the thread's root event. A root the server will not hand back —
+/// redacted out of the window, or gone — resolves to nothing, and the
+/// thread renders its replies alone.
+async fn resolve_thread_root(room: &Room, root_event_id: &OwnedEventId) -> Option<WindowEvent> {
+    let event = room.event(root_event_id, None).await.ok()?;
+    let sender = event.sender().map(|user| user.to_string())?;
+    let names = resolve_sender_names(room, &[sender]).await;
+    resolve_event(&event, &names)
+}
+
+/// Fetch one page of a thread's replies: the events related to the root —
+/// its `m.thread` replies, plus the reactions and edits those carry — in
+/// the server's backward order, normalized to oldest-first like a room's
+/// page. Backward pagination continues from the response's `next_batch`
+/// token, the one the SDK's thread paginator feeds back; reaching the
+/// thread start clears it.
+async fn fetch_thread_page(
+    room: &Room,
+    root_event_id: &OwnedEventId,
+    from: Option<&str>,
+    limit: u16,
+) -> Result<Page, TimelineError> {
+    let options = matrix_sdk::room::RelationsOptions {
+        from: from.map(str::to_string),
+        dir: ruma::api::Direction::Backward,
+        limit: Some(limit.into()),
+        include_relations: matrix_sdk::room::IncludeRelations::AllRelations,
+        recurse: true,
+    };
+    let relations = room.relations(root_event_id.to_owned(), options).await?;
+
+    let mut chunk = relations.chunk;
+    chunk.sort_by(|a, b| {
+        (timestamp_of(a), a.event_id().map(|id| id.to_string()))
+            .cmp(&(timestamp_of(b), b.event_id().map(|id| id.to_string())))
+    });
+
+    let senders = unique_senders(&chunk);
+    let names = resolve_sender_names(room, &senders).await;
+
+    let events = chunk
+        .iter()
+        .filter_map(|event| resolve_event(event, &names))
+        .collect();
+
+    // A response without a token reached the thread's start.
+    Ok(Page {
+        events,
+        end_token: relations.next_batch_token.clone(),
+        has_more: relations.next_batch_token.is_some(),
+    })
 }
 
 fn trim_oldest(events: &mut Vec<WindowEvent>) {
@@ -4743,5 +4952,256 @@ mod tests {
         assert!(summary.participated);
         assert_eq!(summary.latest_event_id.as_deref(), Some("$r2"));
         assert_eq!(summary.latest_body.as_deref(), Some("my reply"));
+    }
+
+    // -- Threads: the thread window ------------------------------------------------
+
+    /// A thread's root event, as the server hands it back from `/event`.
+    fn root_event_json(root_id: &str, ts: u64) -> String {
+        json!({
+            "type": "m.room.message",
+            "content": {"msgtype": "m.text", "body": "the root"},
+            "event_id": root_id,
+            "sender": "@bob:example.org",
+            "origin_server_ts": ts,
+        })
+        .to_string()
+    }
+
+    /// One thread reply, as `/relations` carries it.
+    fn thread_reply_json(
+        id: &str,
+        root_id: &str,
+        sender: &str,
+        body: &str,
+        ts: u64,
+    ) -> serde_json::Value {
+        json!({
+            "type": "m.room.message",
+            "content": {"msgtype": "m.text", "body": body, "m.relates_to": {
+                "rel_type": "m.thread",
+                "event_id": root_id,
+                "m.in_reply_to": {"event_id": root_id},
+                "is_falling_back": true,
+            }},
+            "event_id": id,
+            "sender": sender,
+            "origin_server_ts": ts,
+        })
+    }
+
+    fn thread_ids(snapshot: &ThreadSnapshot) -> Vec<String> {
+        snapshot
+            .events
+            .iter()
+            .map(|event| event.event_id.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn thread_window_seeds_root_and_loads_replies() {
+        let mock = MockHomeserver::start();
+        mock.route(SYNC_PATH, 200, ROOM_SYNC);
+        let client = signed_in_client(&mock.base_url()).await;
+        client.sync_once(SyncSettings::default()).await.unwrap();
+
+        let now = now_millis();
+        let root_id = "$threadroot";
+        let event_path = format!("/_matrix/client/v3/rooms/!general:example.org/event/{root_id}");
+        let relations_path =
+            format!("/_matrix/client/v1/rooms/!general:example.org/relations/{root_id}");
+        mock.route(&event_path, 200, &root_event_json(root_id, now - 3000));
+        // The server answers newest-first; the window normalizes.
+        mock.route(
+            &relations_path,
+            200,
+            &json!({"chunk": [
+                thread_reply_json("$reply2", root_id, "@alice:example.org", "second reply", now - 1000),
+                thread_reply_json("$reply1", root_id, "@bob:example.org", "first reply", now - 2000),
+            ]})
+            .to_string(),
+        );
+
+        let mut window = ThreadWindow::new(
+            "!general:example.org",
+            ruma::EventId::parse(root_id).unwrap(),
+        );
+        window.set_own_user("@alice:example.org".parse().expect("user id parses"));
+        window.fetch_initial(&client).await.expect("thread loads");
+
+        let snapshot = window.snapshot();
+        assert_eq!(snapshot.root_event_id, root_id);
+        assert!(!snapshot.has_more_history);
+        // The root pins the top; the replies follow, oldest first.
+        assert_eq!(thread_ids(&snapshot), vec![root_id, "$reply1", "$reply2"]);
+        assert_eq!(snapshot.events[0].sender_name, "Bob");
+    }
+
+    #[tokio::test]
+    async fn thread_window_paginates_older_replies() {
+        let mock = MockHomeserver::start();
+        mock.route(SYNC_PATH, 200, ROOM_SYNC);
+        let client = signed_in_client(&mock.base_url()).await;
+        client.sync_once(SyncSettings::default()).await.unwrap();
+
+        let now = now_millis();
+        let root_id = "$threadroot";
+        let event_path = format!("/_matrix/client/v3/rooms/!general:example.org/event/{root_id}");
+        let relations_path =
+            format!("/_matrix/client/v1/rooms/!general:example.org/relations/{root_id}");
+        mock.route(&event_path, 200, &root_event_json(root_id, now - 3000));
+        // The first page carries a token: older replies exist.
+        mock.route_sequence(
+            &relations_path,
+            vec![
+                (
+                    200,
+                    json!({"chunk": [
+                        thread_reply_json("$reply2", root_id, "@alice:example.org", "second reply", now - 1000),
+                    ], "next_batch": "tok1"})
+                        .to_string(),
+                ),
+                (
+                    200,
+                    json!({"chunk": [
+                        thread_reply_json("$reply1", root_id, "@bob:example.org", "first reply", now - 2000),
+                    ], "next_batch": null})
+                        .to_string(),
+                ),
+            ],
+        );
+
+        let mut window = ThreadWindow::new(
+            "!general:example.org",
+            ruma::EventId::parse(root_id).unwrap(),
+        );
+        window.fetch_initial(&client).await.expect("thread loads");
+        let snapshot = window.snapshot();
+        assert!(snapshot.has_more_history);
+        assert_eq!(thread_ids(&snapshot), vec![root_id, "$reply2"]);
+
+        window
+            .fetch_older(&client)
+            .await
+            .expect("older replies load");
+        let snapshot = window.snapshot();
+        assert!(!snapshot.has_more_history);
+        // The older page merged in front of the loaded replies; the root
+        // stayed pinned at the top.
+        assert_eq!(thread_ids(&snapshot), vec![root_id, "$reply1", "$reply2"]);
+    }
+
+    #[tokio::test]
+    async fn thread_window_absorbs_live_replies() {
+        let mock = MockHomeserver::start();
+        mock.route(SYNC_PATH, 200, ROOM_SYNC);
+        let client = signed_in_client(&mock.base_url()).await;
+        client.sync_once(SyncSettings::default()).await.unwrap();
+        let room = client
+            .get_room(&RoomId::parse("!general:example.org").unwrap())
+            .unwrap();
+
+        let now = now_millis();
+        let root_id = "$threadroot";
+        let mut window = ThreadWindow::new(
+            "!general:example.org",
+            ruma::EventId::parse(root_id).unwrap(),
+        );
+        // The window holds replies only; the root arrives with a fetch.
+        window
+            .events
+            .push(message_event("$reply1", "bob", now - 2000, "first reply"));
+
+        // A reply to this thread joins the window…
+        window
+            .absorb_live(
+                &room,
+                &[live_event(
+                    "$reply2",
+                    "@alice:example.org",
+                    "second reply",
+                    now - 1000,
+                    Some(json!({
+                        "rel_type": "m.thread",
+                        "event_id": root_id,
+                        "m.in_reply_to": {"event_id": root_id},
+                        "is_falling_back": true,
+                    })),
+                    None,
+                )],
+            )
+            .await;
+        let snapshot = window.snapshot();
+        assert_eq!(thread_ids(&snapshot), vec!["$reply1", "$reply2"]);
+
+        // …while a reply to another thread stays out, and a repeat
+        // delivery changes nothing.
+        window
+            .absorb_live(
+                &room,
+                &[live_event(
+                    "$elsewhere",
+                    "@bob:example.org",
+                    "another thread",
+                    now - 500,
+                    Some(json!({"rel_type": "m.thread", "event_id": "$otherroot"})),
+                    None,
+                )],
+            )
+            .await;
+        window
+            .absorb_live(
+                &room,
+                &[live_event(
+                    "$reply2",
+                    "@alice:example.org",
+                    "second reply",
+                    now - 1000,
+                    Some(json!({"rel_type": "m.thread", "event_id": root_id})),
+                    None,
+                )],
+            )
+            .await;
+        let snapshot = window.snapshot();
+        assert_eq!(thread_ids(&snapshot), vec!["$reply1", "$reply2"]);
+    }
+
+    #[tokio::test]
+    async fn thread_window_renders_replies_alone_without_its_root() {
+        let mock = MockHomeserver::start();
+        mock.route(SYNC_PATH, 200, ROOM_SYNC);
+        let client = signed_in_client(&mock.base_url()).await;
+        client.sync_once(SyncSettings::default()).await.unwrap();
+
+        let now = now_millis();
+        let root_id = "$threadroot";
+        let event_path = format!("/_matrix/client/v3/rooms/!general:example.org/event/{root_id}");
+        let relations_path =
+            format!("/_matrix/client/v1/rooms/!general:example.org/relations/{root_id}");
+        // The server will not hand the root back — redacted out of the
+        // window, or gone.
+        mock.route(
+            &event_path,
+            404,
+            &json!({"errcode": "M_NOT_FOUND", "error": "not found"}).to_string(),
+        );
+        mock.route(
+            &relations_path,
+            200,
+            &json!({"chunk": [
+                thread_reply_json("$reply1", root_id, "@bob:example.org", "first reply", now - 2000),
+            ]})
+            .to_string(),
+        );
+
+        let mut window = ThreadWindow::new(
+            "!general:example.org",
+            ruma::EventId::parse(root_id).unwrap(),
+        );
+        window.fetch_initial(&client).await.expect("thread loads");
+
+        // The thread renders its replies alone.
+        let snapshot = window.snapshot();
+        assert_eq!(thread_ids(&snapshot), vec!["$reply1"]);
     }
 }

@@ -38,6 +38,7 @@ struct RowContext {
     on_edit: Callback<DisplayEvent>,
     on_react: Callback<(String, String)>,
     on_retry: Callback<String>,
+    on_open_thread: Callback<DisplayEvent>,
 }
 
 #[component]
@@ -57,16 +58,20 @@ pub fn TimelineView(own_user: String) -> Element {
     let mut picker_open = use_signal(|| None::<String>);
     // Whether the People panel sits beside the timeline.
     let mut members_open = use_signal(|| false);
+    // The open thread's root event id; `Some` puts the thread panel
+    // beside the timeline.
+    let mut thread_panel = use_signal(|| None::<String>);
     // Whether the room settings dialog is open.
     let mut settings_open = use_signal(|| false);
-    // Switching rooms closes the settings dialog, so it never shows one
-    // room's settings under another room's header.
+    // Switching rooms closes the settings dialog and the thread panel,
+    // so neither shows one room's content under another room's header.
     let mut last_settings_room = use_signal(|| None::<String>);
     use_effect(move || {
         let room = data.selected_room.read().clone();
         if last_settings_room.peek().as_deref() != room.as_deref() {
             last_settings_room.set(room);
             settings_open.set(false);
+            thread_panel.set(None);
         }
     });
 
@@ -109,6 +114,25 @@ pub fn TimelineView(own_user: String) -> Element {
             }
         });
     });
+    // The thread chip opens the thread panel beside the timeline; it
+    // takes the right-panel slot, so the People panel closes.
+    let thread_data = data;
+    let on_open_thread = Callback::new(move |event: DisplayEvent| {
+        let Some(room_id) = thread_data.selected_room.read().clone() else {
+            return;
+        };
+        let root_event_id = event.event_id.clone();
+        thread_panel.set(Some(root_event_id.clone()));
+        members_open.set(false);
+        let mut data = thread_data;
+        wasm_bindgen_futures::spawn_local(async move {
+            if !data.open_thread(&room_id, &root_event_id).await {
+                // The shell could not open it, or the user already moved
+                // on: the panel closes again.
+                thread_panel.set(None);
+            }
+        });
+    });
     // The settings dialog appends the account's domain to bare local
     // aliases, the way element does.
     let local_domain = own_user
@@ -122,6 +146,7 @@ pub fn TimelineView(own_user: String) -> Element {
         on_edit,
         on_react,
         on_retry,
+        on_open_thread,
     };
 
     // Selecting a room loads its timeline; the store drops replies from
@@ -363,9 +388,19 @@ pub fn TimelineView(own_user: String) -> Element {
     let is_people = selected.is_some_and(|room| !room.is_dm);
     let member_count = selected.map_or(0, |room| room.member_count);
     let members_open_now = *members_open.read();
+    let thread_panel_now = thread_panel.read().clone();
     let settings_open_now = *settings_open.read();
     // The dialog needs the room id; closing it clears the flag.
     let close_settings = Callback::new(move |_| settings_open.set(false));
+    // Closing the thread panel ends the shell's observer with it.
+    let close_thread_panel = Callback::new(move |_| {
+        thread_panel.set(None);
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Err(message) = ipc::close_thread().await {
+                tracing::warn!(%message, "thread close failed");
+            }
+        });
+    });
 
     rsx! {
         div { class: "timeline-area",
@@ -468,6 +503,12 @@ pub fn TimelineView(own_user: String) -> Element {
             }
             if members_open_now && is_people {
                 MemberPanel {}
+            }
+            if let Some(root_event_id) = thread_panel_now {
+                ThreadPanelView {
+                    root_event_id,
+                    on_close: close_thread_panel,
+                }
             }
             if settings_open_now {
                 if let Some(room_id) = room_id.clone() {
@@ -613,11 +654,19 @@ fn MessageRow(event: &DisplayEvent, ctx: &RowContext) -> Element {
                     }
                 }
                 // The thread chip: element shows it on a root once the
-                // server has bundled the thread's aggregation.
+                // server has bundled the thread's aggregation. Clicking
+                // it opens the thread panel beside the timeline.
                 if let Some(summary) = &event.thread_summary
                     && summary.reply_count > 0
                 {
-                    div { class: "thread-chip",
+                    div {
+                        class: "thread-chip",
+                        title: "Open thread",
+                        onclick: {
+                            let ctx = ctx.clone();
+                            let event = event.clone();
+                            move |_| ctx.on_open_thread.call(event.clone())
+                        },
                         span { class: "thread-count", "{reply_count_label(summary.reply_count)}" }
                         if let Some(body) = &summary.latest_body {
                             span { class: "thread-preview", "{quote_snippet(body)}" }
@@ -700,6 +749,171 @@ fn MessageRow(event: &DisplayEvent, ctx: &RowContext) -> Element {
                                     }
                                 },
                                 "{character}"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The thread panel beside the timeline: the root event first — element
+/// always shows the message the thread grew from — then its replies.
+/// Read-only for now; replying in a thread lands with the composer.
+/// Scrolling up loads older replies, as the timeline does.
+#[component]
+fn ThreadPanelView(root_event_id: String, on_close: Callback) -> Element {
+    let data = use_context::<AppData>();
+
+    // (scroll_height, scroll_top) captured before an older-page fetch.
+    let mut anchor = use_signal(|| None::<(i32, i32)>);
+    let mut loading_older = use_signal(|| false);
+
+    // Every snapshot lands here: an older page restores the position it
+    // displaced, the way the timeline's does.
+    let thread_data = data;
+    use_effect(move || {
+        let _snapshot = thread_data.thread.read().clone();
+        let Some((anchor_height, anchor_top)) = *anchor.peek() else {
+            return;
+        };
+        if let Some(element) = thread_scroll_element() {
+            let delta = element.scroll_height() - anchor_height;
+            if delta > 0 {
+                element.set_scroll_top(anchor_top + delta);
+            }
+        }
+        anchor.set(None);
+        loading_older.set(false);
+    });
+
+    // Older replies load when the reader scrolls to the top.
+    let scroll_root = root_event_id.clone();
+    let on_scroll = move |_| {
+        let Some(element) = thread_scroll_element() else {
+            return;
+        };
+        let top = element.scroll_top();
+        let has_more = data
+            .thread
+            .peek()
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.has_more_history);
+        if top <= TOP_EDGE_PX && has_more && !*loading_older.peek() {
+            loading_older.set(true);
+            anchor.set(Some((element.scroll_height(), top)));
+            let mut data = data;
+            let scroll_root = scroll_root.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                match ipc::load_thread_older().await {
+                    Ok(snapshot) => {
+                        // A thread switch during the fetch makes this
+                        // reply stale.
+                        let still_open = data
+                            .thread
+                            .peek()
+                            .as_ref()
+                            .is_some_and(|open| open.root_event_id == scroll_root);
+                        if still_open {
+                            data.thread.set(Some(snapshot));
+                        }
+                    }
+                    Err(message) => {
+                        tracing::warn!(%message, "older thread replies could not load");
+                    }
+                }
+            });
+        }
+    };
+
+    // Only this thread's snapshot renders: a late event from another
+    // thread or room stays out. While the shell fetches, the panel
+    // shows its loading note.
+    let selected_room = data.selected_room.read().clone();
+    let snapshot = data.thread.read().clone().filter(|snapshot| {
+        snapshot.root_event_id == root_event_id
+            && selected_room.as_deref() == Some(snapshot.room_id.as_str())
+    });
+    let loading_older_now = *loading_older.read();
+
+    let body: Element = match snapshot {
+        None => rsx! {
+            p { class: "empty-note muted", "Loading thread…" }
+        },
+        Some(snapshot) => rsx! {
+            div {
+                id: "thread-scroll",
+                class: "thread-scroll",
+                onscroll: on_scroll,
+                if loading_older_now {
+                    p { class: "empty-note muted", "Loading older replies…" }
+                }
+                if snapshot.events.is_empty() {
+                    p { class: "empty-note muted", "No replies yet" }
+                }
+                for event in snapshot.events.iter() {
+                    {ThreadRow(event)}
+                }
+            }
+        },
+    };
+
+    rsx! {
+        div { class: "thread-panel",
+            div { class: "thread-header",
+                h2 { "Thread" }
+                button {
+                    class: "thread-close",
+                    title: "Close thread",
+                    onclick: move |_| on_close.call(()),
+                    "✕"
+                }
+            }
+            {body}
+        }
+    }
+}
+
+/// One thread row: the sender header, the message body, and its
+/// reactions. Element's thread view renders replies like timeline rows;
+/// the action bar and composer land with reply-in-thread.
+fn ThreadRow(event: &DisplayEvent) -> Element {
+    rsx! {
+        div {
+            class: if event.show_sender { "event-row" } else { "event-row grouped" },
+            div { class: "event-avatar",
+                if event.show_sender {
+                    div { class: "avatar", "{initials(&event.sender_name)}" }
+                }
+            }
+            div { class: "event-main",
+                if event.show_sender {
+                    div { class: "event-header",
+                        span { class: "sender-name", "{event.sender_name}" }
+                        span { class: "event-time", "{format_time(event.ts)}" }
+                        {E2eHeaderGlyph(event)}
+                    }
+                }
+                if let Some(reply) = &event.reply_to {
+                    div { class: "reply-quote",
+                        span { class: "reply-sender", "{reply_sender_name(reply)}" }
+                        if let Some(body) = &reply.body {
+                            span { class: "reply-body", "{quote_snippet(body)}" }
+                        }
+                    }
+                }
+                {MessageBody(event)}
+                if !event.reactions.is_empty() {
+                    div { class: "reactions",
+                        for reaction in &event.reactions {
+                            span {
+                                class: "reaction-chip",
+                                title: "{reaction_senders(reaction)}",
+                                "{reaction.key}"
+                                if reaction.senders.len() > 1 {
+                                    span { class: "reaction-count", " {reaction.senders.len()}" }
+                                }
                             }
                         }
                     }
@@ -1913,9 +2127,16 @@ fn format_bytes(bytes: u64) -> String {
 
 /// The timeline's scroll container, for measuring and moving the scroll.
 fn scroll_element() -> Option<web_sys::Element> {
-    web_sys::window()?
-        .document()?
-        .get_element_by_id("timeline-scroll")
+    scroll_element_by_id("timeline-scroll")
+}
+
+/// The thread panel's scroll container.
+fn thread_scroll_element() -> Option<web_sys::Element> {
+    scroll_element_by_id("thread-scroll")
+}
+
+fn scroll_element_by_id(id: &str) -> Option<web_sys::Element> {
+    web_sys::window()?.document()?.get_element_by_id(id)
 }
 
 /// A message's timestamp as the local HH:MM element shows next to the

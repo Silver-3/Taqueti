@@ -122,7 +122,7 @@
 ## Phase 9 — Threads
 
 - [x] Thread model: `m.thread` relations, root summaries (reply count, participants, latest activity) — `m.thread` relations resolve to timeline relations (the thread's root plus its `m.in_reply_to` fallback; the legacy `io.element.thread` wire form lands on the same variant), and replies render inline as element shows them; the root summary — reply count, the signed-in user's participation, the latest message's ID and body — reads the server's bundled aggregation (`unsigned["m.relations"]["m.thread"]`), with element's reply-count chip ("1 reply" / "N replies" + preview) under the root bubble; taqueti has no event cache, so live replies re-derive the count in the window — the server does not re-emit roots already delivered — and a root outside the window keeps its fetched count until re-fetch
-- [ ] Thread panel view (element's thread panel UX)
+- [x] Thread panel view (element's thread panel UX) — clicking a root's chip opens the thread in a panel beside the timeline: the root event pinned first, its replies below (backward pagination like the room timeline, reactions and edits included), live replies joining through a shell-side thread observer; read-only for now — the composer and the "Reply in thread" action land with the reply-in-thread bullet
 - [ ] "All threads" view + per-room thread filter
 - [ ] Reply-in-thread from the composer (thread-mode toggle)
 - [ ] Thread subscriptions/notifications

@@ -370,4 +370,12 @@ the Phase 4 section above.
   re-emit the root). Server-side checks: the root event's
   `unsigned["m.relations"]["m.thread"]` carrying the count, and the
   reply's `m.relates_to` naming the root.
+- Thread panel: click the root's chip — the thread panel opens beside
+  the timeline with the root rendered first and its replies below; the
+  GET lands on `/rooms/{roomId}/relations/{rootEventId}` (v1). Scrolling
+  to the top of a thread with older replies loads the previous page and
+  keeps the reader's place. A reply sent from the second account while
+  the panel is open joins it live. The ✕ closes the panel, and so does
+  switching rooms; the observer stops with it (no further
+  `thread-update` emissions).
 
