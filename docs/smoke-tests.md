@@ -204,11 +204,27 @@ device-list updates. The next `cargo tauri dev` run should walk:
     queries) — wait for a sync and retry. Element's request-timeout
     countdown is not implemented; SDK-side expiry can still drop a request
     left sitting.
+- Key backup round-trip:
+  - Sessions dialog → "Set up backup" (the status line reads "No key backup
+    yet." on a fresh account) → optional passphrase → "Create recovery
+    key": the key appears once under the save-it copy; "Done" flips the
+    status line to "Key backup is on — your encrypted chats are backed
+    up."
+  - Enable with a passphrase, then on a second profile's device: the dialog
+    reads "A key backup exists on the server, but this device is not
+    connected to it." → "Restore" → paste the recovery key (or the
+    passphrase) → the status flips to active, and once the keys download,
+    encrypted messages that were undecryptable decrypt.
+  - An incorrect key on the restore prompt fails with an error — a
+    malformed key says "incorrect recovery key or passphrase"; a
+    well-formed but wrong one fails when the secrets refuse to decrypt —
+    and the prompt stays open.
 
-Expected-but-alarming: on a fresh account with no key backup, messages sent
-*before* this account received the room key stay undecryptable — that is what
-the upcoming key-backup commit addresses, not a regression. Key backup and
-timeline identity badges are not implemented yet; this run covers the
-transport fix, cross-signing bootstrap, the sessions verification display,
-and the SAS dialog with its incoming-request banner.
+Expected-but-alarming: on a fresh account with key backup not yet enabled,
+messages sent *before* this account received the room key stay undecryptable
+until the sender's device shares the key or a backup is restored — enabling
+key backup (above) is what makes that recoverable. Timeline identity badges
+and UTD rows are still pending in the next Phase 7 commit; this run covers
+the transport fix, cross-signing bootstrap, the sessions verification
+display, the SAS dialog with its incoming-request banner, and key backup.
 

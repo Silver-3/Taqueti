@@ -20,7 +20,10 @@ sessions (password-confirmed, as the homeserver requires), sets up
 cross-signing so your devices can verify each other, and verifies a
 session with the emoji-comparison flow element uses — an incoming request
 raises a banner, and the comparison dialog walks you through matching
-emojis and decimals. Signing out of Taqueti itself wipes local data.
+emojis and decimals. Key backup guards the room keys themselves: enabling
+it from the sessions dialog hands you a recovery key exactly once, and a
+new device can restore the backup with that key — or your passphrase — to
+decrypt history again. Signing out of Taqueti itself wipes local data.
 After sign-in the app syncs (sliding sync where the homeserver supports
 it, sync v2 otherwise) and shows the
 room list: invites, favourites, DMs, spaces as folders, unread and mention

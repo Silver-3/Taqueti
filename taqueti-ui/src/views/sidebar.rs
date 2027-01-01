@@ -7,7 +7,7 @@ use std::time::UNIX_EPOCH;
 
 use dioxus::prelude::*;
 
-use crate::ipc::{self, RoomListItem, SessionDevice, SessionInfo, SpaceNode};
+use crate::ipc::{self, KeyBackupStatus, RoomListItem, SessionDevice, SessionInfo, SpaceNode};
 use crate::store::AppData;
 
 #[component]
@@ -329,9 +329,24 @@ pub fn SessionsDialog(user_id: String, on_close: Callback) -> Element {
     let mut cross_signing_prompt = use_signal(|| false);
     let mut cross_signing_password = use_signal(String::new);
     let mut cross_signing_done = use_signal(|| false);
+    // Key backup: the status line plus the enable/restore prompts, kept
+    // apart from the other prompts the same way. The recovery key itself
+    // only ever lives here, between creation and the user dismissing it.
+    let mut backup_status = use_signal(|| None::<KeyBackupStatus>);
+    let mut backup_setup = use_signal(|| false);
+    let mut backup_restore = use_signal(|| false);
+    let mut backup_passphrase = use_signal(String::new);
+    let mut backup_restore_key = use_signal(String::new);
+    let mut backup_key = use_signal(|| None::<String>);
 
     use_effect(move || {
         wasm_bindgen_futures::spawn_local(load_devices(devices, devices_error));
+        wasm_bindgen_futures::spawn_local(async move {
+            match ipc::backup_status().await {
+                Ok(status) => backup_status.set(Some(status)),
+                Err(message) => error.set(Some(message)),
+            }
+        });
     });
 
     // Pair each device with its id so the row gets a stable key without
@@ -350,6 +365,26 @@ pub fn SessionsDialog(user_id: String, on_close: Callback) -> Element {
     let cross_signing_prompt_now = *cross_signing_prompt.read();
     let cross_signing_password_now = cross_signing_password.read().to_string();
     let cross_signing_done_now = *cross_signing_done.read();
+    let backup_status_now = *backup_status.read();
+    let backup_setup_now = *backup_setup.read();
+    let backup_restore_now = *backup_restore.read();
+    let backup_passphrase_now = backup_passphrase.read().to_string();
+    let backup_restore_key_now = backup_restore_key.read().to_string();
+    let backup_key_now = backup_key.read().clone();
+    let backup_status_text = match backup_status_now {
+        Some(KeyBackupStatus::Active) => "Key backup is on — your encrypted chats are backed up.",
+        Some(KeyBackupStatus::NoRecovery) => "Key backup is on, but this device cannot restore it.",
+        Some(KeyBackupStatus::ServerBackupDisabled) => {
+            "A key backup exists on the server, but this device is not connected to it."
+        }
+        Some(KeyBackupStatus::None) => "No key backup yet.",
+        None => "Checking key backup…",
+    };
+    let backup_can_restore = matches!(
+        backup_status_now,
+        Some(KeyBackupStatus::NoRecovery) | Some(KeyBackupStatus::ServerBackupDisabled)
+    );
+    let backup_can_act = backup_status_now == Some(KeyBackupStatus::None) || backup_can_restore;
 
     rsx! {
         div {
@@ -429,10 +464,168 @@ pub fn SessionsDialog(user_id: String, on_close: Callback) -> Element {
                                 confirming.set(None);
                                 cross_signing_done.set(false);
                                 cross_signing_password.set(String::new());
+                                backup_setup.set(false);
+                                backup_restore.set(false);
+                                backup_key.set(None);
                                 error.set(None);
                                 cross_signing_prompt.set(true);
                             },
                             "Set up cross-signing"
+                        }
+                    }
+                }
+
+                // Key backup: element's recovery story — a server-side
+                // backup of room keys guarded by a recovery key. The key
+                // is handed out once, at creation; the prompts stay apart
+                // like the cross-signing ones above.
+                div { class: "key-backup-setup",
+                    p { class: "muted", "{backup_status_text}" }
+                    if let Some(recovery_key) = backup_key_now.clone() {
+                        div { class: "confirm confirm-stacked",
+                            p { "Save your recovery key somewhere safe" }
+                            p {
+                                class: "muted",
+                                "Write down this recovery key somewhere safe, like a password manager, encrypted note, or a physical safe. Make sure nobody can see this screen!"
+                            }
+                            p { class: "recovery-key", "{recovery_key}" }
+                            div { class: "dialog-actions",
+                                button {
+                                    onclick: move |_| {
+                                        backup_key.set(None);
+                                        wasm_bindgen_futures::spawn_local(async move {
+                                            if let Ok(status) = ipc::backup_status().await {
+                                                backup_status.set(Some(status));
+                                            }
+                                        });
+                                    },
+                                    "Done"
+                                }
+                            }
+                        }
+                    } else if backup_setup_now {
+                        div { class: "confirm confirm-stacked",
+                            p {
+                                "Your chats are automatically backed up with end-to-end encryption. To restore this backup and retain your digital identity when you lose access to all your devices, you will need your recovery key."
+                            }
+                            input {
+                                class: "text",
+                                placeholder: "Passphrase (optional)",
+                                value: "{backup_passphrase_now}",
+                                oninput: move |evt| backup_passphrase.set(evt.data.value()),
+                            }
+                            div { class: "dialog-actions",
+                                button {
+                                    disabled: busy_now,
+                                    onclick: move |_| {
+                                        if *busy.read() {
+                                            return;
+                                        }
+                                        let passphrase = backup_passphrase.read().to_string();
+                                        let passphrase = (!passphrase.is_empty()).then_some(passphrase);
+                                        busy.set(true);
+                                        error.set(None);
+                                        wasm_bindgen_futures::spawn_local(async move {
+                                            match ipc::enable_backup(passphrase.as_deref()).await {
+                                                Ok(key) => {
+                                                    backup_setup.set(false);
+                                                    backup_key.set(Some(key));
+                                                }
+                                                Err(message) => error.set(Some(message)),
+                                            }
+                                            if let Ok(status) = ipc::backup_status().await {
+                                                backup_status.set(Some(status));
+                                            }
+                                            busy.set(false);
+                                        });
+                                    },
+                                    if busy_now { "Creating…" } else { "Create recovery key" }
+                                }
+                                button {
+                                    class: "link",
+                                    onclick: move |_| {
+                                        backup_setup.set(false);
+                                        backup_passphrase.set(String::new());
+                                    },
+                                    "Cancel"
+                                }
+                            }
+                        }
+                    } else if backup_restore_now {
+                        div { class: "confirm confirm-stacked",
+                            p {
+                                "Access your secure message history and set up secure messaging by entering your recovery key."
+                            }
+                            input {
+                                class: "text",
+                                placeholder: "Recovery key",
+                                value: "{backup_restore_key_now}",
+                                oninput: move |evt| backup_restore_key.set(evt.data.value()),
+                            }
+                            div { class: "dialog-actions",
+                                button {
+                                    disabled: busy_now,
+                                    onclick: move |_| {
+                                        if *busy.read() {
+                                            return;
+                                        }
+                                        let recovery_key = backup_restore_key.read().to_string();
+                                        busy.set(true);
+                                        error.set(None);
+                                        wasm_bindgen_futures::spawn_local(async move {
+                                            match ipc::restore_backup(&recovery_key).await {
+                                                Ok(()) => {
+                                                    backup_restore.set(false);
+                                                    backup_restore_key.set(String::new());
+                                                }
+                                                Err(message) => error.set(Some(message)),
+                                            }
+                                            if let Ok(status) = ipc::backup_status().await {
+                                                backup_status.set(Some(status));
+                                            }
+                                            busy.set(false);
+                                        });
+                                    },
+                                    if busy_now { "Restoring…" } else { "Restore" }
+                                }
+                                button {
+                                    class: "link",
+                                    onclick: move |_| {
+                                        backup_restore.set(false);
+                                        backup_restore_key.set(String::new());
+                                    },
+                                    "Cancel"
+                                }
+                            }
+                        }
+                    } else if backup_can_act {
+                        div { class: "dialog-actions",
+                            if backup_status_now == Some(KeyBackupStatus::None) {
+                                button {
+                                    class: "link",
+                                    onclick: move |_| {
+                                        confirming.set(None);
+                                        cross_signing_prompt.set(false);
+                                        backup_restore.set(false);
+                                        error.set(None);
+                                        backup_setup.set(true);
+                                    },
+                                    "Set up backup"
+                                }
+                            }
+                            if backup_can_restore {
+                                button {
+                                    class: "link",
+                                    onclick: move |_| {
+                                        confirming.set(None);
+                                        cross_signing_prompt.set(false);
+                                        backup_setup.set(false);
+                                        error.set(None);
+                                        backup_restore.set(true);
+                                    },
+                                    "Restore"
+                                }
+                            }
                         }
                     }
                 }

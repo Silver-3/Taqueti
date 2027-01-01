@@ -22,6 +22,7 @@ use taqueti_core::{
     media::{MediaQueue, MediaState},
     media_cache::MediaCache,
     paths::Paths,
+    recovery::{self, BackupStatus},
     room_list,
     secrets::{KeyringStore, SecretStore},
     sending::{self, ReplyTarget},
@@ -722,6 +723,42 @@ pub async fn bootstrap_cross_signing(
 ) -> Result<(), String> {
     let client = state.client().ok_or("not signed in")?;
     encryption::bootstrap_cross_signing(&client, &password)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Where the account stands with key backup, for the sessions dialog.
+#[tauri::command]
+pub async fn backup_status(state: State<'_, ShellState>) -> Result<BackupStatus, String> {
+    let client = state.client().ok_or("not signed in")?;
+    recovery::backup_status(&client)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Enable key backup and secret storage, returning the account's new
+/// recovery key — the one time it is handed out. A passphrase, when given,
+/// becomes an alternative way to restore.
+#[tauri::command]
+pub async fn enable_backup(
+    state: State<'_, ShellState>,
+    passphrase: Option<String>,
+) -> Result<String, String> {
+    let client = state.client().ok_or("not signed in")?;
+    recovery::enable_backup(&client, passphrase.as_deref())
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Restore the account's secrets from the server with a recovery key or
+/// passphrase.
+#[tauri::command]
+pub async fn restore_backup(
+    state: State<'_, ShellState>,
+    recovery_key: String,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    recovery::restore_backup(&client, &recovery_key)
         .await
         .map_err(|source| source.to_string())
 }

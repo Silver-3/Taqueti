@@ -169,6 +169,35 @@ button.danger {
   padding-top: 0.6rem;
 }
 
+.key-backup-setup {
+  border-top: 1px solid #262833;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding-top: 0.6rem;
+}
+
+/* Prompts with long prose stack instead of sitting in the one-row .confirm. */
+.confirm-stacked {
+  align-items: stretch;
+  flex-direction: column;
+}
+
+/* The recovery key, shown once at creation: long, selectable in one click. */
+.recovery-key {
+  background: #16171d;
+  border: 1px solid #34363f;
+  border-radius: 8px;
+  font-family: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  padding: 0.5rem 0.7rem;
+  user-select: all;
+  white-space: pre-wrap;
+  width: 100%;
+}
+
 .logout {
   align-items: center;
   display: flex;

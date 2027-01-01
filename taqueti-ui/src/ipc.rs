@@ -101,6 +101,24 @@ pub async fn bootstrap_cross_signing(password: &str) -> Result<(), String> {
     call("bootstrap_cross_signing", &json!({ "password": password })).await
 }
 
+/// Where the account stands with key backup.
+pub async fn backup_status() -> Result<KeyBackupStatus, String> {
+    call_no_args("backup_status").await
+}
+
+/// Enable key backup and secret storage; the reply is the new recovery key,
+/// handed out exactly once. A passphrase, when given, becomes an alternative
+/// way to restore.
+pub async fn enable_backup(passphrase: Option<&str>) -> Result<String, String> {
+    call("enable_backup", &json!({ "passphrase": passphrase })).await
+}
+
+/// Restore the account's secrets from the server with a recovery key or
+/// passphrase.
+pub async fn restore_backup(recovery_key: &str) -> Result<(), String> {
+    call("restore_backup", &json!({ "recoveryKey": recovery_key })).await
+}
+
 /// The verification flows still going on.
 pub async fn list_verifications() -> Result<Vec<VerificationSummary>, String> {
     call_no_args("list_verifications").await
@@ -462,6 +480,17 @@ pub struct SessionDevice {
     /// Cross-signing verification, `None` when the crypto store has never
     /// seen the device — mirrors `taqueti_core::devices::SessionDevice`.
     pub is_verified: Option<bool>,
+}
+
+/// Where the account stands with key backup. Mirrors
+/// `taqueti_core::recovery::BackupStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyBackupStatus {
+    Active,
+    NoRecovery,
+    ServerBackupDisabled,
+    None,
 }
 
 /// The stage a verification flow is at. Mirrors
