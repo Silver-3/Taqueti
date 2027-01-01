@@ -22,6 +22,7 @@ pub fn Sidebar(
     let mut busy = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
     let mut creating_room = use_signal(|| false);
+    let mut finding_room = use_signal(|| false);
     let expanded_spaces = use_signal(Vec::<String>::new);
 
     // AppData is a bag of Copy signals, so the closures below get their
@@ -180,13 +181,19 @@ pub fn Sidebar(
                     value: "{filter_value}",
                     oninput: move |evt| filter.set(evt.data.value()),
                 }
-                // Element's "+" opens its create-room dialog; joining by
-                // alias arrives with the directory bullet.
+                // Element's "+" opens its create-room dialog; the search
+                // button opens element's spotlight-style room finder.
                 button {
                     class: "add-room",
                     title: "Create a room",
                     onclick: move |_| creating_room.set(true),
                     "+",
+                }
+                button {
+                    class: "add-room",
+                    title: "Find a room",
+                    onclick: move |_| finding_room.set(true),
+                    "🔍",
                 }
             }
 
@@ -233,6 +240,219 @@ pub fn Sidebar(
                 }),
             }
         }
+        if *finding_room.read() {
+            FindRoomDialog {
+                on_close: Callback::new(move |_| finding_room.set(false)),
+                on_joined: Callback::new(move |room_id: String| {
+                    finding_room.set(false);
+                    // The room list gains the room on the next sync;
+                    // selecting it now loads its timeline.
+                    selected_room.set(Some(room_id));
+                }),
+            }
+        }
+    }
+}
+
+/// Element's room finder: one input drives both halves — a pasted
+/// address (`#alias:domain` or `!roomid:domain`) joins directly, anything
+/// else searches the public directory with paginated results. Joining
+/// selects the room; the list catches up on the next sync.
+#[component]
+pub fn FindRoomDialog(on_close: Callback, on_joined: Callback<String>) -> Element {
+    let mut term = use_signal(String::new);
+    let mut page = use_signal(|| None::<ipc::DirectoryPage>);
+    let mut loading = use_signal(|| false);
+    let mut joining = use_signal(|| false);
+    let mut error = use_signal(|| None::<String>);
+    // Only the latest search's results land.
+    let mut search_seq = use_signal(|| 0u64);
+
+    let term_now = term.read().to_string();
+    let trimmed_now = term_now.trim().to_string();
+    let page_now = page.read().clone();
+    let loading_now = *loading.peek();
+    let joining_now = *joining.peek();
+    // An address rides straight to the join; anything else searches.
+    let is_address = trimmed_now.starts_with('#') || trimmed_now.starts_with('!');
+
+    // Every term change searches the directory. The sequence is bumped
+    // on every run so an in-flight search's results can no longer land
+    // once the term moves on; it's peeked, never read: reading it here
+    // would re-trigger the effect and loop.
+    use_effect(move || {
+        let seq = *search_seq.peek() + 1;
+        search_seq.set(seq);
+        let trimmed = term.read().trim().to_string();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+            page.set(None);
+            loading.set(false);
+            return;
+        }
+        loading.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = ipc::search_public_rooms(&trimmed, 20, None).await.ok();
+            if *search_seq.peek() == seq {
+                page.set(result);
+                loading.set(false);
+            }
+        });
+    });
+
+    let on_load_more = Callback::new(move |_| {
+        if *loading.peek() {
+            return;
+        }
+        let Some(current) = page.read().clone() else {
+            return;
+        };
+        let Some(since) = current.next_batch.clone() else {
+            return;
+        };
+        let term = term.read().trim().to_string();
+        let seq = *search_seq.peek() + 1;
+        search_seq.set(seq);
+        loading.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = ipc::search_public_rooms(&term, 20, Some(&since)).await.ok();
+            if *search_seq.peek() != seq {
+                return;
+            }
+            loading.set(false);
+            if let Some(more) = result {
+                let mut merged = page.read().clone().unwrap_or(current);
+                merged.rooms.extend(more.rooms);
+                merged.next_batch = more.next_batch;
+                page.set(Some(merged));
+            }
+        });
+    });
+
+    let join_address = Callback::new(move |address: String| {
+        if *joining.peek() {
+            return;
+        }
+        joining.set(true);
+        error.set(None);
+        wasm_bindgen_futures::spawn_local(async move {
+            match ipc::join_room(&address).await {
+                Ok(room_id) => on_joined.call(room_id),
+                Err(message) => {
+                    error.set(Some(message));
+                    joining.set(false);
+                }
+            }
+        });
+    });
+
+    // Rows with their labels precomputed: the row's join closure needs an
+    // owned room ID, and rsx bodies don't allow `let` bindings.
+    let rows: Vec<(String, String, Option<String>, String)> = page_now
+        .as_ref()
+        .map(|page| {
+            page.rooms
+                .iter()
+                .map(|room| {
+                    (
+                        room.room_id.clone(),
+                        directory_room_label(room),
+                        room.topic.clone(),
+                        member_label(room.member_count),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_more = page_now
+        .as_ref()
+        .is_some_and(|page| page.next_batch.is_some());
+
+    rsx! {
+        div {
+            class: "overlay",
+            onclick: move |_| on_close.call(()),
+            div {
+                class: "dialog",
+                onclick: move |evt| evt.stop_propagation(),
+                h2 { "Find a room" }
+                input {
+                    class: "text",
+                    r#type: "text",
+                    placeholder: "Search public rooms, or paste a room address",
+                    value: "{term_now}",
+                    oninput: move |evt| term.set(evt.data.value()),
+                }
+                if let Some(message) = &*error.read() {
+                    p { class: "error", "{message}" }
+                }
+                if is_address {
+                    div { class: "directory-row",
+                        div { class: "directory-main",
+                            span { class: "directory-name", "{trimmed_now}" }
+                            span { class: "directory-meta muted", "Room address" }
+                        }
+                        button {
+                            disabled: joining_now,
+                            onclick: {
+                                let address = trimmed_now.clone();
+                                move |_| join_address.call(address.clone())
+                            },
+                            if joining_now { "Joining…" } else { "Join" }
+                        }
+                    }
+                } else if loading_now {
+                    p { class: "muted", "Searching…" }
+                } else if rows.is_empty() {
+                    if !trimmed_now.is_empty() {
+                        p { class: "muted", "No results found" }
+                    }
+                } else {
+                    for (room_id, label, topic, members) in rows {
+                        div { class: "directory-row",
+                            div { class: "directory-main",
+                                span { class: "directory-name", "{label}" }
+                                if let Some(topic) = &topic {
+                                    span { class: "directory-topic muted", "{topic}" }
+                                }
+                                span { class: "directory-meta muted", "{members}" }
+                            }
+                            button {
+                                disabled: joining_now,
+                                onclick: {
+                                    move |_| join_address.call(room_id.clone())
+                                },
+                                if joining_now { "Joining…" } else { "Join" }
+                            }
+                        }
+                    }
+                    if has_more {
+                        div { class: "dialog-actions",
+                            button {
+                                disabled: loading_now,
+                                onclick: on_load_more,
+                                "Load more"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A directory row's name: the room's name, else its alias, else its ID.
+fn directory_room_label(room: &ipc::DirectoryRoom) -> String {
+    room.name
+        .clone()
+        .or_else(|| room.canonical_alias.clone())
+        .unwrap_or_else(|| room.room_id.clone())
+}
+
+fn member_label(count: u64) -> String {
+    if count == 1 {
+        "1 member".to_string()
+    } else {
+        format!("{count} members")
     }
 }
 

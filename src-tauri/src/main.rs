@@ -34,6 +34,8 @@ fn main() {
             commands::bootstrap_cross_signing,
             commands::enable_encryption,
             commands::create_room,
+            commands::join_room,
+            commands::search_public_rooms,
             commands::backup_status,
             commands::enable_backup,
             commands::restore_backup,

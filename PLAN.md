@@ -111,7 +111,7 @@
 ## Phase 8 — Rooms, spaces & people
 
 - [x] Create room (public/private, encrypted-by-default, name/topic/alias) — reference: `createRoom.ts` — element's dialog copy and defaults (private preset, guests allowed, invited history visibility for private rooms); joining by alias arrives with the directory bullet
-- [ ] Room directory search + join by alias
+- [x] Room directory search + join by alias — element's spotlight's public-rooms tab: `POST /publicRooms` with a `generic_search_term` filter, paginated; join rides `POST /join/{roomIdOrAlias}` after the directory resolves an alias
 - [ ] Invites: accept/decline, preview inviter, decline with reason
 - [ ] Member panel: list, roles, power levels; moderation (kick/ban/invite/remove) gated by power level
 - [ ] Room settings: name, topic, avatar, history visibility, guest access, aliases

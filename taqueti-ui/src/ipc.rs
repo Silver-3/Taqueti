@@ -133,6 +133,41 @@ pub async fn create_room(
     .await
 }
 
+/// Join a room by ID or alias; the room's ID comes back.
+pub async fn join_room(room: &str) -> Result<String, String> {
+    call("join_room", &json!({ "room": room })).await
+}
+
+/// One page of public-directory results.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DirectoryPage {
+    pub rooms: Vec<DirectoryRoom>,
+    pub next_batch: Option<String>,
+}
+
+/// A room in the public directory.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DirectoryRoom {
+    pub room_id: String,
+    pub name: Option<String>,
+    pub canonical_alias: Option<String>,
+    pub topic: Option<String>,
+    pub member_count: u64,
+}
+
+/// Search the homeserver's public room directory.
+pub async fn search_public_rooms(
+    term: &str,
+    limit: u32,
+    since: Option<&str>,
+) -> Result<DirectoryPage, String> {
+    call(
+        "search_public_rooms",
+        &json!({ "term": term, "limit": limit, "since": since }),
+    )
+    .await
+}
+
 /// Where the account stands with key backup.
 pub async fn backup_status() -> Result<KeyBackupStatus, String> {
     call_no_args("backup_status").await

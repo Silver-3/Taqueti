@@ -796,6 +796,31 @@ pub async fn create_room(
     .map_err(|source| source.to_string())
 }
 
+/// Join a room by ID or alias; the room's ID comes back so the UI can
+/// select it.
+#[tauri::command]
+pub async fn join_room(state: State<'_, ShellState>, room: String) -> Result<String, String> {
+    let client = state.client().ok_or("not signed in")?;
+    rooms::join_room(&client, &room)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Search the homeserver's public room directory — one page of results
+/// with the token for the next.
+#[tauri::command]
+pub async fn search_public_rooms(
+    state: State<'_, ShellState>,
+    term: String,
+    limit: Option<u32>,
+    since: Option<String>,
+) -> Result<rooms::DirectoryPage, String> {
+    let client = state.client().ok_or("not signed in")?;
+    rooms::search_public_rooms(&client, &term, limit.unwrap_or(20), since.as_deref())
+        .await
+        .map_err(|source| source.to_string())
+}
+
 /// Where the account stands with key backup, for the sessions dialog.
 #[tauri::command]
 pub async fn backup_status(state: State<'_, ShellState>) -> Result<BackupStatus, String> {

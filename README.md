@@ -34,7 +34,9 @@ it, sync v2 otherwise) and shows the
 room list: invites, favourites, DMs, spaces as folders, unread and mention
 counts. The sidebar's + button creates a room through element's dialog —
 name, topic, public or private with an alias, and end-to-end encryption on
-by default — and selects it right away.
+by default — and selects it right away. The search button finds rooms:
+paste an address (`#alias:domain` or `!roomid:domain`) to join it, or type
+a term to search the public directory with paginated results.
 
 Chatting works: open a room and the timeline loads with message grouping,
 day separators, an unread divider, and reply quotes. Send messages with

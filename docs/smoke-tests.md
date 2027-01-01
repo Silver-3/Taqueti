@@ -288,4 +288,12 @@ the Phase 4 section above.
   homeserver, its join rule is invite and it carries an
   `m.room.encryption` state event; a public room's join rule is public
   and its alias resolves.
+- Room finder: the sidebar's search button opens "Find a room". Type a
+  term matching a public room — results list name, topic, and member
+  count; "Load more" paginates when the directory has more. A term that
+  matches nothing shows "No results found". Clearing the input clears the
+  list. Then paste the created room's alias (`#...`) — an address row
+  appears with a Join button; joining selects the room and the list gains
+  it on the next sync. A bad address (no `#`/`!` sigil, or one the server
+  can't resolve) surfaces its error inside the dialog.
 

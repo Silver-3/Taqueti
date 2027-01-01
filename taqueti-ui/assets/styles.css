@@ -523,6 +523,40 @@ button.danger {
   gap: 0.5rem;
 }
 
+/* -- room finder (directory rows) */
+
+.directory-row {
+  align-items: center;
+  display: flex;
+  gap: 0.5rem;
+  padding: 0.35rem 0;
+}
+
+.directory-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.1rem;
+  min-width: 0;
+}
+
+.directory-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.directory-topic {
+  font-size: 0.85rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.directory-meta {
+  font-size: 0.8rem;
+}
+
 /* -- verification */
 
 .sas-emojis {
