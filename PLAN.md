@@ -1,6 +1,6 @@
 # Taqueti — Development Plan
 
-> **Status:** Phases 0–5 complete (2027-01-01) — **Milestone 1: usable chat** reached. Stack decided in `docs/architecture.md`, scaffolding built and smoke-tested (workspace, Tauri shell, Dioxus UI, CI), config/storage/secrets in `taqueti-core` (§4.1), login & sessions end-to-end (§4.2), sync + room list + left panel (§4.3), timeline + messaging (§4.4). Next: Phase 6. Don't redo Phase 0–5 work.
+> **Status:** Phases 0–6 complete (2027-01-01) — **Milestone 1: usable chat** reached; Phase 6 adds rich events & media: image lightbox + blurhash, upload/download queue, audio/video/GIF playback, stickers, polls, location pins, content-embedded link previews, and the unknown-event fallback. Stack decided in `docs/architecture.md`, scaffolding built and smoke-tested (workspace, Tauri shell, Dioxus UI, CI), config/storage/secrets in `taqueti-core` (§4.1), login & sessions end-to-end (§4.2), sync + room list + left panel (§4.3), timeline + messaging (§4.4). Next: Phase 7. Don't redo Phase 0–6 work.
 
 > **Goal:** re-create [element-web](https://github.com/element-hq/element-web) as a desktop Matrix client written in Rust.
 >
