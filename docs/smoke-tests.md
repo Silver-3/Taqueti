@@ -84,3 +84,25 @@ unchanged — encrypted rooms stay undecryptable until Phase 7. New
 `timeline`/`sync` log lines mentioning rooms without loaded state are
 likely the same `Room is unknown` class of SDK noise; confirm before
 chasing.
+
+## Phase 6 — rich events & media (pending run)
+
+Not yet smoke-tested against a real homeserver. The next `cargo tauri dev`
+run should walk:
+
+- Open a room with image messages: tiles show a blurhash placeholder while
+  downloading, then the cached file; progress label and percentage while in
+  flight; the download lands in the profile's `media-cache/` with a
+  recognisable extension.
+- The asset protocol serves cached files (`asset://localhost/…` URLs): if
+  images stay blank, check the shell log for asset-scope denials and the
+  `assetProtocol` scope in `src-tauri/tauri.conf.json`.
+- A room whose images are encrypted: media still renders — the UI asks by
+  event ID and the shell resolves the source; no URI or key material in
+  the UI.
+- Kill the network mid-download: the tile fails with the error text and
+  Retry restarts the download.
+- Stickers render borderless at sticker size; video/audio/file messages
+  still show their text fallback (players are a later commit).
+- Cache cap: set `storage.media_cache_max_size_mib` low, restart, and
+  confirm the oldest files are evicted (startup trim).

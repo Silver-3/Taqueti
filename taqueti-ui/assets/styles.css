@@ -917,3 +917,61 @@ button.danger {
   margin-left: 0.4rem;
   text-decoration: underline;
 }
+
+/* -- Media tiles -- */
+
+.m-image-tile {
+  border-radius: 8px;
+  display: inline-block;
+  overflow: hidden;
+  position: relative;
+  vertical-align: bottom;
+}
+
+.m-image-tile.sticker {
+  max-width: 160px;
+}
+
+.m-image {
+  display: block;
+  height: auto;
+  width: 100%;
+}
+
+.blurhash {
+  display: block;
+  height: 100%;
+  width: 100%;
+}
+
+.blurhash-fallback {
+  background: #16171d;
+  height: 100%;
+  width: 100%;
+}
+
+.media-progress {
+  background: rgba(0, 0, 0, 0.55);
+  bottom: 0;
+  color: #e8e8ec;
+  font-size: 0.72rem;
+  left: 0;
+  padding: 0.15rem 0.5rem;
+  position: absolute;
+  right: 0;
+}
+
+.m-image-tile.failed {
+  align-items: center;
+  background: #16171d;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem;
+  justify-content: center;
+  padding: 0.5rem;
+}
+
+.media-error {
+  color: #e5484d;
+  font-size: 0.75rem;
+}

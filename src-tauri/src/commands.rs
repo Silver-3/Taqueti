@@ -17,13 +17,15 @@ use taqueti_core::{
     devices::{self, SessionDevice},
     markdown::MessageContent,
     matrix_sdk::{Client, Room, ruma, sync::RoomUpdate},
+    media::{MediaQueue, MediaState},
+    media_cache::MediaCache,
     paths::Paths,
     room_list,
     secrets::{KeyringStore, SecretStore},
     sending::{self, ReplyTarget},
     session::{self, PersistedSession},
     spaces, sync,
-    timeline::{PAGE_SIZE, TimelineFetch, TimelineSnapshot, TimelineWindow},
+    timeline::{MediaInfo, PAGE_SIZE, TimelineFetch, TimelineSnapshot, TimelineWindow},
 };
 use tauri::{Emitter, State};
 use tokio::sync::broadcast;
@@ -47,38 +49,46 @@ impl SessionInfo {
 }
 
 /// What the commands share: one profile's keyring, SDK store directory,
-/// live client (if signed in), the sync loop driving it, and the
-/// selected room's live timeline.
+/// live client (if signed in), the sync loop driving it, the selected
+/// room's live timeline, and the media download queue.
 pub struct ShellState {
     secrets: Arc<dyn SecretStore>,
     sdk_store_dir: PathBuf,
     client: Mutex<Option<Client>>,
     sync: sync::SyncService,
     timelines: TimelineHub,
+    media: MediaQueue,
 }
 
 impl ShellState {
     /// State for a profile, secrets in the OS keyring.
-    pub fn new(paths: &Paths, profile: &str) -> Self {
+    pub fn new(paths: &Paths, profile: &str, media_cache: MediaCache) -> Self {
         Self {
             secrets: Arc::new(KeyringStore::for_profile(profile)),
             sdk_store_dir: paths.sdk_store_dir(profile),
             client: Mutex::new(None),
             sync: sync::SyncService::new(),
             timelines: TimelineHub::default(),
+            media: MediaQueue::new(media_cache),
         }
     }
 
     /// State with an injected secret store — for tests, never real
     /// credentials.
     #[cfg(test)]
-    pub fn with_secrets(paths: &Paths, profile: &str, secrets: Arc<dyn SecretStore>) -> Self {
+    pub fn with_secrets(
+        paths: &Paths,
+        profile: &str,
+        secrets: Arc<dyn SecretStore>,
+        media_cache: MediaCache,
+    ) -> Self {
         Self {
             secrets,
             sdk_store_dir: paths.sdk_store_dir(profile),
             client: Mutex::new(None),
             sync: sync::SyncService::new(),
             timelines: TimelineHub::default(),
+            media: MediaQueue::new(media_cache),
         }
     }
 
@@ -88,6 +98,19 @@ impl ShellState {
 
     pub fn sdk_store_dir(&self) -> &Path {
         &self.sdk_store_dir
+    }
+
+    /// Forward media download state to the UI as `media-update` events.
+    /// Started once at launch; the task ends when the app drops its
+    /// receiver at shutdown.
+    pub fn start_media_forwarder(&self, app: &tauri::AppHandle) {
+        let mut updates = self.media.subscribe();
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            while let Ok(update) = updates.recv().await {
+                let _ = app.emit("media-update", &update);
+            }
+        });
     }
 
     /// The live client, if signed in. [`Client`] clones are cheap.
@@ -723,6 +746,87 @@ pub async fn mark_room_read(
     Ok(())
 }
 
+/// What [`request_media`] tells the UI: which URI to track and the
+/// download's current state.
+#[derive(Debug, Clone, Serialize)]
+pub struct RequestedMedia {
+    /// The display copy's `mxc://` URI — the thumbnail's when the event
+    /// carries one, the full file otherwise.
+    pub mxc: String,
+    #[serde(rename = "download")]
+    pub state: MediaState,
+}
+
+/// Ensure one event's media is cached so the UI can render it: the
+/// timeline shows the thumbnail when the event carries one, the full
+/// file otherwise. The UI asks by event ID; the shell resolves the full
+/// [`ruma::events::room::MediaSource`] — encrypted key material
+/// included — from the selected room's window, keeping crypto out of
+/// IPC. Progress and the outcome arrive as `media-update` events.
+#[tauri::command]
+pub async fn request_media(
+    state: State<'_, ShellState>,
+    event_id: String,
+) -> Result<RequestedMedia, String> {
+    let client = state.client().ok_or("not signed in")?;
+    let selection = state.timelines.selected().ok_or("no room is selected")?;
+
+    let (mxc, source, filename) = {
+        let window = selection.window.lock().await;
+        let media = window
+            .media_of(&event_id)
+            .ok_or_else(|| format!("event {event_id} has no media"))?;
+        // The timeline renders the thumbnail when present; the full
+        // file only matters to the lightbox.
+        let source = media
+            .thumbnail
+            .as_ref()
+            .or(media.source.as_ref())
+            .ok_or_else(|| format!("event {event_id} has no media file"))?;
+        let mxc = source_mxc(source).ok_or("media source carries no mxc URI")?;
+        (mxc.to_string(), source.clone(), cache_filename(&media.info))
+    };
+
+    let download = state
+        .media
+        .request(&client, &mxc, source, filename.as_deref());
+    Ok(RequestedMedia {
+        mxc,
+        state: download,
+    })
+}
+
+/// The `mxc://` URI a media source points at, encrypted files included.
+fn source_mxc(source: &ruma::events::room::MediaSource) -> Option<&str> {
+    match source {
+        ruma::events::room::MediaSource::Plain(uri) => Some(uri.as_str()),
+        ruma::events::room::MediaSource::Encrypted(file) => Some(file.url.as_str()),
+    }
+}
+
+/// The filename the cache path takes its extension from: the uploaded
+/// filename when it carries one, else a synthetic name from the
+/// mimetype. The asset protocol serves content types by extension, and
+/// `<img>` rendering depends on a recognisable one.
+fn cache_filename(info: &MediaInfo) -> Option<String> {
+    if let Some(name) = &info.filename
+        && Path::new(name).extension().is_some()
+    {
+        return Some(name.clone());
+    }
+    let extension = match info.mimetype.as_deref() {
+        Some("image/jpeg") => "jpg",
+        Some("image/png") => "png",
+        Some("image/gif") => "gif",
+        Some("image/webp") => "webp",
+        Some("image/svg+xml") => "svg",
+        Some("video/mp4") => "mp4",
+        Some("video/webm") => "webm",
+        _ => return None,
+    };
+    Some(format!("media.{extension}"))
+}
+
 /// Open the system browser — how the shell shows the user the SSO redirect.
 async fn open_in_browser(url: String) -> taqueti_core::matrix_sdk::Result<()> {
     open::that(&url)
@@ -742,9 +846,56 @@ mod tests {
     fn state() -> (tempfile::TempDir, ShellState) {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path().join("cfg"), dir.path().join("data"));
-        let state =
-            ShellState::with_secrets(&paths, "work", Arc::new(MemorySecretStore::default()));
+        let media_cache = MediaCache::new(paths.media_cache_dir("work"), 0);
+        let state = ShellState::with_secrets(
+            &paths,
+            "work",
+            Arc::new(MemorySecretStore::default()),
+            media_cache,
+        );
         (dir, state)
+    }
+
+    #[test]
+    fn source_mxc_reads_both_variants() {
+        let plain = ruma::events::room::MediaSource::Plain(ruma::OwnedMxcUri::from(
+            "mxc://example.org/abc",
+        ));
+        assert_eq!(
+            source_mxc(&plain),
+            Some("mxc://example.org/abc"),
+            "a plain source's URI is the media ID"
+        );
+
+        let encrypted = ruma::events::room::MediaSource::Encrypted(Box::new(
+            ruma::events::room::EncryptedFile::new(
+                ruma::OwnedMxcUri::from("mxc://example.org/def"),
+                ruma::events::room::EncryptedFileInfo::V2(
+                    ruma::events::room::V2EncryptedFileInfo::encode([7u8; 32], [3u8; 16]),
+                ),
+                ruma::events::room::EncryptedFileHashes::with_sha256([9u8; 32]),
+            ),
+        ));
+        assert_eq!(source_mxc(&encrypted), Some("mxc://example.org/def"));
+    }
+
+    #[test]
+    fn cache_filename_prefers_the_uploaded_name() {
+        let named = MediaInfo {
+            filename: Some("photo.jpg".to_string()),
+            mimetype: Some("image/png".to_string()),
+            ..MediaInfo::default()
+        };
+        assert_eq!(cache_filename(&named).as_deref(), Some("photo.jpg"));
+
+        let bare = MediaInfo {
+            mimetype: Some("image/gif".to_string()),
+            ..MediaInfo::default()
+        };
+        assert_eq!(cache_filename(&bare).as_deref(), Some("media.gif"));
+
+        let unknown = MediaInfo::default();
+        assert_eq!(cache_filename(&unknown), None);
     }
 
     #[test]

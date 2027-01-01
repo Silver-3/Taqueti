@@ -539,6 +539,19 @@ impl TimelineWindow {
             .map(|event| event.event_id.as_str())
     }
 
+    /// The media attachment of the event with this ID, if it carries
+    /// one. The shell resolves download sources — encrypted key
+    /// material included — through this, so crypto never crosses IPC.
+    pub fn media_of(&self, event_id: &str) -> Option<&WindowMedia> {
+        self.events
+            .iter()
+            .find(|event| event.event_id == event_id)
+            .and_then(|event| match &event.content {
+                WindowContent::Message { media, .. } => media.as_deref(),
+                _ => None,
+            })
+    }
+
     /// Absorb a chunk of live events from a sync update for this room.
     ///
     /// Sender names and renderable content are resolved as for fetched
@@ -1979,6 +1992,41 @@ mod tests {
         );
         assert!(!display.animated);
         assert_eq!(display.filename.as_deref(), Some("sunset.jpg"));
+    }
+
+    #[test]
+    fn media_of_finds_the_events_attachment() {
+        use ruma::OwnedMxcUri;
+
+        let msgtype = MessageType::Image(ImageMessageEventContent::new(
+            "sunset.jpg".to_string(),
+            MediaSource::Plain(OwnedMxcUri::from("mxc://example.org/image123")),
+        ));
+        let WindowContent::Message { media, .. } = message_content(&msgtype) else {
+            panic!("expected a message");
+        };
+        let mut window = TimelineWindow::new("!general:example.org");
+        let mut image = message_event("$img", "bob", day_noon_ms(0), "sunset.jpg");
+        image.content = WindowContent::Message {
+            msgtype: "m.image".to_string(),
+            body: "sunset.jpg".to_string(),
+            formatted_body: None,
+            format: None,
+            media,
+        };
+        window.append_live(image, None);
+        window.append_live(message_event("$text", "bob", day_noon_ms(0), "hi"), None);
+
+        assert!(window.media_of("$img").is_some());
+        // The window resolves sources the display snapshot drops.
+        assert!(
+            window
+                .media_of("$img")
+                .and_then(|media| media.source.as_ref())
+                .is_some()
+        );
+        assert!(window.media_of("$text").is_none());
+        assert!(window.media_of("$missing").is_none());
     }
 
     #[test]

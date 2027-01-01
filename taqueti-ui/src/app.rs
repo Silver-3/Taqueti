@@ -2,7 +2,9 @@
 
 use dioxus::prelude::*;
 
-use crate::ipc::{self, RoomListSnapshot, SessionInfo, SyncStatus, TimelineSnapshot, TypingUpdate};
+use crate::ipc::{
+    self, MediaUpdate, RoomListSnapshot, SessionInfo, SyncStatus, TimelineSnapshot, TypingUpdate,
+};
 use crate::store::AppData;
 use crate::views::login::LoginView;
 use crate::views::sessions::SignedInView;
@@ -61,6 +63,11 @@ pub fn App() -> Element {
             .await;
             ipc::listen_event("sync-status", move |status: SyncStatus| {
                 data.sync_status.set(status);
+            })
+            .await;
+            let mut media_data = data.clone();
+            ipc::listen_event("media-update", move |update: MediaUpdate| {
+                media_data.record_media_update(&update.mxc, update.state);
             })
             .await;
         });

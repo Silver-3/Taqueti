@@ -136,6 +136,40 @@ pub async fn mark_room_read() -> Result<(), String> {
     call_no_args("mark_room_read").await
 }
 
+/// Ensure one event's media is cached, downloading it when it is not.
+/// The reply names the URI to track and the download's current state;
+/// progress and the outcome arrive as `media-update` events.
+pub async fn request_media(event_id: &str) -> Result<RequestedMedia, String> {
+    call("request_media", &json!({ "eventId": event_id })).await
+}
+
+/// The webview URL for a cached file: the shell's asset protocol, whose
+/// scope covers the profile's media cache. The encoding matches the
+/// runtime's `convertFileSrc` — `encodeURIComponent` over the whole
+/// path — so the hand-rolled form also serves a plain browser dev
+/// session without the Tauri globals.
+pub fn asset_url(path: &str) -> String {
+    let mut encoded = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'!'
+            | b'~'
+            | b'*'
+            | b'\''
+            | b'('
+            | b')' => encoded.push(byte as char),
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    format!("asset://localhost/{encoded}")
+}
+
 /// Send composer text to the selected room. A reply carries the target
 /// event's ID and sender as a pair.
 pub async fn send_message(
@@ -382,6 +416,8 @@ pub enum DisplayContent {
         body: String,
         formatted_body: Option<String>,
         format: Option<String>,
+        /// The message's media attachment, for media msgtypes.
+        media: Option<DisplayMedia>,
     },
     System {
         summary: String,
@@ -389,6 +425,67 @@ pub enum DisplayContent {
     Unknown {
         event_type: String,
     },
+}
+
+/// A message's media attachment as the UI sees it. Mirrors
+/// `taqueti_core::timeline::DisplayMedia`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DisplayMedia {
+    /// The file's `mxc://` URI, when unencrypted.
+    pub url: Option<String>,
+    /// True when the file is end-to-end encrypted.
+    pub encrypted: bool,
+    /// The thumbnail's `mxc://` URI, when unencrypted and present.
+    pub thumbnail_url: Option<String>,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+    pub mimetype: Option<String>,
+    pub size: Option<u64>,
+    /// Playback duration in milliseconds (audio, video).
+    pub duration_ms: Option<u64>,
+    /// Blurhash placeholder (MSC2448).
+    pub blurhash: Option<String>,
+    /// The file is an animation (GIF).
+    pub animated: bool,
+    /// The audio message is a voice message (the MSC3245 marker key).
+    pub voice: bool,
+    /// Voice-message waveform peaks, each 0–1024 (MSC3245).
+    pub waveform: Option<Vec<u16>>,
+    /// The uploaded file's name.
+    pub filename: Option<String>,
+    /// A location message's `geo:` URI.
+    pub geo_uri: Option<String>,
+}
+
+/// What a media download is doing. Mirrors
+/// `taqueti_core::media::MediaState`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum MediaState {
+    /// The download is in flight; `total` stays 0 until the server's
+    /// content length is known.
+    Downloading { received: u64, total: u64 },
+    /// The file is cached at `path`.
+    Ready { path: String },
+    /// The download failed; the error is safe to show.
+    Failed { error: String },
+}
+
+/// A media state change for one URI — the shell's `media-update`
+/// payload. Mirrors `taqueti_core::media::MediaUpdate`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MediaUpdate {
+    pub mxc: String,
+    pub state: MediaState,
+}
+
+/// What [`request_media`] replies: the URI to track and the download's
+/// current state. Mirrors the shell's `RequestedMedia`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RequestedMedia {
+    pub mxc: String,
+    #[serde(rename = "download")]
+    pub state: MediaState,
 }
 
 /// A quote of the event being replied to. Mirrors

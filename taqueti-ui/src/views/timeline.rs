@@ -10,7 +10,8 @@ use dioxus::prelude::*;
 
 use crate::html::render_message_html;
 use crate::ipc::{
-    self, DisplayContent, DisplayEvent, EventCategory, Reaction, ReplyPreview, SendState,
+    self, DisplayContent, DisplayEvent, DisplayMedia, EventCategory, MediaState, Reaction,
+    ReplyPreview, SendState,
 };
 use crate::store::{AppData, ComposerTarget};
 use crate::views::composer::{ComposerView, quick_reactions};
@@ -170,6 +171,64 @@ pub fn TimelineView(own_user: String) -> Element {
             }
         }
         seen_ids.set(ids);
+    });
+
+    // Image-like messages ask the shell to cache their display copy the
+    // first time they render; progress and the outcome arrive as
+    // `media-update` events. Video, audio, and files keep their text
+    // fallback until their players land.
+    let mut media_data = data.clone();
+    use_effect(move || {
+        let Some(snapshot) = media_data.timeline.read().clone() else {
+            // The room changed: nothing from the old timeline is asked
+            // for again.
+            media_data.media.write().clear();
+            return;
+        };
+        let mut requests: Vec<String> = Vec::new();
+        {
+            let mut media = media_data.media.write();
+            for event in &snapshot.events {
+                let Some(DisplayContent::Message {
+                    msgtype,
+                    media: Some(_),
+                    ..
+                }) = &event.content
+                else {
+                    continue;
+                };
+                if msgtype != "m.image" && msgtype != "m.sticker" {
+                    continue;
+                }
+                let entry = media.entry(event.event_id.clone()).or_default();
+                if entry.requested {
+                    continue;
+                }
+                entry.requested = true;
+                requests.push(event.event_id.clone());
+            }
+        }
+        for event_id in requests {
+            let mut data = media_data.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                match ipc::request_media(&event_id).await {
+                    Ok(requested) => {
+                        let mut media = data.media.write();
+                        if let Some(entry) = media.get_mut(&event_id) {
+                            entry.mxc = Some(requested.mxc.clone());
+                            entry.state = Some(requested.state);
+                        }
+                    }
+                    Err(message) => {
+                        tracing::warn!(%message, event_id, "media request failed");
+                        let mut media = data.media.write();
+                        if let Some(entry) = media.get_mut(&event_id) {
+                            entry.state = Some(MediaState::Failed { error: message });
+                        }
+                    }
+                }
+            });
+        }
     });
 
     // Scrolling: track the bottom edge — reaching it counts as reading —
@@ -457,6 +516,7 @@ fn MessageBody(event: &DisplayEvent) -> Element {
             body,
             formatted_body,
             format,
+            media,
         }) => {
             if msgtype == "m.emote" {
                 return rsx! {
@@ -465,6 +525,21 @@ fn MessageBody(event: &DisplayEvent) -> Element {
                         span { class: "emote-text", "{body}" }
                     }
                 };
+            }
+            // Images and stickers render as media tiles; their body is
+            // the filename, which the tile carries as alt text. Without
+            // an attachment the text fallback stands.
+            if msgtype == "m.image" || msgtype == "m.sticker" {
+                if let Some(media) = media {
+                    let sticker = msgtype == "m.sticker";
+                    return rsx! {
+                        ImageTile {
+                            event: event.clone(),
+                            media: media.clone(),
+                            sticker,
+                        }
+                    };
+                }
             }
             // Sender-provided Matrix HTML renders as markup; everything
             // else stays plain text.
@@ -484,6 +559,186 @@ fn MessageBody(event: &DisplayEvent) -> Element {
             }
         }
         _ => rsx! {},
+    }
+}
+
+/// One image or sticker message: the cached file once the shell has it,
+/// its blurhash placeholder until then, download progress and errors
+/// along the way.
+#[component]
+fn ImageTile(event: DisplayEvent, media: DisplayMedia, sticker: bool) -> Element {
+    let data = use_context::<AppData>();
+    // Read, not peek: download progress re-renders the tile.
+    let entry = data.media.read().get(&event.event_id).cloned();
+
+    let sizing = tile_sizing(&media);
+    let tile_class = if sticker {
+        "m-image-tile sticker"
+    } else {
+        "m-image-tile"
+    };
+    let alt = message_body(&event);
+
+    match entry.as_ref().and_then(|entry| entry.state.as_ref()) {
+        Some(MediaState::Ready { path }) => rsx! {
+            div { class: "{tile_class}", style: "{sizing}",
+                img {
+                    class: "m-image",
+                    src: "{ipc::asset_url(path)}",
+                    alt: "{alt}",
+                    title: "{alt}",
+                }
+            }
+        },
+        Some(MediaState::Failed { error }) => rsx! {
+            div { class: "{tile_class} failed", style: "{sizing}",
+                span { class: "media-error", "Couldn't load media: {error}" }
+                button {
+                    class: "retry-button",
+                    title: "Retry the download",
+                    onclick: {
+                        let data = data.clone();
+                        let event_id = event.event_id.clone();
+                        move |_| {
+                            let mut data = data.clone();
+                            let event_id = event_id.clone();
+                            wasm_bindgen_futures::spawn_local(async move {
+                                match ipc::request_media(&event_id).await {
+                                    Ok(requested) => {
+                                        let mut media = data.media.write();
+                                        if let Some(entry) = media.get_mut(&event_id) {
+                                            entry.mxc = Some(requested.mxc.clone());
+                                            entry.state = Some(requested.state);
+                                        }
+                                    }
+                                    Err(message) => {
+                                        tracing::warn!(%message, "media retry failed");
+                                    }
+                                }
+                            });
+                        }
+                    },
+                    "Retry"
+                }
+            }
+        },
+        Some(MediaState::Downloading { received, total }) => rsx! {
+            div { class: "{tile_class}", style: "{sizing}",
+                {placeholder(&media)}
+                span { class: "media-progress", "{progress_label(*received, *total)}" }
+            }
+        },
+        // No state yet: the request is in flight or about to be sent.
+        None => rsx! {
+            div { class: "{tile_class}", style: "{sizing}",
+                {placeholder(&media)}
+            }
+        },
+    }
+}
+
+/// The tile's frame: element's `suggestedSize` at the default
+/// preference — the event's proportions inside a 324×324 (landscape) or
+/// 183×324 (portrait) box. Unknown dimensions get the placeholder's 4:3.
+fn tile_sizing(media: &DisplayMedia) -> String {
+    let fallback = "width: min(100%, 320px); aspect-ratio: 4/3;".to_string();
+    let (Some(width), Some(height)) = (media.width, media.height) else {
+        return fallback;
+    };
+    if width == 0 || height == 0 {
+        return fallback;
+    }
+    let aspect = width as f64 / height as f64;
+    let (max_width, max_height) = if aspect < 1.0 { (183, 324) } else { (324, 324) };
+    let constrained_w = width.min(max_width);
+    let constrained_h = height.min(max_height);
+    let (w, _) = if constrained_h as f64 * aspect < constrained_w as f64 {
+        (
+            (constrained_h as f64 * aspect).floor() as u64,
+            constrained_h,
+        )
+    } else {
+        (
+            constrained_w,
+            (constrained_w as f64 / aspect).floor() as u64,
+        )
+    };
+    format!("width: min(100%, {w}px); aspect-ratio: {width}/{height};")
+}
+
+/// The tile's pre-load face: the event's blurhash decoded to a tiny SVG
+/// the browser stretches into a blur, or a flat panel without one. An
+/// invalid hash renders the panel too.
+fn placeholder(media: &DisplayMedia) -> Element {
+    let Some(hash) = media.blurhash.as_deref() else {
+        return rsx! { div { class: "blurhash-fallback" } };
+    };
+    let (width, height) = placeholder_pixels(media);
+    let Ok(rgba) = blurhash::decode(hash, width, height, 1.0) else {
+        return rsx! { div { class: "blurhash-fallback" } };
+    };
+    let cells: Vec<Element> = rgba
+        .chunks_exact(4)
+        .enumerate()
+        .map(|(index, pixel)| {
+            let (x, y) = (index as u32 % width, index as u32 / width);
+            let (r, g, b) = (pixel[0], pixel[1], pixel[2]);
+            rsx! {
+                rect {
+                    x: "{x}",
+                    y: "{y}",
+                    width: "1",
+                    height: "1",
+                    fill: "rgb({r}, {g}, {b})",
+                }
+            }
+        })
+        .collect();
+    rsx! {
+        svg {
+            class: "blurhash",
+            view_box: "0 0 {width} {height}",
+            preserve_aspect_ratio: "none",
+            {cells.into_iter()}
+        }
+    }
+}
+
+/// The blurhash decode size: the event's proportions at a size too
+/// small to matter — the browser's stretch is the blur.
+fn placeholder_pixels(media: &DisplayMedia) -> (u32, u32) {
+    const LONGEST: u32 = 16;
+    match (media.width, media.height) {
+        (Some(width), Some(height)) if width > 0 && height > 0 => {
+            let scale = f64::from(LONGEST) / u64::max(width, height) as f64;
+            let scaled = |value: u64| ((value as f64 * scale).round().max(1.0)) as u32;
+            (scaled(width), scaled(height))
+        }
+        _ => (4, 3),
+    }
+}
+
+/// The download's progress: a percentage once the server's content
+/// length is known, bytes until then.
+fn progress_label(received: u64, total: u64) -> String {
+    if total > 0 {
+        format!(
+            "Downloading… {:.0}%",
+            received as f64 / total as f64 * 100.0
+        )
+    } else {
+        format!("Downloading… {}", format_bytes(received))
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.0} KB", bytes as f64 / KB)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (KB * KB))
     }
 }
 

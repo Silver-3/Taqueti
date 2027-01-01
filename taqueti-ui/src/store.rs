@@ -5,9 +5,11 @@
 //! `sync-status` events (wired in [`crate::app`]) keep it current while
 //! the sync loop runs.
 
+use std::collections::HashMap;
+
 use dioxus::prelude::*;
 
-use crate::ipc::{self, RoomListItem, SpaceNode, SyncStatus, TimelineSnapshot};
+use crate::ipc::{self, MediaState, RoomListItem, SpaceNode, SyncStatus, TimelineSnapshot};
 
 /// What the composer is replying to or editing: enough to quote the
 /// message and carry its reply relation.
@@ -17,6 +19,18 @@ pub struct ComposerTarget {
     pub sender: String,
     pub sender_name: String,
     pub body: String,
+}
+
+/// One event's media bookkeeping: the URI its display copy resolved to
+/// and the download's latest state.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EventMedia {
+    /// The display copy's mxc URI — the thumbnail's when the event
+    /// carries one — which the shell resolves on the first request.
+    pub mxc: Option<String>,
+    pub state: Option<MediaState>,
+    /// A request to the shell has already been made.
+    pub requested: bool,
 }
 
 #[derive(Clone)]
@@ -48,6 +62,8 @@ pub struct AppData {
     pub edit_target: Signal<Option<ComposerTarget>>,
     /// Why the last composer send failed, if it did.
     pub composer_error: Signal<Option<String>>,
+    /// Media download bookkeeping, keyed by event ID.
+    pub media: Signal<HashMap<String, EventMedia>>,
 }
 
 impl Default for AppData {
@@ -67,6 +83,7 @@ impl Default for AppData {
             reply_target: Signal::new(None),
             edit_target: Signal::new(None),
             composer_error: Signal::new(None),
+            media: Signal::new(HashMap::new()),
         }
     }
 }
@@ -147,6 +164,18 @@ impl AppData {
         }
     }
 
+    /// Record a media state change for every event tracking `mxc`. The
+    /// shell broadcasts downloads by URI; events learn their URI with
+    /// the first [`ipc::request_media`] reply.
+    pub fn record_media_update(&mut self, mxc: &str, state: MediaState) {
+        let mut media = self.media.write();
+        for entry in media.values_mut() {
+            if entry.mxc.as_deref() == Some(mxc) {
+                entry.state = Some(state.clone());
+            }
+        }
+    }
+
     /// Wipe session data (sign-out, or a fresh sign-in) so nothing from a
     /// previous session lingers on screen.
     pub fn reset(&mut self) {
@@ -164,5 +193,6 @@ impl AppData {
         self.reply_target.set(None);
         self.edit_target.set(None);
         self.composer_error.set(None);
+        self.media.set(HashMap::new());
     }
 }

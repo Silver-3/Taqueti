@@ -43,6 +43,7 @@ fn main() {
             commands::set_typing,
             commands::render_markdown,
             commands::mark_room_read,
+            commands::request_media,
         ])
         .setup(|app| {
             let paths = taqueti_core::paths::Paths::from_env()?;
@@ -52,7 +53,13 @@ fn main() {
                     .map_err(|err| err.to_string())?,
             );
             let storage = taqueti_core::storage::Storage::init(config, &paths)?;
-            app.manage(commands::ShellState::new(&paths, &storage.config().profile));
+            app.manage(commands::ShellState::new(
+                &paths,
+                &storage.config().profile,
+                storage.media_cache(),
+            ));
+            app.state::<commands::ShellState>()
+                .start_media_forwarder(app.handle());
 
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let file_menu = Submenu::with_items(app, "File", true, &[&quit])?;

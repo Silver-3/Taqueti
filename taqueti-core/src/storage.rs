@@ -45,14 +45,11 @@ impl Storage {
             "app database ready"
         );
 
-        let cache = MediaCache::new(
-            paths.media_cache_dir(&config.profile),
-            config
-                .storage
-                .media_cache_max_size_mib
-                .saturating_mul(1024 * 1024),
-        );
-        let report = cache.trim()?;
+        let storage = Self {
+            config,
+            paths: paths.clone(),
+        };
+        let report = storage.media_cache().trim()?;
         if report.deleted_files > 0 {
             tracing::info!(
                 deleted_files = report.deleted_files,
@@ -61,10 +58,7 @@ impl Storage {
             );
         }
 
-        Ok(Self {
-            config,
-            paths: paths.clone(),
-        })
+        Ok(storage)
     }
 
     pub fn config(&self) -> &Config {
@@ -89,6 +83,18 @@ impl Storage {
 
     pub fn media_cache_dir(&self) -> PathBuf {
         self.paths.media_cache_dir(&self.config.profile)
+    }
+
+    /// A handle to the profile's media cache. [`Storage::init`] has
+    /// already trimmed it to the configured cap.
+    pub fn media_cache(&self) -> MediaCache {
+        MediaCache::new(
+            self.paths.media_cache_dir(&self.config.profile),
+            self.config
+                .storage
+                .media_cache_max_size_mib
+                .saturating_mul(1024 * 1024),
+        )
     }
 
     pub fn sdk_store_dir(&self) -> PathBuf {
