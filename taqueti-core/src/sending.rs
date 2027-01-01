@@ -158,59 +158,55 @@ pub async fn retry_send(
     // Plain text re-renders through the markdown path rather than
     // reuse the stored HTML. Poll echoes re-send their stored poll or
     // vote.
-    let content: AnyMessageLikeEventContent =
-        if let Some((question, answers)) = &failed.poll_start {
-            let poll_answers: Vec<UnstablePollAnswer> = answers
-                .iter()
-                .map(|(id, text)| UnstablePollAnswer::new(id.clone(), text.clone()))
-                .collect();
-            build_poll_start(question, &poll_answers)?.into()
-        } else if let Some((target, ids)) = &failed.poll_vote {
-            UnstablePollResponseEventContent::new(
-                ids.clone(),
-                parse_event_id(target)?,
-            )
-            .into()
-        } else {
-            match (failed.msgtype.as_str(), failed.media.as_ref()) {
-                ("m.sticker", Some(media)) => {
-                    let source = media.source.as_ref().ok_or(SendError::MissingMedia)?;
-                    StickerEventContent::with_source(
-                        failed.body.clone(),
-                        sticker_info(&media.info),
-                        StickerMediaSource::from(source.clone()),
-                    )
-                    .into()
-                }
-                ("m.emote", _) => {
-                    let markdown = MessageContent::from_markdown(&failed.body);
-                    build_message_content(&markdown, true, reply_to)?.into()
-                }
-                (_, Some(media)) => {
-                    let source = media.source.as_ref().ok_or(SendError::MissingMedia)?;
-                    let mimetype = media
-                        .info
-                        .mimetype
-                        .clone()
-                        .unwrap_or_else(|| "application/octet-stream".to_string());
-                    apply_reply(
-                        RoomMessageEventContent::new(media_content(
-                            &failed.msgtype,
-                            &failed.body,
-                            &mimetype,
-                            media.info.size,
-                            source,
-                        )),
-                        reply_to,
-                    )?
-                    .into()
-                }
-                _ => {
-                    let markdown = MessageContent::from_markdown(&failed.body);
-                    build_message_content(&markdown, false, reply_to)?.into()
-                }
+    let content: AnyMessageLikeEventContent = if let Some((question, answers)) = &failed.poll_start
+    {
+        let poll_answers: Vec<UnstablePollAnswer> = answers
+            .iter()
+            .map(|(id, text)| UnstablePollAnswer::new(id.clone(), text.clone()))
+            .collect();
+        build_poll_start(question, &poll_answers)?.into()
+    } else if let Some((target, ids)) = &failed.poll_vote {
+        UnstablePollResponseEventContent::new(ids.clone(), parse_event_id(target)?).into()
+    } else {
+        match (failed.msgtype.as_str(), failed.media.as_ref()) {
+            ("m.sticker", Some(media)) => {
+                let source = media.source.as_ref().ok_or(SendError::MissingMedia)?;
+                StickerEventContent::with_source(
+                    failed.body.clone(),
+                    sticker_info(&media.info),
+                    StickerMediaSource::from(source.clone()),
+                )
+                .into()
             }
-        };
+            ("m.emote", _) => {
+                let markdown = MessageContent::from_markdown(&failed.body);
+                build_message_content(&markdown, true, reply_to)?.into()
+            }
+            (_, Some(media)) => {
+                let source = media.source.as_ref().ok_or(SendError::MissingMedia)?;
+                let mimetype = media
+                    .info
+                    .mimetype
+                    .clone()
+                    .unwrap_or_else(|| "application/octet-stream".to_string());
+                apply_reply(
+                    RoomMessageEventContent::new(media_content(
+                        &failed.msgtype,
+                        &failed.body,
+                        &mimetype,
+                        media.info.size,
+                        source,
+                    )),
+                    reply_to,
+                )?
+                .into()
+            }
+            _ => {
+                let markdown = MessageContent::from_markdown(&failed.body);
+                build_message_content(&markdown, false, reply_to)?.into()
+            }
+        }
+    };
     let txn_id: OwnedTransactionId = failed.txn_id.as_str().into();
 
     window.set_echo_state(&failed.txn_id, EchoState::Sending);
@@ -581,7 +577,15 @@ pub async fn send_poll_vote(
     let txn_str = txn_id.to_string();
 
     let target = parse_event_id(target_event_id)?;
-    insert_vote_echo(window, room, &txn_str, target_event_id, answer_id, answer_text).await;
+    insert_vote_echo(
+        window,
+        room,
+        &txn_str,
+        target_event_id,
+        answer_id,
+        answer_text,
+    )
+    .await;
 
     let content = UnstablePollResponseEventContent::new(vec![answer_id.to_string()], target);
     match room.send(content).with_transaction_id(txn_id).await {
@@ -1572,7 +1576,9 @@ mod tests {
         let (_client, room, mut window) = synced_room(&mock).await;
 
         let sticker = crate::stickers::find("heart").unwrap();
-        let result = send_sticker(&mut window, &room, sticker, None).await.unwrap();
+        let result = send_sticker(&mut window, &room, sticker, None)
+            .await
+            .unwrap();
 
         assert_eq!(result.receipt.event_id, "$st1");
         assert!(result.uploaded_mxc.is_some());
@@ -1595,7 +1601,12 @@ mod tests {
             .expect("echo in snapshot");
         assert_eq!(echo.send_state, Some(SendState::Sent));
         match &echo.content {
-            Some(crate::timeline::DisplayContent::Message { msgtype, body, media, .. }) => {
+            Some(crate::timeline::DisplayContent::Message {
+                msgtype,
+                body,
+                media,
+                ..
+            }) => {
                 assert_eq!(msgtype, "m.sticker");
                 assert_eq!(body, "Heart");
                 assert!(media.is_some());
@@ -1612,7 +1623,9 @@ mod tests {
 
         let sticker = crate::stickers::find("star").unwrap();
         let cached = ruma::OwnedMxcUri::from("mxc://example.org/cached");
-        let result = send_sticker(&mut window, &room, sticker, Some(cached)).await.unwrap();
+        let result = send_sticker(&mut window, &room, sticker, Some(cached))
+            .await
+            .unwrap();
 
         // No upload: the cached URI rides the event, and the shell gets
         // nothing new to cache.
@@ -1637,7 +1650,9 @@ mod tests {
         let (_client, room, mut window) = synced_room(&mock).await;
 
         let sticker = crate::stickers::find("fire").unwrap();
-        send_sticker(&mut window, &room, sticker, None).await.unwrap_err();
+        send_sticker(&mut window, &room, sticker, None)
+            .await
+            .unwrap_err();
         let txn = echo_txn_of(&mock);
 
         // The server recovers: the most recently registered prefix wins.
@@ -1681,7 +1696,10 @@ mod tests {
         assert_eq!(start["kind"], "org.matrix.msc3381.poll.disclosed");
         assert_eq!(start["answers"][0]["id"], "a0");
         assert_eq!(start["answers"][1]["org.matrix.msc1767.text"], "Tacos");
-        assert_eq!(body["org.matrix.msc1767.text"], "Lunch?\n1. Pizza\n2. Tacos");
+        assert_eq!(
+            body["org.matrix.msc1767.text"],
+            "Lunch?\n1. Pizza\n2. Tacos"
+        );
         assert_eq!(receipt.event_id, "$poll1");
 
         let snapshot = window.snapshot(None);
@@ -1698,8 +1716,10 @@ mod tests {
         mock.route_prefix(SEND_PREFIX, 200, r#"{"event_id":"$poll2"}"#);
         let (_client, room, mut window) = synced_room(&mock).await;
 
-        let answers: Vec<&str> = (0..21).map(|index| "answer").collect();
-        let error = send_poll(&mut window, &room, "Lunch?", &answers).await.unwrap_err();
+        let answers: Vec<&str> = vec!["answer"; 21];
+        let error = send_poll(&mut window, &room, "Lunch?", &answers)
+            .await
+            .unwrap_err();
         assert!(matches!(error, SendError::InvalidPoll(_)), "{error:?}");
         assert_eq!(mock.requests_for(SEND_PREFIX).len(), 0);
         // Nothing echoed: the window is untouched.
@@ -1732,15 +1752,14 @@ mod tests {
         assert_eq!(requests.len(), 2);
         assert!(requests[1].path.ends_with(&txn), "{}", requests[1].path);
         assert!(
-            requests[1].path.contains("org.matrix.msc3381.poll.response"),
+            requests[1]
+                .path
+                .contains("org.matrix.msc3381.poll.response"),
             "{}",
             requests[1].path
         );
         let body = json_body(&requests[1]);
-        assert_eq!(
-            body["org.matrix.msc3381.poll.response"]["answers"][0],
-            "a0"
-        );
+        assert_eq!(body["org.matrix.msc3381.poll.response"]["answers"][0], "a0");
         assert_eq!(body["m.relates_to"]["rel_type"], "m.reference");
         assert_eq!(body["m.relates_to"]["event_id"], "$poll1");
         assert_eq!(result.event_id, "$v1");

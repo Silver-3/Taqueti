@@ -935,14 +935,14 @@ pub async fn send_sticker(
         .await;
     // A fresh plaintext upload's mxc goes into the session cache; the
     // failed echo (or the command's error) carries the outcome.
-    if let Ok(result) = &outcome {
-        if let Some(mxc) = &result.uploaded_mxc {
-            state
-                .sticker_cache
-                .lock()
-                .unwrap()
-                .insert(sticker.id.to_string(), mxc.clone());
-        }
+    if let Ok(result) = &outcome
+        && let Some(mxc) = &result.uploaded_mxc
+    {
+        state
+            .sticker_cache
+            .lock()
+            .unwrap()
+            .insert(sticker.id.to_string(), mxc.clone());
     }
     outcome.map(|_| ())
 }
@@ -957,7 +957,10 @@ pub async fn create_poll(
 ) -> Result<(), String> {
     let client = state.client().ok_or("not signed in")?;
     let answers: Vec<&str> = answers.iter().map(String::as_str).collect();
-    state.timelines.send_poll(&app, &client, &question, &answers).await
+    state
+        .timelines
+        .send_poll(&app, &client, &question, &answers)
+        .await
 }
 
 /// Vote on a poll in the selected room with one answer.

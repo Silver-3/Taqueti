@@ -246,7 +246,7 @@ pub fn ComposerView() -> Element {
         sticker_picker_open.set(open);
         sticker_query.set(String::new());
         if open && stickers.peek().is_empty() {
-            let mut stickers = stickers.clone();
+            let mut stickers = stickers;
             wasm_bindgen_futures::spawn_local(async move {
                 match ipc::list_stickers().await {
                     Ok(list) => stickers.set(list),
@@ -333,7 +333,8 @@ pub fn ComposerView() -> Element {
         && poll_option_values
             .iter()
             .filter(|option| !option.trim().is_empty())
-            .count() >= 2;
+            .count()
+            >= 2;
 
     rsx! {
         div { class: "composer",
@@ -409,7 +410,7 @@ pub fn ComposerView() -> Element {
                         placeholder: "Search stickers",
                         value: "{sticker_query_value}",
                         oninput: {
-                            let mut sticker_query = sticker_query.clone();
+                            let mut sticker_query = sticker_query;
                             move |evt: FormEvent| sticker_query.set(evt.data.value())
                         },
                     }
@@ -450,7 +451,7 @@ pub fn ComposerView() -> Element {
                         placeholder: "Question",
                         value: "{poll_question_value}",
                         oninput: {
-                            let mut poll_question = poll_question.clone();
+                            let mut poll_question = poll_question;
                             move |evt: FormEvent| poll_question.set(evt.data.value())
                         },
                     }
@@ -462,7 +463,7 @@ pub fn ComposerView() -> Element {
                                 placeholder: "Option {index + 1}",
                                 value: "{option}",
                                 oninput: {
-                                    let mut poll_options = poll_options.clone();
+                                    let mut poll_options = poll_options;
                                     move |evt: FormEvent| {
                                         let value = evt.data.value();
                                         let mut options = poll_options.write();
@@ -477,7 +478,7 @@ pub fn ComposerView() -> Element {
                                     class: "poll-create-remove",
                                     title: "Remove this option",
                                     onclick: {
-                                        let mut poll_options = poll_options.clone();
+                                        let mut poll_options = poll_options;
                                         move |_| {
                                             poll_options.write().remove(index);
                                         }
@@ -493,7 +494,7 @@ pub fn ComposerView() -> Element {
                                 class: "poll-create-add",
                                 title: "Add another option",
                                 onclick: {
-                                    let mut poll_options = poll_options.clone();
+                                    let mut poll_options = poll_options;
                                     move |_| {
                                         poll_options.write().push(String::new());
                                     }
@@ -505,9 +506,9 @@ pub fn ComposerView() -> Element {
                             class: "primary",
                             disabled: !poll_valid,
                             onclick: {
-                                let mut poll_open = poll_open.clone();
-                                let poll_question = poll_question.clone();
-                                let poll_options = poll_options.clone();
+                                let mut poll_open = poll_open;
+                                let poll_question = poll_question;
+                                let poll_options = poll_options;
                                 let data = data.clone();
                                 move |_| {
                                     let question = poll_question.read().trim().to_string();

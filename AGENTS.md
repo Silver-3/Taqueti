@@ -31,6 +31,7 @@ New reference material goes in `docs/`, not in this file. Add a row here when a 
 - Zero warnings: `cargo build` and `cargo build --release` must stay warning-free.
 - Run `cargo test` before finishing any change and keep it green.
 - Add unit tests for new logic.
+- CI also gates on `cargo fmt --all --check` (plus `taqueti-ui`'s manifest) and `cargo clippy --workspace --all-targets -- -D warnings` (plus `taqueti-ui` on wasm32) — run all four before committing.
 - Live smoke tests: `cargo test -- --ignored --nocapture`.
 
 ## Docs

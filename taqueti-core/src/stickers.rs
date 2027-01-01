@@ -96,11 +96,12 @@ mod tests {
         assert!(!stickers.is_empty());
         for (index, sticker) in stickers.iter().enumerate() {
             assert!(!sticker.data.is_empty(), "{} has no art", sticker.id);
-            assert!(sticker.data.starts_with(b"<?xml") || sticker.data.starts_with(b"<svg"),
-                "{} is not SVG", sticker.id);
-            assert!(stickers[..index]
-                .iter()
-                .all(|other| other.id != sticker.id));
+            assert!(
+                sticker.data.starts_with(b"<?xml") || sticker.data.starts_with(b"<svg"),
+                "{} is not SVG",
+                sticker.id
+            );
+            assert!(stickers[..index].iter().all(|other| other.id != sticker.id));
         }
     }
 

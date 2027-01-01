@@ -22,9 +22,7 @@ use ruma::{
         message::TextContentBlock,
         poll::{
             start::{PollContentBlock, PollKind},
-            unstable_start::{
-                UnstablePollStartContentBlock, UnstablePollStartEventContent,
-            },
+            unstable_start::{UnstablePollStartContentBlock, UnstablePollStartEventContent},
         },
         room::MediaSource,
         room::member::{MembershipState, RoomMemberEventContent},
@@ -276,7 +274,9 @@ pub enum WindowContent {
         labels: Vec<String>,
     },
     /// A poll end: closes the target poll start.
-    PollEnd { target: String },
+    PollEnd {
+        target: String,
+    },
     Unknown {
         event_type: String,
     },
@@ -345,9 +345,7 @@ impl WindowMedia {
 /// like a `?z=14` query.
 fn parse_geo_uri(uri: &str) -> Option<(f64, f64)> {
     let uri = uri.trim();
-    let Some(rest) = uri.strip_prefix("geo:") else {
-        return None;
-    };
+    let rest = uri.strip_prefix("geo:")?;
     let mut coords = rest.split(';').next()?.split(',');
     let latitude = parse_leading_float(coords.next()?)?;
     let longitude = parse_leading_float(coords.next()?)?;
@@ -632,18 +630,33 @@ impl TimelineWindow {
                 body,
                 media,
                 ..
-            } => (body.clone(), msgtype.clone(), media.as_deref().cloned(), None, None),
-            WindowContent::Poll { question, answers, .. } => (
+            } => (
+                body.clone(),
+                msgtype.clone(),
+                media.as_deref().cloned(),
+                None,
+                None,
+            ),
+            WindowContent::Poll {
+                question, answers, ..
+            } => (
                 question.clone(),
                 "m.poll.start".to_string(),
                 None,
                 Some((
                     question.clone(),
-                    answers.iter().map(|a| (a.id.clone(), a.text.clone())).collect(),
+                    answers
+                        .iter()
+                        .map(|a| (a.id.clone(), a.text.clone()))
+                        .collect(),
                 )),
                 None,
             ),
-            WindowContent::PollResponse { target, answers, labels } => (
+            WindowContent::PollResponse {
+                target,
+                answers,
+                labels,
+            } => (
                 format!("Vote: {}", labels.join(", ")),
                 "m.poll.response".to_string(),
                 None,
@@ -858,17 +871,17 @@ fn resolve_event(
 /// the event's own accessor answers for all of them.
 fn transaction_id_of(event: &TimelineEvent) -> Option<String> {
     match &event.kind {
-        matrix_sdk::deserialized_responses::TimelineEventKind::PlainText { event } => {
-            event.deserialize().ok()?.transaction_id().map(|txn| txn.to_string())
-        }
-        matrix_sdk::deserialized_responses::TimelineEventKind::Decrypted(decrypted) => {
-            decrypted
-                .event
-                .deserialize()
-                .ok()?
-                .transaction_id()
-                .map(|txn| txn.to_string())
-        }
+        matrix_sdk::deserialized_responses::TimelineEventKind::PlainText { event } => event
+            .deserialize()
+            .ok()?
+            .transaction_id()
+            .map(|txn| txn.to_string()),
+        matrix_sdk::deserialized_responses::TimelineEventKind::Decrypted(decrypted) => decrypted
+            .event
+            .deserialize()
+            .ok()?
+            .transaction_id()
+            .map(|txn| txn.to_string()),
         matrix_sdk::deserialized_responses::TimelineEventKind::UnableToDecrypt { .. } => None,
     }
 }
@@ -1002,10 +1015,7 @@ fn resolve_sync_timeline(
                         _ => None,
                     };
                     Some(base.window_event(
-                        location_window_content(
-                            &original.content.text,
-                            &original.content.location,
-                        ),
+                        location_window_content(&original.content.text, &original.content.location),
                         relation,
                     ))
                 }
@@ -1028,9 +1038,9 @@ fn resolve_sync_timeline(
                 AnySyncMessageLikeEvent::PollStart(SyncMessageLikeEvent::Redacted(_)) => {
                     Some(base.window_event(WindowContent::Redacted, None))
                 }
-                AnySyncMessageLikeEvent::UnstablePollStart(
-                    SyncMessageLikeEvent::Original(original),
-                ) => match &original.content {
+                AnySyncMessageLikeEvent::UnstablePollStart(SyncMessageLikeEvent::Original(
+                    original,
+                )) => match &original.content {
                     UnstablePollStartEventContent::New(new) => Some(poll_start_window_event(
                         &base,
                         poll_fields_unstable(&new.poll_start),
@@ -1049,9 +1059,9 @@ fn resolve_sync_timeline(
                     // The enum is non-exhaustive for future MSC shapes.
                     _ => None,
                 },
-                AnySyncMessageLikeEvent::UnstablePollStart(
-                    SyncMessageLikeEvent::Redacted(_),
-                ) => Some(base.window_event(WindowContent::Redacted, None)),
+                AnySyncMessageLikeEvent::UnstablePollStart(SyncMessageLikeEvent::Redacted(_)) => {
+                    Some(base.window_event(WindowContent::Redacted, None))
+                }
                 AnySyncMessageLikeEvent::PollResponse(SyncMessageLikeEvent::Original(original)) => {
                     Some(base.window_event(
                         WindowContent::PollResponse {
@@ -1065,9 +1075,9 @@ fn resolve_sync_timeline(
                 AnySyncMessageLikeEvent::PollResponse(SyncMessageLikeEvent::Redacted(_)) => {
                     Some(base.window_event(WindowContent::Redacted, None))
                 }
-                AnySyncMessageLikeEvent::UnstablePollResponse(
-                    SyncMessageLikeEvent::Original(original),
-                ) => Some(base.window_event(
+                AnySyncMessageLikeEvent::UnstablePollResponse(SyncMessageLikeEvent::Original(
+                    original,
+                )) => Some(base.window_event(
                     WindowContent::PollResponse {
                         target: original.content.relates_to.event_id.to_string(),
                         answers: original.content.poll_response.answers.clone(),
@@ -1075,9 +1085,9 @@ fn resolve_sync_timeline(
                     },
                     None,
                 )),
-                AnySyncMessageLikeEvent::UnstablePollResponse(
-                    SyncMessageLikeEvent::Redacted(_),
-                ) => Some(base.window_event(WindowContent::Redacted, None)),
+                AnySyncMessageLikeEvent::UnstablePollResponse(SyncMessageLikeEvent::Redacted(
+                    _,
+                )) => Some(base.window_event(WindowContent::Redacted, None)),
                 AnySyncMessageLikeEvent::PollEnd(SyncMessageLikeEvent::Original(original)) => {
                     Some(base.window_event(
                         WindowContent::PollEnd {
@@ -1089,9 +1099,9 @@ fn resolve_sync_timeline(
                 AnySyncMessageLikeEvent::PollEnd(SyncMessageLikeEvent::Redacted(_)) => {
                     Some(base.window_event(WindowContent::Redacted, None))
                 }
-                AnySyncMessageLikeEvent::UnstablePollEnd(
-                    SyncMessageLikeEvent::Original(original),
-                ) => Some(base.window_event(
+                AnySyncMessageLikeEvent::UnstablePollEnd(SyncMessageLikeEvent::Original(
+                    original,
+                )) => Some(base.window_event(
                     WindowContent::PollEnd {
                         target: original.content.relates_to.event_id.to_string(),
                     },
@@ -1198,10 +1208,7 @@ fn resolve_plain_timeline(
                         _ => None,
                     };
                     Some(base.window_event(
-                        location_window_content(
-                            &original.content.text,
-                            &original.content.location,
-                        ),
+                        location_window_content(&original.content.text, &original.content.location),
                         relation,
                     ))
                 }
@@ -1514,7 +1521,11 @@ fn sticker_window_event(base: &EventBase, content: &StickerEventContent) -> Wind
 /// before the poll closes, and the selection cap.
 fn poll_fields_stable(poll: &PollContentBlock) -> (String, Vec<PollAnswer>, bool, u64) {
     (
-        poll.question.text.find_plain().unwrap_or_default().to_string(),
+        poll.question
+            .text
+            .find_plain()
+            .unwrap_or_default()
+            .to_string(),
         poll.answers
             .iter()
             .map(|answer| PollAnswer {
@@ -1695,7 +1706,9 @@ fn build_snapshot(
     let mut votes: Vec<Vec<(String, u64, Vec<String>)>> = vec![Vec::new(); window.len()];
     for (index, event) in window.iter().enumerate() {
         match &event.content {
-            WindowContent::PollResponse { target, answers, .. } => {
+            WindowContent::PollResponse {
+                target, answers, ..
+            } => {
                 let failed = matches!(event.echo, Some(EchoState::Failed { .. }));
                 if !failed && let Some(&target_index) = by_id.get(target.as_str()) {
                     votes[target_index].push((event.sender.clone(), event.ts, answers.clone()));
@@ -1704,7 +1717,8 @@ fn build_snapshot(
             }
             WindowContent::PollEnd { target } => {
                 if let Some(&target_index) = by_id.get(target.as_str()) {
-                    ended[target_index] = Some(ended[target_index].unwrap_or(event.ts).min(event.ts));
+                    ended[target_index] =
+                        Some(ended[target_index].unwrap_or(event.ts).min(event.ts));
                 }
                 hidden[index] = true; // ends never render alone
             }
@@ -1828,7 +1842,9 @@ fn build_snapshot(
                     results,
                 }
             }
-            WindowContent::PollResponse { labels, answers, .. } => DisplayContent::Message {
+            WindowContent::PollResponse {
+                labels, answers, ..
+            } => DisplayContent::Message {
                 msgtype: "m.poll.response".to_string(),
                 body: format!(
                     "Vote: {}",
@@ -2532,8 +2548,7 @@ mod tests {
     fn snapshot_carries_room_and_read_marker() {
         let noon = day_noon_ms(0);
         let window = vec![message_event("$1", "bob", noon, "hi")];
-        let snapshot =
-            build_snapshot("!general:example.org", &window, false, Some("$1"), None);
+        let snapshot = build_snapshot("!general:example.org", &window, false, Some("$1"), None);
         assert_eq!(snapshot.room_id, "!general:example.org");
         assert_eq!(snapshot.read_marker_event_id.as_deref(), Some("$1"));
     }
@@ -2780,11 +2795,20 @@ mod tests {
     fn geo_uris_parse_the_way_element_parses_them() {
         assert_eq!(parse_geo_uri("geo:52.52,13.405"), Some((52.52, 13.405)));
         // Trailing query junk: parseFloat stops at the first invalid run.
-        assert_eq!(parse_geo_uri("geo:52.52,13.405?z=14"), Some((52.52, 13.405)));
+        assert_eq!(
+            parse_geo_uri("geo:52.52,13.405?z=14"),
+            Some((52.52, 13.405))
+        );
         // The `;u=` uncertainty parameter and surrounding space are ignored.
-        assert_eq!(parse_geo_uri("  geo:52.52,13.405;u=30  "), Some((52.52, 13.405)));
+        assert_eq!(
+            parse_geo_uri("  geo:52.52,13.405;u=30  "),
+            Some((52.52, 13.405))
+        );
         // Negative coordinates parse.
-        assert_eq!(parse_geo_uri("geo:-3.7038,37.4885"), Some((-3.7038, 37.4885)));
+        assert_eq!(
+            parse_geo_uri("geo:-3.7038,37.4885"),
+            Some((-3.7038, 37.4885))
+        );
         // Altitude rides along as a third coordinate and is ignored.
         assert_eq!(parse_geo_uri("geo:52.52,13.405,30"), Some((52.52, 13.405)));
         // No geo: scheme, no coordinates, or unparseable numbers: none.
@@ -2817,10 +2841,8 @@ mod tests {
         let media = media.expect("location media");
         assert_eq!(media.geo_uri.as_deref(), Some("geo:52.52,13.405"));
         // Without text, the URI itself stands as the body fallback.
-        let WindowContent::Message { body, .. } = location_window_content(
-            &Default::default(),
-            &content.location,
-        )
+        let WindowContent::Message { body, .. } =
+            location_window_content(&Default::default(), &content.location)
         else {
             panic!("expected a message");
         };
@@ -2887,7 +2909,7 @@ mod tests {
         };
         let (question, answers, disclosed, max_selections) = poll_fields_unstable(&new.poll_start);
         assert_eq!(question, "Lunch?");
-        assert_eq!(disclosed, true);
+        assert!(disclosed);
         assert_eq!(max_selections, 1);
         assert_eq!(answers[0].id, "a0");
         assert_eq!(answers[1].text, "Tacos");
@@ -2908,7 +2930,7 @@ mod tests {
         .unwrap();
         let (question, answers, disclosed, max_selections) = poll_fields_stable(&stable.poll);
         assert_eq!(question, "Lunch?");
-        assert_eq!(disclosed, false);
+        assert!(!disclosed);
         assert_eq!(max_selections, 1);
         assert_eq!(answers[0].id, "a0");
         assert_eq!(answers[1].text, "Tacos");
@@ -2947,7 +2969,10 @@ mod tests {
         WindowEvent {
             event_id: event_id.to_string(),
             sender: sender.to_string(),
-            sender_name: sender.rsplit_once(':').map_or(sender, |(name, _)| name).to_string(),
+            sender_name: sender
+                .rsplit_once(':')
+                .map_or(sender, |(name, _)| name)
+                .to_string(),
             sender_avatar_url: None,
             ts,
             content: WindowContent::PollResponse {
@@ -3055,7 +3080,10 @@ mod tests {
             })
         );
         let failed_echo = model.failed_echo("txn:abc123").expect("failed vote echo");
-        assert_eq!(failed_echo.poll_vote, Some(("$poll".to_string(), vec!["a1".to_string()])));
+        assert_eq!(
+            failed_echo.poll_vote,
+            Some(("$poll".to_string(), vec!["a1".to_string()]))
+        );
         assert_eq!(failed_echo.msgtype, "m.poll.response");
     }
 
