@@ -75,7 +75,7 @@ pub struct ShellState {
     threads: ThreadHub,
     media: MediaQueue,
     /// Each bundled sticker's uploaded mxc, so a sticker uploads once
-    /// per session; plaintext URIs only.
+    /// per session — in any room, since sticker uploads stay plaintext.
     sticker_cache: Mutex<HashMap<String, ruma::OwnedMxcUri>>,
     /// Live SAS verification flows; the sink forwards each summary to the
     /// UI as a `verification-update` event.

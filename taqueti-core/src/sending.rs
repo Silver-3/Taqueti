@@ -42,7 +42,7 @@ use ruma::{
 use tokio::sync::mpsc;
 
 use crate::markdown::MessageContent;
-use crate::stickers::Sticker;
+use crate::stickers::{Sticker, dimensions};
 use crate::timeline::{
     EchoState, FailedEcho, MediaInfo, PollAnswer, ThreadWindow, TimelineWindow, WindowContent,
     WindowEvent, WindowMedia, WindowRelation, echo_id, now_millis,
@@ -542,9 +542,12 @@ pub struct StickerReceipt {
 /// Send a bundled sticker: upload it unless the shell already holds its
 /// mxc, echo it into the window, and send under a transaction ID.
 ///
-/// The room's encryption state picks the upload path, as media sends
-/// do; encrypted copies upload per send, so the cache holds plaintext
-/// URIs only.
+/// The upload stays plaintext in every room. Element's sticker path
+/// never media-encrypts, and element's encrypted-media gate demotes an
+/// encrypted SVG without a thumbnail to a file tile — plaintext is
+/// both the parity choice and the one that renders. The shell's cache
+/// holds the uploaded URI, so a sticker uploads once per session in
+/// any room.
 pub async fn send_sticker(
     window: &mut TimelineWindow,
     room: &Room,
@@ -556,10 +559,6 @@ pub async fn send_sticker(
 
     let (source, uploaded_mxc) = if let Some(url) = cached_mxc {
         (StickerMediaSource::Plain(url), None)
-    } else if room.latest_encryption_state().await?.is_encrypted() {
-        let mut cursor = std::io::Cursor::new(sticker.data);
-        let encrypted = client.upload_encrypted_file(&mut cursor).await?;
-        (StickerMediaSource::Encrypted(Box::new(encrypted)), None)
     } else {
         let response = client
             .media()
@@ -577,9 +576,12 @@ pub async fn send_sticker(
     insert_sticker_echo(window, room, &txn_str, sticker, &source).await;
 
     let mimetype = mimetype.essence_str().to_string();
+    let (width, height) = dimensions(sticker.data).unwrap_or((0, 0));
     let info = assign!(ImageInfo::new(), {
         mimetype: Some(mimetype),
         size: Some(UInt::new_wrapping(sticker.data.len() as u64)),
+        width: (width > 0).then(|| UInt::new_wrapping(width)),
+        height: (height > 0).then(|| UInt::new_wrapping(height)),
     });
     let content = StickerEventContent::with_source(sticker.name.to_string(), info, source);
 
@@ -617,6 +619,7 @@ async fn insert_sticker_echo(
 ) {
     let (sender, sender_name, sender_avatar_url) = echo_sender(room).await;
     let mimetype = mime_guess::from_path(sticker.filename).first_or_octet_stream();
+    let (width, height) = dimensions(sticker.data).unwrap_or((0, 0));
     window.append_live(
         WindowEvent {
             event_id: echo_id(txn_str),
@@ -635,6 +638,8 @@ async fn insert_sticker_echo(
                     info: MediaInfo {
                         mimetype: Some(mimetype.essence_str().to_string()),
                         size: Some(sticker.data.len() as u64),
+                        width: (width > 0).then_some(width),
+                        height: (height > 0).then_some(height),
                         ..MediaInfo::default()
                     },
                     geo_uri: None,
@@ -1911,9 +1916,13 @@ mod tests {
         assert_eq!(body["body"], "Heart");
         assert_eq!(body["url"], "mxc://example.org/sticker1");
         assert_eq!(body["info"]["mimetype"], "image/svg+xml");
+        // The art's size rides the info, so clients size the sticker
+        // without fetching it.
+        assert_eq!(body["info"]["w"], serde_json::json!(128));
+        assert_eq!(body["info"]["h"], serde_json::json!(128));
 
         // The echo carries the sticker's source under the sticker
-        // msgtype, now Sent.
+        // msgtype, now Sent, dimensions included.
         let snapshot = window.snapshot(None);
         let echo = snapshot
             .events
@@ -1930,7 +1939,8 @@ mod tests {
             }) => {
                 assert_eq!(msgtype, "m.sticker");
                 assert_eq!(body, "Heart");
-                assert!(media.is_some());
+                let media = media.as_ref().expect("the echo carries media");
+                assert_eq!((media.width, media.height), (Some(128), Some(128)));
             }
             other => panic!("expected a sticker message, got {other:?}"),
         }

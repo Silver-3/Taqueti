@@ -86,6 +86,56 @@ pub fn find(id: &str) -> Option<&'static Sticker> {
     bundled().iter().find(|sticker| sticker.id == id)
 }
 
+/// The art's intrinsic size, for the event's `info.w`/`info.h`: clients
+/// size a sticker from them without fetching the file — element uses
+/// them in the hover tooltip, and its encrypted-media gate trusts them
+/// over a probe. Read from the `<svg>` tag's `width`/`height`
+/// attributes, falling back to its `viewBox` box.
+pub fn dimensions(data: &[u8]) -> Option<(u64, u64)> {
+    let text = std::str::from_utf8(data).ok()?;
+    let start = text.find("<svg")?;
+    let end = start + text[start..].find('>')?;
+    let tag = &text[start..=end];
+    if let (Some(width), Some(height)) = (tag_attribute(tag, "width"), tag_attribute(tag, "height"))
+    {
+        return Some((width as u64, height as u64));
+    }
+    let view_box = tag_value(tag, "viewBox")?;
+    let mut numbers = view_box.split_whitespace();
+    let width: f64 = numbers.nth(2)?.parse().ok()?;
+    let height: f64 = numbers.next()?.parse().ok()?;
+    Some((width as u64, height as u64))
+}
+
+/// A numeric attribute's value from an SVG tag.
+fn tag_attribute(tag: &str, name: &str) -> Option<f64> {
+    tag_value(tag, name)?.trim().parse().ok()
+}
+
+/// A quoted attribute's value from an SVG tag, ignoring longer names
+/// that end in it (`stroke-width` when asking for `width`).
+fn tag_value<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let bytes = tag.as_bytes();
+    let mut from = 0;
+    while let Some(relative) = tag[from..].find(name) {
+        let start = from + relative;
+        let boundary = start == 0 || bytes[start - 1].is_ascii_whitespace();
+        let rest = &tag[start + name.len()..];
+        let value = rest
+            .strip_prefix("=\"")
+            .map(|value| value.split('"').next().unwrap_or(value))
+            .or_else(|| {
+                rest.strip_prefix("='")
+                    .map(|value| value.split('\'').next().unwrap_or(value))
+            });
+        if boundary && let Some(value) = value {
+            return Some(value);
+        }
+        from = start + 1;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,5 +159,29 @@ mod tests {
     fn find_looks_up_by_id() {
         assert!(find("heart").is_some());
         assert!(find("nope").is_none());
+    }
+
+    #[test]
+    fn dimensions_come_from_the_svg_tag() {
+        assert_eq!(
+            dimensions(b"<svg viewBox=\"0 0 64 32\" width=\"64\" height=\"32\">"),
+            Some((64, 32))
+        );
+        // viewBox-only art falls back to its box.
+        assert_eq!(dimensions(b"<svg viewBox=\"0 0 96 96\">"), Some((96, 96)));
+        // A longer attribute name ending in the queried one is ignored.
+        assert_eq!(
+            dimensions(b"<svg stroke-width=\"9\" width=\"10\" height=\"20\">"),
+            Some((10, 20))
+        );
+        assert_eq!(dimensions(b"not svg"), None);
+    }
+
+    #[test]
+    fn every_bundled_sticker_has_dimensions() {
+        for sticker in bundled() {
+            let (width, height) = dimensions(sticker.data).expect("bundled art declares its size");
+            assert!(width > 0 && height > 0, "{} has no size", sticker.id);
+        }
     }
 }
