@@ -460,10 +460,22 @@ async fn build_sliding_sync(
 ) -> Result<SlidingSync, AttemptFailure> {
     let version = version.cloned().unwrap_or(Version::Unstable);
     // Account data carries `m.tag` (favourite/low-priority) and `m.direct`
-    // (DM markers) into the store; the crypto extensions join in Phase 7.
+    // (DM markers) into the store. The e2ee and to-device extensions are what
+    // make encryption work over sliding sync: without them the SDK never
+    // flushes outgoing olm requests (key queries, to-device sends) and Megolm
+    // room keys / device-list updates never arrive, so encrypted rooms stay
+    // undecryptable. Only these two join — typing/receipts/sticky stay off.
     let account_data = assign!(
         ruma::api::client::sync::sync_events::msc4186::request::AccountData::default(),
         { enabled: Some(true) }
+    );
+    let e2ee = assign!(
+        ruma::api::client::sync::sync_events::msc4186::request::E2EE::default(),
+        { enabled: true }
+    );
+    let to_device = assign!(
+        ruma::api::client::sync::sync_events::msc4186::request::ToDevice::default(),
+        { enabled: true }
     );
     client
         .sliding_sync(SLIDING_SYNC_ID)
@@ -471,6 +483,8 @@ async fn build_sliding_sync(
         .version(version)
         .add_list(rooms_list(user_id))
         .with_account_data_extension(account_data)
+        .with_e2ee_extension(e2ee)
+        .with_to_device_extension(to_device)
         .build()
         .await
         .map_err(AttemptFailure::plain)
@@ -615,6 +629,38 @@ mod tests {
             "{}",
             requests[0].body
         );
+
+        service.stop();
+    }
+
+    #[tokio::test]
+    async fn sliding_sync_request_enables_the_crypto_extensions() {
+        let mock = MockHomeserver::start();
+        mock.route("/_matrix/client/versions", 200, MSC4186_UNSTABLE);
+        mock.route(SLIDING_SYNC_PATH, 200, r#"{"pos":"s0"}"#);
+        let client = signed_in_client(&mock.base_url()).await;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let service = SyncService::new();
+        service.start(client, tx).unwrap();
+
+        assert!(matches!(
+            next_event(&mut rx).await,
+            SyncEvent::Started {
+                mode: SyncMode::SlidingSync
+            }
+        ));
+        assert!(matches!(next_event(&mut rx).await, SyncEvent::Updated));
+
+        let requests = mock.requests_for(SLIDING_SYNC_PATH);
+        assert!(!requests.is_empty());
+        // The e2ee and to-device extensions must ride on the request: without
+        // them the SDK never flushes outgoing olm requests and room keys /
+        // device lists never arrive, leaving encrypted rooms undecryptable.
+        let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+        let extensions = &body["extensions"];
+        assert_eq!(extensions["e2ee"]["enabled"], serde_json::json!(true));
+        assert_eq!(extensions["to_device"]["enabled"], serde_json::json!(true));
 
         service.stop();
     }

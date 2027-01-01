@@ -157,3 +157,26 @@ run should walk:
   the prefix turns the edit into plain text.
 - Cache cap: set `storage.media_cache_max_size_mib` low, restart, and
   confirm the oldest files are evicted (startup trim).
+
+## Phase 7 — end-to-end encryption (pending run)
+
+Not yet smoke-tested against a real homeserver. Sliding sync now enables the
+`e2ee` and `to_device` extensions (`taqueti-core/src/sync.rs`) — the transport
+fix for the Phase 4 undecryptable-room noise. They flush the SDK's outgoing olm
+requests (key queries, to-device sends) and deliver Megolm room keys and
+device-list updates. The next `cargo tauri dev` run should walk:
+
+- Sliding-sync negotiation and the room list still work; the extensions are
+  additive, so unencrypted rooms must be unaffected.
+- The crypto store is created and used (`matrix-sdk-crypto.sqlite3`); device
+  keys and one-time keys upload without `/keys/*` 404s in the log.
+- An encrypted room whose room key has been shared (by a sender's device or by
+  key backup) decrypts and renders; the `Can't find the room key` noise should
+  shrink for those rooms.
+
+Expected-but-alarming: on a fresh account with no key backup, messages sent
+*before* this account received the room key stay undecryptable — that is what
+the upcoming cross-signing and key-backup commits address, not a regression.
+The rest of Phase 7 (cross-signing, self-verification, key backup, identity
+badges) is not implemented yet; this run only verifies the transport fix.
+
