@@ -12,7 +12,32 @@ fn app_version() -> String {
     format!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
 }
 
+/// The DMA-BUF workaround applies only when the NVIDIA proprietary driver
+/// is present and the user has not set the variable themselves — a
+/// user-exported value always wins.
+fn needs_dmabuf_workaround(nvidia_driver: bool, user_set: bool) -> bool {
+    nvidia_driver && !user_set
+}
+
+/// WebKitGTK's DMA-BUF renderer cannot allocate GBM buffers against the
+/// NVIDIA proprietary driver: the webview paints nothing — a blank window
+/// with "Failed to create GBM buffer ... Invalid argument" in the log.
+/// Neither WebKit nor Tauri auto-disables it (webkit#262607, tauri#13493),
+/// so affected apps set the escape hatch themselves before GTK starts.
+/// `WEBKIT_DMABUF_RENDERER_FORCE_SHM=1` is the milder knob — GPU
+/// acceleration kept — when the blank-window fix is not what matters.
+fn apply_dmabuf_workaround() {
+    let nvidia = std::path::Path::new("/proc/driver/nvidia/version").exists()
+        || std::path::Path::new("/sys/module/nvidia").exists();
+    let user_set = std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_some();
+    if needs_dmabuf_workaround(nvidia, user_set) {
+        // SAFETY: main() has spawned no threads and GTK is not initialized.
+        unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") };
+    }
+}
+
 fn main() {
+    apply_dmabuf_workaround();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -138,4 +163,17 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dmabuf_workaround_applies_only_on_nvidia_without_user_override() {
+        assert!(needs_dmabuf_workaround(true, false));
+        assert!(!needs_dmabuf_workaround(true, true));
+        assert!(!needs_dmabuf_workaround(false, false));
+        assert!(!needs_dmabuf_workaround(false, true));
+    }
 }
