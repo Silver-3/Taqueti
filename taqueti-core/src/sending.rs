@@ -503,6 +503,7 @@ async fn insert_sticker_echo(
             },
             relation: None,
             echo: Some(EchoState::Sending),
+            shield: None,
         },
         None,
     );
@@ -663,6 +664,7 @@ async fn insert_poll_echo(
             },
             relation: None,
             echo: Some(EchoState::Sending),
+            shield: None,
         },
         None,
     );
@@ -693,6 +695,7 @@ async fn insert_vote_echo(
             },
             relation: None,
             echo: Some(EchoState::Sending),
+            shield: None,
         },
         None,
     );
@@ -820,6 +823,7 @@ async fn insert_media_echo(
             },
             relation,
             echo: Some(EchoState::Sending),
+            shield: None,
         },
         None,
     );
@@ -859,6 +863,7 @@ async fn insert_echo(
             },
             relation,
             echo: Some(EchoState::Sending),
+            shield: None,
         },
         None,
     );

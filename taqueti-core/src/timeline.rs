@@ -12,7 +12,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{Local, NaiveDate, TimeZone};
-use matrix_sdk::{Client, Room, deserialized_responses::TimelineEvent};
+use matrix_sdk::{
+    Client, Room,
+    deserialized_responses::{ShieldState, ShieldStateCode, TimelineEvent, VerificationState},
+};
 use ruma::{
     OwnedMxcUri, OwnedUserId, RoomId, UInt,
     events::{
@@ -82,6 +85,9 @@ pub struct DisplayEvent {
     pub date_separator: Option<String>,
     /// Show the sender header (avatar + name) on this event.
     pub show_sender: bool,
+    /// The authenticity shield for an encrypted delivery, when the
+    /// sender device's verification state flags a problem.
+    pub shield: Option<ShieldBadge>,
 }
 
 /// What kind of thing an event is, which decides how the UI renders it.
@@ -138,6 +144,8 @@ pub enum DisplayContent {
         /// "Event source" view, when the event carries one.
         raw_json: Option<String>,
     },
+    /// An encrypted event this device could not decrypt.
+    UnableToDecrypt,
 }
 
 /// A message's media attachment as the UI sees it: what to render and
@@ -241,6 +249,39 @@ pub enum SendState {
     Failed { error: String },
 }
 
+/// The authenticity badge element draws on an encrypted message: the
+/// SDK's shield state, flattened for the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShieldBadge {
+    /// Which problem the shield flags.
+    pub code: ShieldCode,
+    /// Red when the message's authenticity is in doubt, grey when it is
+    /// merely unproven.
+    pub tone: ShieldTone,
+    /// The human-readable reason — the tooltip text.
+    pub message: String,
+}
+
+/// How loudly a [`ShieldBadge`] warns: element's two shield colours.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShieldTone {
+    Red,
+    Grey,
+}
+
+/// Which authenticity problem a [`ShieldBadge`] flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShieldCode {
+    AuthenticityNotGuaranteed,
+    UnknownDevice,
+    UnsignedDevice,
+    UnverifiedIdentity,
+    VerificationViolation,
+    MismatchedSender,
+}
+
 // -- Window model (shell-side state) --------------------------------------
 
 /// What a [`TimelineWindow`] holds between fetches: the merged, resolved
@@ -272,6 +313,9 @@ pub struct WindowEvent {
     pub relation: Option<WindowRelation>,
     /// Local-echo state; `None` for server events.
     pub echo: Option<EchoState>,
+    /// The authenticity shield for an encrypted delivery, when the
+    /// sender device's verification state flags a problem.
+    pub shield: Option<ShieldBadge>,
 }
 
 /// Resolved content of a window event.
@@ -320,6 +364,11 @@ pub enum WindowContent {
     },
     /// The event's content was redacted; element-web hides such events.
     Redacted,
+    /// An encrypted event this device could not decrypt. The sender is
+    /// visible even when the content is not — encryption hides content,
+    /// not the sender — so the row keeps the sender's name and carries
+    /// element's failure copy.
+    UnableToDecrypt,
 }
 
 /// A message's media attachment: the file sources the shell downloads
@@ -905,8 +954,11 @@ fn unique_senders(chunk: &[TimelineEvent]) -> Vec<String> {
                     .ok()
                     .map(|event| event.sender().to_string())
             }
-            // Unable-to-decrypt events carry no readable sender.
-            matrix_sdk::deserialized_responses::TimelineEventKind::UnableToDecrypt { .. } => None,
+            // The encrypted event's sender is readable even when its
+            // content is not.
+            matrix_sdk::deserialized_responses::TimelineEventKind::UnableToDecrypt { .. } => {
+                event.sender().map(|user| user.to_string())
+            }
         };
         if let Some(sender) = sender
             && !senders.contains(&sender)
@@ -950,19 +1002,32 @@ fn resolve_event(
     names: &HashMap<String, (String, Option<String>)>,
 ) -> Option<WindowEvent> {
     let ts = event.timestamp.map_or(0, |ts| u64::from(ts.get()));
+    let mut shield = None;
     let mut resolved = match &event.kind {
         matrix_sdk::deserialized_responses::TimelineEventKind::PlainText { event } => {
             let timeline = event.deserialize().ok()?;
             resolve_sync_timeline(&timeline, names, ts)
         }
         matrix_sdk::deserialized_responses::TimelineEventKind::Decrypted(decrypted) => {
+            shield = shield_badge_of(&decrypted.encryption_info.verification_state);
             let timeline = decrypted.event.deserialize().ok()?;
             resolve_plain_timeline(&timeline, names)
         }
-        // Until Phase 7, encrypted rooms deliver undecryptable events;
-        // they stay out of the timeline rather than show as noise.
-        matrix_sdk::deserialized_responses::TimelineEventKind::UnableToDecrypt { .. } => None,
+        // An encrypted event this device could not decrypt: element keeps
+        // the sender's row and shows the failure's copy. The sender is
+        // readable even when the content is not.
+        matrix_sdk::deserialized_responses::TimelineEventKind::UnableToDecrypt { .. } => {
+            let sender = event
+                .sender()
+                .map_or_else(String::new, |user| user.to_string());
+            let event_id = event
+                .event_id()
+                .map_or_else(String::new, |id| id.to_string());
+            let base = base_for(&event_id, &sender, ts, names);
+            Some(base.window_event(WindowContent::UnableToDecrypt, None))
+        }
     }?;
+    resolved.shield = shield;
     // Link-preview bundles ride in content keys ruma drops, so they
     // parse from the raw JSON and attach to the text message.
     if let WindowContent::Message {
@@ -983,6 +1048,44 @@ fn resolve_event(
         *raw_json = pretty_event_json(event.raw().json().get());
     }
     Some(resolved)
+}
+
+/// The badge for a decrypted event's verification state, decorated the
+/// way element does: the SDK's lax ruleset. Most of the SDK's messages
+/// already match element's tooltip copy; the verification violation and
+/// the mismatched sender are named element's way instead.
+fn shield_badge_of(state: &VerificationState) -> Option<ShieldBadge> {
+    let (code, tone, message) = match state.to_shield_state_lax() {
+        ShieldState::None => return None,
+        ShieldState::Red { code, message } => (code, ShieldTone::Red, message),
+        ShieldState::Grey { code, message } => (code, ShieldTone::Grey, message),
+    };
+    let message = match code {
+        ShieldStateCode::VerificationViolation => {
+            "Sender's verified digital identity was reset".to_string()
+        }
+        ShieldStateCode::MismatchedSender => {
+            "The sender of the event does not match the owner of the device that sent it."
+                .to_string()
+        }
+        _ => message.to_string(),
+    };
+    Some(ShieldBadge {
+        code: shield_code_of(code),
+        tone,
+        message,
+    })
+}
+
+fn shield_code_of(code: ShieldStateCode) -> ShieldCode {
+    match code {
+        ShieldStateCode::AuthenticityNotGuaranteed => ShieldCode::AuthenticityNotGuaranteed,
+        ShieldStateCode::UnknownDevice => ShieldCode::UnknownDevice,
+        ShieldStateCode::UnsignedDevice => ShieldCode::UnsignedDevice,
+        ShieldStateCode::UnverifiedIdentity => ShieldCode::UnverifiedIdentity,
+        ShieldStateCode::VerificationViolation => ShieldCode::VerificationViolation,
+        ShieldStateCode::MismatchedSender => ShieldCode::MismatchedSender,
+    }
 }
 
 /// The transaction ID a message event carries in `unsigned` — the one
@@ -1031,6 +1134,7 @@ impl EventBase {
             content,
             relation,
             echo: None,
+            shield: None,
         }
     }
 }
@@ -2131,7 +2235,9 @@ fn build_snapshot(
         let category = match &content {
             WindowContent::Message { .. }
             | WindowContent::Poll { .. }
-            | WindowContent::PollResponse { .. } => EventCategory::Message,
+            | WindowContent::PollResponse { .. }
+            // Element renders undecryptable events as chat rows too.
+            | WindowContent::UnableToDecrypt => EventCategory::Message,
             WindowContent::System { .. } => EventCategory::System,
             WindowContent::Unknown { .. }
             | WindowContent::PollEnd { .. }
@@ -2236,6 +2342,7 @@ fn build_snapshot(
             send_state: event.echo.as_ref().map(SendState::from),
             date_separator,
             show_sender,
+            shield: event.shield.clone(),
         });
 
         previous = Some((category, event.sender.clone(), date));
@@ -2288,6 +2395,7 @@ fn display_content(content: &WindowContent) -> DisplayContent {
             event_type: "redacted".to_string(),
             raw_json: None,
         },
+        WindowContent::UnableToDecrypt => DisplayContent::UnableToDecrypt,
     }
 }
 
@@ -2423,8 +2531,16 @@ mod tests {
     use super::*;
     use crate::mock_hs::{MockHomeserver, signed_in_client};
     use chrono::Days;
-    use matrix_sdk::config::SyncSettings;
-    use ruma::events::room::message::ImageMessageEventContent;
+    use matrix_sdk::{
+        config::SyncSettings,
+        deserialized_responses::{
+            AlgorithmInfo, DecryptedRoomEvent, DeviceLinkProblem, EncryptionInfo,
+            UnableToDecryptInfo, UnableToDecryptReason, VerificationLevel,
+        },
+    };
+    use ruma::{events::room::message::ImageMessageEventContent, serde::Raw};
+    use serde_json::json;
+    use std::sync::Arc;
 
     const SYNC_PATH: &str = "/_matrix/client/v3/sync";
     const MESSAGES_PATH: &str = "/_matrix/client/v3/rooms/!general:example.org/messages";
@@ -2472,6 +2588,7 @@ mod tests {
             },
             relation: None,
             echo: None,
+            shield: None,
         }
     }
 
@@ -2495,7 +2612,182 @@ mod tests {
             },
             relation: Some(relation),
             echo: None,
+            shield: None,
         }
+    }
+
+    /// An encrypted event this device could not decrypt still renders: the
+    /// sender's row carries the failure, and the sender is readable even
+    /// when the content is not.
+    #[test]
+    fn undecryptable_events_keep_their_sender_row() {
+        let raw = Raw::from_json_string(
+            json!({
+                "type": "m.room.encrypted",
+                "content": {"algorithm": "m.megolm.v1.aes-sha2",
+                             "sender_key": "curvekey", "device_id": "DEVB",
+                             "session_id": "SESS1", "ciphertext": "AQAAA"},
+                "event_id": "$utd1",
+                "sender": "@bob:example.org",
+                "origin_server_ts": 1_700_000_000_000u64,
+            })
+            .to_string(),
+        )
+        .expect("valid event json");
+        let utd_info = UnableToDecryptInfo {
+            session_id: Some("SESS1".to_string()),
+            reason: UnableToDecryptReason::MissingMegolmSession {
+                withheld_code: None,
+            },
+        };
+        let timeline = TimelineEvent::from_utd(raw, utd_info);
+
+        // The shell's names map carries member display names, so the row
+        // shows the name rather than the bare localpart.
+        let mut names = HashMap::new();
+        names.insert("@bob:example.org".to_string(), ("Bob".to_string(), None));
+        let resolved = resolve_event(&timeline, &names).expect("UTD resolves");
+        assert!(matches!(resolved.content, WindowContent::UnableToDecrypt));
+        assert_eq!(resolved.event_id, "$utd1");
+        assert_eq!(resolved.sender, "@bob:example.org");
+        assert_eq!(resolved.sender_name, "Bob");
+        assert_eq!(resolved.shield, None);
+    }
+
+    /// A decrypted event carries the sender device's verification state as
+    /// element's shield badge.
+    #[test]
+    fn decrypted_events_decorate_with_the_verification_shield() {
+        let json = json!({
+            "type": "m.room.message",
+            "room_id": "!general:example.org",
+            "content": {"msgtype": "m.text", "body": "hello"},
+            "event_id": "$enc1",
+            "sender": "@bob:example.org",
+            "origin_server_ts": 1_700_000_000_000u64,
+        })
+        .to_string();
+        let raw = Raw::from_json_string(json).expect("valid event json");
+        let timeline = TimelineEvent::from_decrypted(
+            DecryptedRoomEvent {
+                event: raw,
+                encryption_info: Arc::new(EncryptionInfo {
+                    sender: "@bob:example.org".parse().unwrap(),
+                    sender_device: Some(ruma::owned_device_id!("DEVB")),
+                    forwarder: None,
+                    algorithm_info: AlgorithmInfo::MegolmV1AesSha2 {
+                        curve25519_key: "curve".to_string(),
+                        sender_claimed_keys: BTreeMap::new(),
+                        session_id: None,
+                    },
+                    verification_state: VerificationState::Unverified(
+                        VerificationLevel::UnsignedDevice,
+                    ),
+                }),
+                unsigned_encryption_info: None,
+            },
+            None,
+        );
+
+        let resolved = resolve_event(&timeline, &HashMap::new()).expect("decrypted resolves");
+        assert!(matches!(resolved.content, WindowContent::Message { .. }));
+        assert_eq!(
+            resolved.shield,
+            Some(ShieldBadge {
+                code: ShieldCode::UnsignedDevice,
+                tone: ShieldTone::Red,
+                message: "Encrypted by a device not verified by its owner.".to_string(),
+            })
+        );
+    }
+
+    /// The shield mapping follows element's lax decoration rules: verified
+    /// senders and identities the user never showed interest in carry no
+    /// badge; element's words replace the SDK's for the identity reset.
+    #[test]
+    fn shield_mapping_follows_element_s_lax_rules() {
+        assert_eq!(shield_badge_of(&VerificationState::Verified), None);
+        assert_eq!(
+            shield_badge_of(&VerificationState::Unverified(
+                VerificationLevel::UnverifiedIdentity
+            )),
+            None
+        );
+        assert_eq!(
+            shield_badge_of(&VerificationState::Unverified(
+                VerificationLevel::VerificationViolation
+            )),
+            Some(ShieldBadge {
+                code: ShieldCode::VerificationViolation,
+                tone: ShieldTone::Red,
+                message: "Sender's verified digital identity was reset".to_string(),
+            })
+        );
+        assert_eq!(
+            shield_badge_of(&VerificationState::Unverified(VerificationLevel::None(
+                DeviceLinkProblem::InsecureSource
+            ))),
+            Some(ShieldBadge {
+                code: ShieldCode::AuthenticityNotGuaranteed,
+                tone: ShieldTone::Grey,
+                message: "The authenticity of this encrypted message can't be guaranteed on \
+                          this device."
+                    .to_string(),
+            })
+        );
+    }
+
+    /// An encrypted event whose room key never arrived renders as an
+    /// undecryptable row instead of vanishing.
+    #[tokio::test]
+    async fn encrypted_events_without_a_room_key_render_as_undecryptable() {
+        let mock = MockHomeserver::start();
+        mock.route(SYNC_PATH, 200, ROOM_SYNC);
+        // The SDK may query device keys while processing the encrypted
+        // event; empty answers keep it moving.
+        mock.route("/_matrix/client/v3/keys/query", 200, "{}");
+        mock.route("/_matrix/client/v3/keys/claim", 200, "{}");
+        // In the past: the SDK clamps future timestamps to "now".
+        let now = now_millis();
+        let page = format!(
+            r#"{{
+                "start": "s1",
+                "end": "s0",
+                "chunk": [
+                    {{"type": "m.room.encrypted",
+                      "content": {{"algorithm": "m.megolm.v1.aes-sha2",
+                                   "sender_key": "curvekey", "device_id": "DEVB",
+                                   "session_id": "SESS1", "ciphertext": "AQAAA"}},
+                      "event_id": "$utd", "sender": "@bob:example.org",
+                      "origin_server_ts": {}}},
+                    {{"type": "m.room.message",
+                      "content": {{"msgtype": "m.text", "body": "hello"}},
+                      "event_id": "$m1", "sender": "@bob:example.org",
+                      "origin_server_ts": {}}}
+                ]
+            }}"#,
+            now - 1000,
+            now - 2000
+        );
+        mock.route(MESSAGES_PATH, 200, &page);
+        let client = signed_in_client(&mock.base_url()).await;
+        client.sync_once(SyncSettings::default()).await.unwrap();
+
+        let mut window = TimelineWindow::new("!general:example.org");
+        window
+            .fetch_page(&client, TimelineFetch::latest(PAGE_SIZE))
+            .await
+            .unwrap();
+
+        let snapshot = window.snapshot(None);
+        // Oldest first: the plaintext message, then the undecryptable row.
+        assert_eq!(event_ids(&snapshot), vec!["$m1", "$utd"]);
+        assert!(matches!(
+            snapshot.events[1].content,
+            Some(DisplayContent::UnableToDecrypt)
+        ));
+        assert_eq!(snapshot.events[1].sender_name, "Bob");
+        assert_eq!(snapshot.events[1].shield, None);
     }
 
     fn event_ids(snapshot: &TimelineSnapshot) -> Vec<String> {
@@ -2907,6 +3199,7 @@ mod tests {
             },
             relation: None,
             echo: None,
+            shield: None,
         };
         let snapshot = build_snapshot("!general:example.org", &[unknown], false, None, None);
         assert_eq!(snapshot.events[0].category, EventCategory::Unknown);
@@ -3618,6 +3911,7 @@ mod tests {
             },
             relation: None,
             echo: None,
+            shield: None,
         }
     }
 
@@ -3639,6 +3933,7 @@ mod tests {
             },
             relation: None,
             echo: None,
+            shield: None,
         }
     }
 
@@ -3992,6 +4287,7 @@ mod tests {
                 },
                 relation: None,
                 echo: Some(EchoState::Sending),
+                shield: None,
             },
             None,
         );

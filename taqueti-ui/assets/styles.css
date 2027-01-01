@@ -676,6 +676,34 @@ button.danger {
   font-size: 0.72rem;
 }
 
+/* The sender line's encryption glyph: padlock for undecryptable
+   events, verification shield otherwise. */
+.e2e-glyph {
+  align-items: center;
+  display: inline-flex;
+}
+
+.e2e-glyph svg {
+  fill: currentColor;
+  height: 0.85rem;
+  width: 0.85rem;
+}
+
+.e2e-glyph.undecryptable,
+.e2e-glyph.shield.grey {
+  color: #8a8a94;
+}
+
+.e2e-glyph.shield.red {
+  color: #e5484d;
+}
+
+/* Element renders undecryptable messages as muted body copy. */
+.bubble.undecryptable {
+  color: #8a8a94;
+  font-style: italic;
+}
+
 .bubble {
   overflow-wrap: anywhere;
 }

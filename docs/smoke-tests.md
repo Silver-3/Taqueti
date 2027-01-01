@@ -173,6 +173,20 @@ device-list updates. The next `cargo tauri dev` run should walk:
 - An encrypted room whose room key has been shared (by a sender's device or by
   key backup) decrypts and renders; the `Can't find the room key` noise should
   shrink for those rooms.
+- Undecryptable rows: on a device that never received a room key (a fresh
+  profile in an existing encrypted room, before any backup restore), messages
+  already in the room render as an "Unable to decrypt message" row that keeps
+  the sender's name, with a padlock glyph in the sender line whose tooltip
+  reads "This message could not be decrypted". Once the key arrives (the
+  sender shares it, or a backup restore downloads it), the row decrypts into
+  the normal message.
+- Identity shields: while a second profile's device has *not* set up
+  cross-signing, its messages on the first profile carry a red shield beside
+  the sender's name — tooltip "Encrypted by a device not verified by its
+  owner." After that device bootstraps cross-signing and the key query
+  propagates (reopen the room after a moment), the shield is gone: an
+  unverified-but-signed identity draws no badge under element's lax rules.
+  Verifying the device via SAS likewise leaves no shield.
 - Account menu → Sessions & devices → "Set up cross-signing": the password
   prompt appears, the setup runs, and the section flips to "Cross-signing is
   set up — your devices can verify each other." Reopening the dialog shows the
@@ -223,8 +237,10 @@ device-list updates. The next `cargo tauri dev` run should walk:
 Expected-but-alarming: on a fresh account with key backup not yet enabled,
 messages sent *before* this account received the room key stay undecryptable
 until the sender's device shares the key or a backup is restored — enabling
-key backup (above) is what makes that recoverable. Timeline identity badges
-and UTD rows are still pending in the next Phase 7 commit; this run covers
-the transport fix, cross-signing bootstrap, the sessions verification
-display, the SAS dialog with its incoming-request banner, and key backup.
+key backup (above) is what makes that recoverable, and the undecryptable rows
+are how they look until then. This run covers the transport fix,
+cross-signing bootstrap, the sessions verification display, the SAS dialog
+with its incoming-request banner, key backup, and the timeline's undecryptable
+rows and identity shields; unverified-session warnings are still pending in
+the last Phase 7 commit.
 

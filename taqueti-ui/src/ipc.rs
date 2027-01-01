@@ -559,6 +559,42 @@ pub struct DisplayEvent {
     pub send_state: Option<SendState>,
     pub date_separator: Option<String>,
     pub show_sender: bool,
+    /// Mirrors `taqueti_core::timeline::ShieldBadge`.
+    pub shield: Option<ShieldBadge>,
+}
+
+/// An encrypted message's authenticity badge. Mirrors
+/// `taqueti_core::timeline::ShieldBadge`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ShieldBadge {
+    /// Which problem the shield flags.
+    pub code: ShieldCode,
+    /// Red when the message's authenticity is in doubt, grey when it is
+    /// merely unproven.
+    pub tone: ShieldTone,
+    /// The human-readable reason — the tooltip text.
+    pub message: String,
+}
+
+/// How loudly a shield warns. Mirrors `taqueti_core::timeline::ShieldTone`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShieldTone {
+    Red,
+    Grey,
+}
+
+/// Which authenticity problem a shield flags. Mirrors
+/// `taqueti_core::timeline::ShieldCode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShieldCode {
+    AuthenticityNotGuaranteed,
+    UnknownDevice,
+    UnsignedDevice,
+    UnverifiedIdentity,
+    VerificationViolation,
+    MismatchedSender,
 }
 
 /// What kind of thing an event is. Mirrors
@@ -606,6 +642,8 @@ pub enum DisplayContent {
         /// "Event source" view, when the event carries one.
         raw_json: Option<String>,
     },
+    /// An encrypted event this device could not decrypt.
+    UnableToDecrypt,
 }
 
 /// One answer option of a poll. Mirrors

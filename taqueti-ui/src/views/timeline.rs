@@ -12,7 +12,7 @@ use wasm_bindgen::JsCast;
 use crate::html::render_message_html;
 use crate::ipc::{
     self, DisplayContent, DisplayEvent, DisplayMedia, DisplayUrlPreview, EventCategory, MediaState,
-    PollAnswer, Reaction, ReplyPreview, SendState,
+    PollAnswer, Reaction, ReplyPreview, SendState, ShieldTone,
 };
 use crate::store::{AppData, ComposerTarget, EventMedia, Lightbox};
 use crate::views::composer::{ComposerView, quick_reactions};
@@ -422,6 +422,7 @@ fn MessageRow(event: &DisplayEvent, ctx: &RowContext) -> Element {
                     div { class: "event-header",
                         span { class: "sender-name", "{event.sender_name}" }
                         span { class: "event-time", "{format_time(event.ts)}" }
+                        {E2eHeaderGlyph(event)}
                     }
                 }
                 if let Some(reply) = &event.reply_to {
@@ -532,6 +533,47 @@ fn MessageRow(event: &DisplayEvent, ctx: &RowContext) -> Element {
     }
 }
 
+/// The sender line's encryption glyph: the padlock for events this
+/// device could not decrypt, or the verification shield when the
+/// sender device's state flags a problem. Element parks its padlock in
+/// the same spot.
+fn E2eHeaderGlyph(event: &DisplayEvent) -> Element {
+    if matches!(event.content, Some(DisplayContent::UnableToDecrypt)) {
+        return rsx! {
+            span {
+                class: "e2e-glyph undecryptable",
+                title: "This message could not be decrypted",
+                svg { view_box: "0 0 24 24",
+                    path {
+                        d: "M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z",
+                    }
+                }
+            }
+        };
+    }
+    match event.shield.clone() {
+        Some(shield) => {
+            let class = if shield.tone == ShieldTone::Red {
+                "e2e-glyph shield red"
+            } else {
+                "e2e-glyph shield grey"
+            };
+            rsx! {
+                span {
+                    class: "{class}",
+                    title: "{shield.message}",
+                    svg { view_box: "0 0 24 24",
+                        path {
+                            d: "M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4z",
+                        }
+                    }
+                }
+            }
+        }
+        None => rsx! {},
+    }
+}
+
 /// The bubble: Matrix HTML when the sender provided it, the plain body
 /// otherwise; emotes read as "* name action".
 fn MessageBody(event: &DisplayEvent) -> Element {
@@ -633,6 +675,9 @@ fn MessageBody(event: &DisplayEvent) -> Element {
         }
         Some(DisplayContent::Poll { .. }) => rsx! {
             PollTile { event: event.clone() }
+        },
+        Some(DisplayContent::UnableToDecrypt) => rsx! {
+            div { class: "bubble plain undecryptable", "Unable to decrypt message" }
         },
         _ => rsx! {},
     }

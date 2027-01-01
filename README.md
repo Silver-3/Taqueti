@@ -57,7 +57,10 @@ source.
 Typing notices go
 out while you type, the room is marked read when you open it and when you
 scroll to the bottom, and unsent drafts persist per room. Encrypted rooms
-need Phase 7 — until then they show as undecryptable.
+decrypt transparently: a message this device cannot decrypt — a missing
+room key, say — stays in the timeline as an "unable to decrypt" row that
+still carries its sender, and a shield beside the sender's name marks the
+messages element warns about, with the reason in its tooltip.
 
 ## Workspace
 
