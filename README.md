@@ -43,6 +43,9 @@ People panel: roles, search, and power-level-gated remove, ban, and
 invite actions. The gear beside it opens room settings — swap the
 avatar, rename the room or set its topic, choose who can read the
 history and whether guests may join, and manage the room's addresses.
+Spaces organize the room list into folders: the + in the Spaces section
+creates a public or private space, and a space row's ⋯ button manages
+which rooms it lists.
 
 Chatting works: open a room and the timeline loads with message grouping,
 day separators, an unread divider, and reply quotes. Send messages with

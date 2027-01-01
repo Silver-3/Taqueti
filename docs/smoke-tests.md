@@ -326,4 +326,19 @@ the Phase 4 section above.
   main address, the first added address becomes it. A room whose power
   level forbids the change surfaces the permission error inside the
   dialog. Switching rooms closes the dialog.
+- Spaces: the Spaces section's "+" opens "Create a private space". Type
+  a name (Create stays disabled until it's non-empty), optionally a
+  description, and toggle "Make this space public" — the title flips and
+  an address field ("e.g. my-space") appears. "Create space" creates it,
+  the tree shows it right away, and it becomes the selected space.
+  Verify server-side: the space's create event carries `"type":
+  "m.space"`, its power levels default to 100, and a public space's
+  history is world_readable while a private one is invited. Hover a
+  space row and click "⋯" — "Rooms in {name}" lists the space's
+  children with a Remove per row. Tick rooms under "Add existing
+  rooms" and press "Add" — each becomes a child, and with that space
+  selected the room list narrows to its children (rooms in nested
+  spaces too). Remove a room and it drops out of the list and the tree
+  (sub-spaces leave the tree as well). A space the account can't write
+  `m.space.child` to surfaces the permission error inside the dialog.
 

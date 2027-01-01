@@ -407,6 +407,48 @@ pub async fn get_space_rooms(space_id: &str) -> Result<Vec<String>, String> {
     call("get_space_rooms", &json!({ "spaceId": space_id })).await
 }
 
+/// Create a space; the reply is its room ID.
+pub async fn create_space(
+    name: &str,
+    topic: Option<&str>,
+    is_public: bool,
+    room_alias: Option<&str>,
+) -> Result<String, String> {
+    call(
+        "create_space",
+        &json!({
+            "name": name,
+            "topic": topic,
+            "isPublic": is_public,
+            "roomAlias": room_alias,
+        }),
+    )
+    .await
+}
+
+/// Advertise a room as a child of the space.
+pub async fn add_room_to_space(space_id: &str, child_room_id: &str) -> Result<(), String> {
+    call(
+        "add_room_to_space",
+        &json!({ "spaceId": space_id, "childRoomId": child_room_id }),
+    )
+    .await
+}
+
+/// Stop advertising a room as a child of the space.
+pub async fn remove_room_from_space(space_id: &str, child_room_id: &str) -> Result<(), String> {
+    call(
+        "remove_room_from_space",
+        &json!({ "spaceId": space_id, "childRoomId": child_room_id }),
+    )
+    .await
+}
+
+/// The space's direct children, for the manage dialog.
+pub async fn list_space_children(space_id: &str) -> Result<Vec<SpaceChildInfo>, String> {
+    call("list_space_children", &json!({ "spaceId": space_id })).await
+}
+
 /// Sync loop state, for the status indicator.
 pub async fn get_sync_status() -> Result<SyncStatus, String> {
     call_no_args("get_sync_status").await
@@ -631,6 +673,13 @@ pub struct SpaceNode {
     pub name: String,
     pub avatar_url: Option<String>,
     pub children: Vec<SpaceNode>,
+}
+
+/// A direct child of a space. Mirrors `taqueti_core::spaces::SpaceChildInfo`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SpaceChildInfo {
+    pub room_id: String,
+    pub name: String,
 }
 
 /// Sync loop state. Mirrors `taqueti_core::sync::SyncStatus`.

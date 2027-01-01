@@ -23,6 +23,9 @@ pub fn Sidebar(
     let mut error = use_signal(|| None::<String>);
     let mut creating_room = use_signal(|| false);
     let mut finding_room = use_signal(|| false);
+    let mut creating_space = use_signal(|| false);
+    // The space whose rooms are being managed: its ID and display name.
+    let mut managing_space = use_signal(|| None::<(String, String)>);
     let expanded_spaces = use_signal(Vec::<String>::new);
 
     // AppData is a bag of Copy signals, so the closures below get their
@@ -31,6 +34,8 @@ pub fn Sidebar(
     let mount_data = data;
     let select_data = data;
     let logout_data = data;
+    let space_data = data;
+    let manage_data = data;
     let mut filter = data.filter;
     let mut selected_room = data.selected_room;
 
@@ -56,6 +61,8 @@ pub fn Sidebar(
     let confirm_logout_now = *confirm_logout.read();
     let busy_now = *busy.read();
     let error_now = error.read().clone();
+    let creating_space_now = *creating_space.read();
+    let managing_now = managing_space.read().clone();
 
     // The visible slice of the room list: the selected space's rooms,
     // then the name filter.
@@ -74,6 +81,9 @@ pub fn Sidebar(
     });
     let on_select_room = Callback::new(move |room_id: String| {
         selected_room.set(Some(room_id));
+    });
+    let on_manage_space = Callback::new(move |space: (String, String)| {
+        managing_space.set(Some(space));
     });
 
     // Rows with their selection flag precomputed: rsx bodies don't allow
@@ -198,6 +208,17 @@ pub fn Sidebar(
             }
 
             nav { class: "spaces",
+                div { class: "spaces-header",
+                    span { class: "spaces-title muted", "Spaces" }
+                    // Element's space panel carries its own create button;
+                    // the room filter bar's "+" stays for rooms.
+                    button {
+                        class: "add-space",
+                        title: "Create a space",
+                        onclick: move |_| creating_space.set(true),
+                        "+",
+                    }
+                }
                 button {
                     class: if selected_space.is_none() { "space-row selected" } else { "space-row" },
                     onclick: move |_| on_select_space.call(None),
@@ -211,6 +232,7 @@ pub fn Sidebar(
                         expanded: expanded_spaces,
                         selected_space: selected_space_signal,
                         on_select: on_select_space,
+                        on_manage: on_manage_space,
                     }
                 }
             }
@@ -248,6 +270,37 @@ pub fn Sidebar(
                     // The room list gains the room on the next sync;
                     // selecting it now loads its timeline.
                     selected_room.set(Some(room_id));
+                }),
+            }
+        }
+        if creating_space_now {
+            CreateSpaceDialog {
+                on_close: Callback::new(move |_| creating_space.set(false)),
+                on_created: Callback::new(move |space_id: String| {
+                    creating_space.set(false);
+                    let mut data = space_data;
+                    wasm_bindgen_futures::spawn_local(async move {
+                        // The shell's store already holds the joined
+                        // space, so the tree shows it right away;
+                        // selecting it mirrors element's and-view.
+                        data.reload_spaces().await;
+                        data.select_space(Some(space_id)).await;
+                    });
+                }),
+            }
+        }
+        if let Some((space_id, space_name)) = managing_now {
+            ManageSpaceDialog {
+                space_id,
+                space_name,
+                on_close: Callback::new(move |_| managing_space.set(None)),
+                on_changed: Callback::new(move |_| {
+                    let mut data = manage_data;
+                    wasm_bindgen_futures::spawn_local(async move {
+                        // Children feed the room-list filter, so the
+                        // tree and filter reload together.
+                        data.reload_spaces().await;
+                    });
                 }),
             }
         }
@@ -601,6 +654,344 @@ pub fn CreateRoomDialog(on_close: Callback, on_created: Callback<String>) -> Ele
     }
 }
 
+/// Element's space creation flow: name (required), description, and the
+/// public toggle with its alias field. Spaces never encrypt, so the room
+/// dialog's encryption option has no counterpart here. Creating selects
+/// the new space — the shell's store already holds the joined room, so
+/// the tree shows it without waiting for a sync.
+#[component]
+pub fn CreateSpaceDialog(on_close: Callback, on_created: Callback<String>) -> Element {
+    let mut name = use_signal(String::new);
+    let mut topic = use_signal(String::new);
+    let mut is_public = use_signal(|| false);
+    let mut room_alias = use_signal(String::new);
+    let mut busy = use_signal(|| false);
+    let mut error = use_signal(|| None::<String>);
+
+    let name_now = name.read().to_string();
+    let topic_now = topic.read().to_string();
+    let alias_now = room_alias.read().to_string();
+    let public_now = *is_public.read();
+    let busy_now = *busy.read();
+    let can_create = !name_now.trim().is_empty() && !busy_now;
+
+    let on_create = Callback::new(move |_| {
+        if *busy.read() {
+            return;
+        }
+        let name = name.read().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let topic = topic.read().trim().to_string();
+        let alias = room_alias.read().trim().to_string();
+        let is_public = *is_public.read();
+        busy.set(true);
+        error.set(None);
+        wasm_bindgen_futures::spawn_local(async move {
+            match ipc::create_space(
+                &name,
+                if topic.is_empty() {
+                    None
+                } else {
+                    Some(topic.as_str())
+                },
+                is_public,
+                if alias.is_empty() {
+                    None
+                } else {
+                    Some(alias.as_str())
+                },
+            )
+            .await
+            {
+                Ok(space_id) => on_created.call(space_id),
+                Err(message) => {
+                    error.set(Some(message));
+                    busy.set(false);
+                }
+            }
+        });
+    });
+
+    rsx! {
+        div {
+            class: "overlay",
+            onclick: move |_| on_close.call(()),
+            div {
+                class: "dialog",
+                onclick: move |evt| evt.stop_propagation(),
+                h2 {
+                    if public_now { "Create a public space" } else { "Create a private space" }
+                }
+                p { class: "muted",
+                    if public_now {
+                        "Anyone can join, including people outside your organisation. Best for communities"
+                    } else {
+                        "Invite only, personal or for your team"
+                    }
+                }
+                label { class: "field",
+                    span { "Space name" }
+                    input {
+                        class: "text",
+                        r#type: "text",
+                        placeholder: "Space name",
+                        value: "{name_now}",
+                        oninput: move |evt| name.set(evt.data.value()),
+                    }
+                }
+                label { class: "field",
+                    span { "Description (optional)" }
+                    input {
+                        class: "text",
+                        r#type: "text",
+                        placeholder: "Description (optional)",
+                        value: "{topic_now}",
+                        oninput: move |evt| topic.set(evt.data.value()),
+                    }
+                }
+                label { class: "field-check",
+                    input {
+                        r#type: "checkbox",
+                        checked: public_now,
+                        onchange: move |evt| is_public.set(evt.data.checked()),
+                    }
+                    "Make this space public"
+                }
+                if public_now {
+                    label { class: "field",
+                        span { "Address" }
+                        input {
+                            class: "text",
+                            r#type: "text",
+                            placeholder: "e.g. my-space",
+                            value: "{alias_now}",
+                            oninput: move |evt| room_alias.set(evt.data.value()),
+                        }
+                    }
+                }
+                if let Some(message) = &*error.read() {
+                    p { class: "error", "{message}" }
+                }
+                div { class: "dialog-actions",
+                    button {
+                        disabled: !can_create,
+                        onclick: on_create,
+                        if busy_now { "Creating…" } else { "Create space" }
+                    }
+                    button {
+                        class: "link",
+                        onclick: move |_| on_close.call(()),
+                        "Cancel"
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The space's room hierarchy: its children with a remove action, plus a
+/// picker of rooms that aren't children yet. Element splits this across
+/// the space landing view and the hierarchy manager; both halves live
+/// here until taqueti grows a space view of its own.
+#[component]
+pub fn ManageSpaceDialog(
+    space_id: String,
+    space_name: String,
+    on_close: Callback,
+    on_changed: Callback,
+) -> Element {
+    let data = use_context::<AppData>();
+    let children = use_signal(Vec::<ipc::SpaceChildInfo>::new);
+    // The rooms ticked for addition, as element's picker does.
+    let mut selected = use_signal(Vec::<String>::new);
+    let mut busy = use_signal(|| false);
+    let mut error = use_signal(|| None::<String>);
+
+    let effect_space_id = space_id.clone();
+    use_effect(move || {
+        let space_id = effect_space_id.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            reload_space_children(&space_id, children, error).await;
+        });
+    });
+
+    let children_now = children.read().clone();
+    let selected_now = selected.read().clone();
+    let busy_now = *busy.read();
+    let error_now = error.read().clone();
+
+    // Rooms that could join: everything in the room list that isn't a
+    // child yet; invites aren't joined rooms, so they're out.
+    let rooms = data.rooms.read().clone();
+    let child_rows: Vec<(String, String)> = children_now
+        .iter()
+        .map(|child| (child.room_id.clone(), child.name.clone()))
+        .collect();
+    let candidate_rows: Vec<(String, String, bool)> = rooms
+        .iter()
+        .filter(|room| !room.is_invite)
+        .filter(|room| {
+            !children_now
+                .iter()
+                .any(|child| child.room_id == room.room_id)
+        })
+        .map(|room| {
+            (
+                room.room_id.clone(),
+                room.name.clone(),
+                selected_now.contains(&room.room_id),
+            )
+        })
+        .collect();
+    let has_candidates = !candidate_rows.is_empty();
+
+    // Each action closure gets its own copy of the space ID: the two
+    // `move` closures cannot share one capture.
+    let add_space_id = space_id.clone();
+    let remove_space_id = space_id.clone();
+
+    let on_add = Callback::new(move |_| {
+        if *busy.read() {
+            return;
+        }
+        let picks = selected.read().clone();
+        if picks.is_empty() {
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        let space_id = add_space_id.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let mut failure = None;
+            let mut added = 0;
+            for room_id in &picks {
+                match ipc::add_room_to_space(&space_id, room_id).await {
+                    Ok(()) => added += 1,
+                    Err(message) => failure = Some(message),
+                }
+            }
+            if let Some(message) = failure {
+                error.set(Some(message));
+            }
+            busy.set(false);
+            // Only an all-failed batch keeps the picks, so the user can
+            // retry without re-ticking them.
+            if added > 0 {
+                selected.set(Vec::new());
+            }
+            reload_space_children(&space_id, children, error).await;
+            on_changed.call(());
+        });
+    });
+
+    let on_remove = Callback::new(move |room_id: String| {
+        if *busy.read() {
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        let space_id = remove_space_id.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            match ipc::remove_room_from_space(&space_id, &room_id).await {
+                Ok(()) => {
+                    reload_space_children(&space_id, children, error).await;
+                    on_changed.call(());
+                }
+                Err(message) => error.set(Some(message)),
+            }
+            busy.set(false);
+        });
+    });
+
+    rsx! {
+        div {
+            class: "overlay",
+            onclick: move |_| on_close.call(()),
+            div {
+                class: "dialog",
+                onclick: move |evt| evt.stop_propagation(),
+                h2 { "Rooms in {space_name}" }
+                if let Some(message) = &error_now {
+                    p { class: "error", "{message}" }
+                }
+                p { class: "manage-heading", "In this space" }
+                if child_rows.is_empty() {
+                    p { class: "muted", "No rooms in this space yet" }
+                }
+                for (room_id, name) in child_rows {
+                    div { class: "directory-row",
+                        div { class: "directory-main",
+                            span { class: "directory-name", "{name}" }
+                            span { class: "directory-meta muted", "{room_id}" }
+                        }
+                        button {
+                            disabled: busy_now,
+                            onclick: move |_| on_remove.call(room_id.clone()),
+                            "Remove"
+                        }
+                    }
+                }
+                p { class: "manage-heading", "Add existing rooms" }
+                if candidate_rows.is_empty() {
+                    p { class: "muted", "No rooms left to add" }
+                }
+                for (room_id, name, is_checked) in candidate_rows {
+                    label { class: "field-check",
+                        input {
+                            r#type: "checkbox",
+                            checked: is_checked,
+                            onchange: {
+                                let id = room_id.clone();
+                                move |evt| {
+                                    let checked = evt.data.checked();
+                                    let mut picks = selected.write();
+                                    if checked {
+                                        if !picks.contains(&id) {
+                                            picks.push(id.clone());
+                                        }
+                                    } else {
+                                        picks.retain(|pick| pick != &id);
+                                    }
+                                }
+                            },
+                        }
+                        span { "{name}" }
+                        span { class: "muted directory-meta", "{room_id}" }
+                    }
+                }
+                div { class: "dialog-actions",
+                    if has_candidates {
+                        button {
+                            disabled: busy_now,
+                            onclick: on_add,
+                            if busy_now { "Adding…" } else { "Add" }
+                        }
+                    }
+                    button {
+                        class: "link",
+                        onclick: move |_| on_close.call(()),
+                        "Close"
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// (Re)load a space's children after an add or remove.
+async fn reload_space_children(
+    space_id: &str,
+    mut children: Signal<Vec<ipc::SpaceChildInfo>>,
+    mut error: Signal<Option<String>>,
+) {
+    match ipc::list_space_children(space_id).await {
+        Ok(list) => children.set(list),
+        Err(message) => error.set(Some(message)),
+    }
+}
+
 /// One room row in the list.
 #[component]
 fn RoomRow(room: RoomListItem, is_selected: bool, on_select: Callback<String>) -> Element {
@@ -631,7 +1022,8 @@ fn RoomRow(room: RoomListItem, is_selected: bool, on_select: Callback<String>) -
 }
 
 /// One space node and its sub-spaces, rendered recursively; clicking the
-/// name filters the room list, the caret expands or collapses children.
+/// name filters the room list, the caret expands or collapses children,
+/// and the hover button opens the room-hierarchy manager.
 #[component]
 fn SpaceBranch(
     node: SpaceNode,
@@ -639,13 +1031,17 @@ fn SpaceBranch(
     expanded: Signal<Vec<String>>,
     selected_space: Signal<Option<String>>,
     on_select: Callback<Option<String>>,
+    on_manage: Callback<(String, String)>,
 ) -> Element {
     let space_id = node.space_id.clone();
     let is_open = expanded.read().contains(&space_id);
     let is_selected = selected_space.read().as_deref() == Some(space_id.as_str());
     let indent = format!("padding-left: {:.2}rem", 0.5 + f64::from(depth) * 0.75);
-    // The caret and the name each need their own owned copy of the ID.
+    // The caret, the name and the manage button each need their own
+    // owned copy of the ID.
     let toggle_id = space_id.clone();
+    let manage_id = space_id.clone();
+    let manage_name = node.name.clone();
 
     rsx! {
         div { class: "space-branch",
@@ -673,6 +1069,12 @@ fn SpaceBranch(
                     onclick: move |_| on_select.call(Some(space_id.clone())),
                     "{node.name}"
                 }
+                button {
+                    class: "space-manage",
+                    title: "Manage rooms",
+                    onclick: move |_| on_manage.call((manage_id.clone(), manage_name.clone())),
+                    "⋯"
+                }
             }
             if is_open {
                 for child in &node.children {
@@ -683,6 +1085,7 @@ fn SpaceBranch(
                         expanded,
                         selected_space,
                         on_select,
+                        on_manage,
                     }
                 }
             }

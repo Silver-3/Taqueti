@@ -115,7 +115,7 @@
 - [x] Invites: accept/decline, preview inviter — element's decline sends no reason, so "decline with reason" is the preview showing the inviter's reason behind element's View-message toggle
 - [x] Member panel: list, roles, power levels; moderation (kick/ban/invite/remove) gated by power level — element's People panel: joined+invited list sorted by power level, role badges, search, power-gated kick/ban/invite dialogs; unban and the banned-users list wait on the Roles settings tab
 - [x] Room settings: name, topic, avatar, history visibility, guest access, aliases — profile (avatar, name, topic) + security (history visibility, guest access) + addresses (canonical + local directory) land via the room-header gear; name/topic save on the button, avatar, security, and addresses apply immediately
-- [ ] Space creation + hierarchy editing
+- [x] Space creation + hierarchy editing — element's dedicated space flow (`createSpace` in `createRoom.ts` + `SpaceCreateMenu.tsx`): `creation_content.type = "m.space"` (no top-level room_type), admins-only timeline writes (`events_default: 100`), invites admin-only when private / open when public, world_readable history for public + invited for private, never encrypted; children via `m.space.child` state events (removal sends empty content — a `via`-less event stops being a child), hierarchy edited from a per-space manage dialog; the `/hierarchy` manage view, order/suggested, `m.space.parent` reciprocity, and the creation wizard are deferred
 - [ ] DM flow: start DM from a user/profile, maintain `m.direct` account data
 - [ ] Leave/forget room, reject invite, mark unread/dm
 

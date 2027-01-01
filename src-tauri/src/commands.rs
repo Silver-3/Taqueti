@@ -1239,6 +1239,67 @@ pub async fn get_space_tree(
         .map_err(|source| source.to_string())
 }
 
+/// Create a space through element's space dialog values.
+#[tauri::command]
+pub async fn create_space(
+    state: State<'_, ShellState>,
+    name: String,
+    topic: Option<String>,
+    is_public: bool,
+    room_alias: Option<String>,
+) -> Result<String, String> {
+    let client = state.client().ok_or("not signed in")?;
+    spaces::create_space(
+        &client,
+        &spaces::CreateSpaceOptions {
+            name,
+            topic,
+            is_public,
+            room_alias,
+        },
+    )
+    .await
+    .map_err(|source| source.to_string())
+}
+
+/// Advertise a room as a child of the space.
+#[tauri::command]
+pub async fn add_room_to_space(
+    state: State<'_, ShellState>,
+    space_id: String,
+    child_room_id: String,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    spaces::add_room_to_space(&client, &space_id, &child_room_id)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Stop advertising a room as a child of the space.
+#[tauri::command]
+pub async fn remove_room_from_space(
+    state: State<'_, ShellState>,
+    space_id: String,
+    child_room_id: String,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    spaces::remove_room_from_space(&client, &space_id, &child_room_id)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// The space's direct children, for the manage dialog.
+#[tauri::command]
+pub async fn list_space_children(
+    state: State<'_, ShellState>,
+    space_id: String,
+) -> Result<Vec<spaces::SpaceChildInfo>, String> {
+    let client = state.client().ok_or("not signed in")?;
+    spaces::list_space_children(&client, &space_id)
+        .await
+        .map_err(|source| source.to_string())
+}
+
 /// Room IDs beneath the given space at any depth — the room-list filter
 /// for a selected space. An empty `space_id` (or the "home" view) means
 /// no filter.
