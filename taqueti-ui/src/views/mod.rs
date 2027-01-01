@@ -1,6 +1,7 @@
 #![allow(non_snake_case)]
 
 pub mod composer;
+pub mod lightbox;
 pub mod login;
 pub mod sessions;
 pub mod sidebar;

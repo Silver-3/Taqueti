@@ -13,7 +13,7 @@ use crate::ipc::{
     self, DisplayContent, DisplayEvent, DisplayMedia, EventCategory, MediaState, Reaction,
     ReplyPreview, SendState,
 };
-use crate::store::{AppData, ComposerTarget};
+use crate::store::{AppData, ComposerTarget, Lightbox};
 use crate::views::composer::{ComposerView, quick_reactions};
 use crate::views::sidebar::initials;
 
@@ -183,6 +183,7 @@ pub fn TimelineView(own_user: String) -> Element {
             // The room changed: nothing from the old timeline is asked
             // for again.
             media_data.media.write().clear();
+            media_data.media_full.write().clear();
             return;
         };
         let mut requests: Vec<String> = Vec::new();
@@ -211,7 +212,7 @@ pub fn TimelineView(own_user: String) -> Element {
         for event_id in requests {
             let mut data = media_data.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                match ipc::request_media(&event_id).await {
+                match ipc::request_media(&event_id, false).await {
                     Ok(requested) => {
                         let mut media = data.media.write();
                         if let Some(entry) = media.get_mut(&event_id) {
@@ -529,17 +530,17 @@ fn MessageBody(event: &DisplayEvent) -> Element {
             // Images and stickers render as media tiles; their body is
             // the filename, which the tile carries as alt text. Without
             // an attachment the text fallback stands.
-            if msgtype == "m.image" || msgtype == "m.sticker" {
-                if let Some(media) = media {
-                    let sticker = msgtype == "m.sticker";
-                    return rsx! {
-                        ImageTile {
-                            event: event.clone(),
-                            media: media.clone(),
-                            sticker,
-                        }
-                    };
-                }
+            if (msgtype == "m.image" || msgtype == "m.sticker")
+                && let Some(media) = media
+            {
+                let sticker = msgtype == "m.sticker";
+                return rsx! {
+                    ImageTile {
+                        event: event.clone(),
+                        media: media.clone(),
+                        sticker,
+                    }
+                };
             }
             // Sender-provided Matrix HTML renders as markup; everything
             // else stays plain text.
@@ -579,19 +580,30 @@ fn ImageTile(event: DisplayEvent, media: DisplayMedia, sticker: bool) -> Element
     };
     let alt = message_body(&event);
 
-    match entry.as_ref().and_then(|entry| entry.state.as_ref()) {
-        Some(MediaState::Ready { path }) => rsx! {
-            div { class: "{tile_class}", style: "{sizing}",
+    // Clicking an image opens the lightbox on it; stickers stay put.
+    let click_data = data.clone();
+    let click_event = event.clone();
+    let on_click = move |_: Event<MouseData>| {
+        if !sticker {
+            open_lightbox_from(&click_data, &click_event);
+        }
+    };
+
+    let (state_class, content) = match entry.as_ref().and_then(|entry| entry.state.as_ref()) {
+        Some(MediaState::Ready { path }) => (
+            "",
+            rsx! {
                 img {
                     class: "m-image",
                     src: "{ipc::asset_url(path)}",
                     alt: "{alt}",
                     title: "{alt}",
                 }
-            }
-        },
-        Some(MediaState::Failed { error }) => rsx! {
-            div { class: "{tile_class} failed", style: "{sizing}",
+            },
+        ),
+        Some(MediaState::Failed { error }) => (
+            " failed",
+            rsx! {
                 span { class: "media-error", "Couldn't load media: {error}" }
                 button {
                     class: "retry-button",
@@ -599,11 +611,13 @@ fn ImageTile(event: DisplayEvent, media: DisplayMedia, sticker: bool) -> Element
                     onclick: {
                         let data = data.clone();
                         let event_id = event.event_id.clone();
-                        move |_| {
+                        move |evt: Event<MouseData>| {
+                            // A retry is not a tile click: no lightbox.
+                            evt.stop_propagation();
                             let mut data = data.clone();
                             let event_id = event_id.clone();
                             wasm_bindgen_futures::spawn_local(async move {
-                                match ipc::request_media(&event_id).await {
+                                match ipc::request_media(&event_id, false).await {
                                     Ok(requested) => {
                                         let mut media = data.media.write();
                                         if let Some(entry) = media.get_mut(&event_id) {
@@ -620,27 +634,61 @@ fn ImageTile(event: DisplayEvent, media: DisplayMedia, sticker: bool) -> Element
                     },
                     "Retry"
                 }
-            }
-        },
-        Some(MediaState::Downloading { received, total }) => rsx! {
-            div { class: "{tile_class}", style: "{sizing}",
+            },
+        ),
+        Some(MediaState::Downloading { received, total }) => (
+            "",
+            rsx! {
                 {placeholder(&media)}
                 span { class: "media-progress", "{progress_label(*received, *total)}" }
-            }
-        },
+            },
+        ),
         // No state yet: the request is in flight or about to be sent.
-        None => rsx! {
-            div { class: "{tile_class}", style: "{sizing}",
-                {placeholder(&media)}
-            }
-        },
+        None => ("", rsx! { {placeholder(&media)} }),
+    };
+
+    rsx! {
+        div {
+            class: "{tile_class}{state_class}",
+            style: "{sizing}",
+            onclick: on_click,
+            {content}
+        }
     }
+}
+
+/// Open the lightbox on `clicked`: the navigable set is the timeline's
+/// image messages, oldest first, with the clicked event as the start.
+fn open_lightbox_from(data: &AppData, clicked: &DisplayEvent) {
+    let Some(snapshot) = data.timeline.read().clone() else {
+        return;
+    };
+    let events: Vec<DisplayEvent> = snapshot
+        .events
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                &event.content,
+                Some(DisplayContent::Message { msgtype, .. }) if msgtype == "m.image"
+            )
+        })
+        .collect();
+    let Some(index) = events
+        .iter()
+        .position(|event| event.event_id == clicked.event_id)
+    else {
+        return;
+    };
+    // The signal is `Copy`; pulling the handle out lets a shared `AppData`
+    // still drive the update through the signal's interior mutability.
+    let mut lightbox = data.lightbox;
+    lightbox.set(Some(Lightbox { events, index }));
 }
 
 /// The tile's frame: element's `suggestedSize` at the default
 /// preference — the event's proportions inside a 324×324 (landscape) or
 /// 183×324 (portrait) box. Unknown dimensions get the placeholder's 4:3.
-fn tile_sizing(media: &DisplayMedia) -> String {
+pub(crate) fn tile_sizing(media: &DisplayMedia) -> String {
     let fallback = "width: min(100%, 320px); aspect-ratio: 4/3;".to_string();
     let (Some(width), Some(height)) = (media.width, media.height) else {
         return fallback;
@@ -669,7 +717,7 @@ fn tile_sizing(media: &DisplayMedia) -> String {
 /// The tile's pre-load face: the event's blurhash decoded to a tiny SVG
 /// the browser stretches into a blur, or a flat panel without one. An
 /// invalid hash renders the panel too.
-fn placeholder(media: &DisplayMedia) -> Element {
+pub(crate) fn placeholder(media: &DisplayMedia) -> Element {
     let Some(hash) = media.blurhash.as_deref() else {
         return rsx! { div { class: "blurhash-fallback" } };
     };
@@ -678,7 +726,9 @@ fn placeholder(media: &DisplayMedia) -> Element {
         return rsx! { div { class: "blurhash-fallback" } };
     };
     let cells: Vec<Element> = rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .enumerate()
         .map(|(index, pixel)| {
             let (x, y) = (index as u32 % width, index as u32 / width);
@@ -720,7 +770,7 @@ fn placeholder_pixels(media: &DisplayMedia) -> (u32, u32) {
 
 /// The download's progress: a percentage once the server's content
 /// length is known, bytes until then.
-fn progress_label(received: u64, total: u64) -> String {
+pub(crate) fn progress_label(received: u64, total: u64) -> String {
     if total > 0 {
         format!(
             "Downloading… {:.0}%",

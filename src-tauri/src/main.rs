@@ -15,6 +15,7 @@ fn app_version() -> String {
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_deep_link::init())
         .on_menu_event(|app, event| {
             if event.id() == "quit" {
@@ -44,6 +45,7 @@ fn main() {
             commands::render_markdown,
             commands::mark_room_read,
             commands::request_media,
+            commands::download_media,
         ])
         .setup(|app| {
             let paths = taqueti_core::paths::Paths::from_env()?;

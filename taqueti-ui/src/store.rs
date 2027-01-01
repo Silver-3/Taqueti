@@ -33,6 +33,14 @@ pub struct EventMedia {
     pub requested: bool,
 }
 
+/// What the lightbox shows: the navigable image events of the timeline
+/// it was opened from (oldest first), and which one is current.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lightbox {
+    pub events: Vec<ipc::DisplayEvent>,
+    pub index: usize,
+}
+
 #[derive(Clone)]
 pub struct AppData {
     /// The room list, in display order.
@@ -64,6 +72,10 @@ pub struct AppData {
     pub composer_error: Signal<Option<String>>,
     /// Media download bookkeeping, keyed by event ID.
     pub media: Signal<HashMap<String, EventMedia>>,
+    /// The same for the full files the lightbox downloads.
+    pub media_full: Signal<HashMap<String, EventMedia>>,
+    /// The open lightbox, if any.
+    pub lightbox: Signal<Option<Lightbox>>,
 }
 
 impl Default for AppData {
@@ -84,6 +96,8 @@ impl Default for AppData {
             edit_target: Signal::new(None),
             composer_error: Signal::new(None),
             media: Signal::new(HashMap::new()),
+            media_full: Signal::new(HashMap::new()),
+            lightbox: Signal::new(None),
         }
     }
 }
@@ -164,14 +178,16 @@ impl AppData {
         }
     }
 
-    /// Record a media state change for every event tracking `mxc`. The
-    /// shell broadcasts downloads by URI; events learn their URI with
-    /// the first [`ipc::request_media`] reply.
+    /// Record a media state change for every event tracking `mxc`, in
+    /// both the display-copy and the full-file bookkeeping. The shell
+    /// broadcasts downloads by URI; events learn their URI with the
+    /// first [`ipc::request_media`] reply.
     pub fn record_media_update(&mut self, mxc: &str, state: MediaState) {
-        let mut media = self.media.write();
-        for entry in media.values_mut() {
-            if entry.mxc.as_deref() == Some(mxc) {
-                entry.state = Some(state.clone());
+        for mut media in [self.media.write(), self.media_full.write()] {
+            for entry in media.values_mut() {
+                if entry.mxc.as_deref() == Some(mxc) {
+                    entry.state = Some(state.clone());
+                }
             }
         }
     }
@@ -194,5 +210,7 @@ impl AppData {
         self.edit_target.set(None);
         self.composer_error.set(None);
         self.media.set(HashMap::new());
+        self.media_full.set(HashMap::new());
+        self.lightbox.set(None);
     }
 }

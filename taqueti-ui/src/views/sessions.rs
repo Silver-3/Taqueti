@@ -6,6 +6,7 @@ use dioxus::prelude::*;
 
 use crate::ipc::SessionInfo;
 use crate::store::AppData;
+use crate::views::lightbox::LightboxView;
 use crate::views::sidebar::{SessionsDialog, Sidebar};
 use crate::views::timeline::TimelineView;
 
@@ -49,6 +50,9 @@ pub fn SignedInView(session: SessionInfo, on_signed_out: Callback) -> Element {
             SessionsDialog {
                 on_close: Callback::new(move |_| sessions_open.set(false)),
             }
+        }
+        if let Some(lightbox) = data.lightbox.read().clone() {
+            LightboxView { lightbox }
         }
     }
 }

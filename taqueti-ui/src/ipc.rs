@@ -137,10 +137,22 @@ pub async fn mark_room_read() -> Result<(), String> {
 }
 
 /// Ensure one event's media is cached, downloading it when it is not.
-/// The reply names the URI to track and the download's current state;
-/// progress and the outcome arrive as `media-update` events.
-pub async fn request_media(event_id: &str) -> Result<RequestedMedia, String> {
-    call("request_media", &json!({ "eventId": event_id })).await
+/// `full` asks for the full file (the lightbox); the default display
+/// copy is the thumbnail when the event carries one. The reply names
+/// the URI to track and the download's current state; progress and the
+/// outcome arrive as `media-update` events.
+pub async fn request_media(event_id: &str, full: bool) -> Result<RequestedMedia, String> {
+    call(
+        "request_media",
+        &json!({ "eventId": event_id, "full": full }),
+    )
+    .await
+}
+
+/// Save one event's full media file to a location the user picks, via
+/// the shell's native save dialog.
+pub async fn download_media(event_id: &str) -> Result<(), String> {
+    call("download_media", &json!({ "eventId": event_id })).await
 }
 
 /// The webview URL for a cached file: the shell's asset protocol, whose

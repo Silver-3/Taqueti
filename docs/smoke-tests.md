@@ -102,6 +102,12 @@ run should walk:
   the UI.
 - Kill the network mid-download: the tile fails with the error text and
   Retry restarts the download.
+- Click an image: the lightbox opens on it, downloads the full file (not
+  just the thumbnail), and ←/→ walk the room's images oldest first. Wheel
+  zooms at the cursor, a clean click toggles zoom, dragging pans, Escape
+  and a backdrop click close. The save button (or Ctrl/⌘+S) offers the
+  native save dialog pre-named with the event's filename; the copied file
+  matches the cache entry.
 - Stickers render borderless at sticker size; video/audio/file messages
   still show their text fallback (players are a later commit).
 - Cache cap: set `storage.media_cache_max_size_mib` low, restart, and

@@ -975,3 +975,162 @@ button.danger {
   color: #e5484d;
   font-size: 0.75rem;
 }
+
+/* -- Lightbox -- */
+
+.lightbox {
+  bottom: 0;
+  left: 0;
+  outline: none;
+  overflow: hidden;
+  position: fixed;
+  right: 0;
+  top: 0;
+  z-index: 50;
+}
+
+.lightbox-backdrop {
+  background: rgba(0, 0, 0, 0.85);
+  bottom: 0;
+  left: 0;
+  position: absolute;
+  right: 0;
+  top: 0;
+}
+
+.lightbox-top {
+  align-items: center;
+  background: #1e2028;
+  display: flex;
+  gap: 0.75rem;
+  height: 68px;
+  left: 0;
+  padding: 0 0.75rem;
+  position: absolute;
+  right: 0;
+  top: 0;
+  z-index: 2;
+}
+
+.lightbox-sender {
+  align-items: center;
+  display: flex;
+  gap: 0.5rem;
+}
+
+.lightbox-sender-text {
+  display: flex;
+  flex-direction: column;
+}
+
+.lightbox-sender-name {
+  color: #e8e8ec;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.lightbox-time {
+  color: #8a8a94;
+  font-size: 0.72rem;
+}
+
+.lightbox-filename {
+  color: #d9d9e0;
+  flex: 1;
+  font-size: 0.85rem;
+  overflow: hidden;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lightbox-toolbar {
+  display: flex;
+  gap: 0.2rem;
+}
+
+.lightbox-tool {
+  background: none;
+  border: none;
+  border-radius: 6px;
+  color: #d9d9e0;
+  font-size: 1rem;
+  height: 2rem;
+  padding: 0;
+  width: 2rem;
+}
+
+.lightbox-tool:hover:not(:disabled) {
+  background: #34363f;
+}
+
+.lightbox-image-wrap {
+  align-items: center;
+  bottom: 0;
+  display: flex;
+  justify-content: center;
+  left: 0;
+  /* The region below the top panel. Presses that miss the media fall
+     through to the backdrop, which closes the viewer. */
+  pointer-events: none;
+  position: absolute;
+  right: 0;
+  top: 68px;
+  transform-origin: center;
+}
+
+.lightbox-image {
+  cursor: grab;
+  max-height: 82vh;
+  max-width: 90vw;
+  pointer-events: auto;
+}
+
+.lightbox-loading {
+  aspect-ratio: 4/3;
+  pointer-events: auto;
+  position: relative;
+  width: min(100%, 320px);
+}
+
+.lightbox-media-error {
+  align-items: center;
+  background: #1e2028;
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 1rem;
+  pointer-events: auto;
+}
+
+.lightbox-media-error .retry-button {
+  margin-left: 0;
+}
+
+.lightbox-nav {
+  background: none;
+  border: none;
+  border-radius: 999px;
+  color: #d9d9e0;
+  font-size: 1.6rem;
+  height: 2.6rem;
+  padding: 0;
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 2.6rem;
+  z-index: 2;
+}
+
+.lightbox-nav:hover:not(:disabled) {
+  background: #34363f;
+}
+
+.lightbox-nav.prev {
+  left: 0.75rem;
+}
+
+.lightbox-nav.next {
+  right: 0.75rem;
+}

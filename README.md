@@ -27,7 +27,10 @@ markdown (a preview shows exactly what will send), reply, edit, and react
 with emoji; your own sends show local echoes with sending/failed states
 and a retry button. Images and stickers render as media tiles: they
 download into a size-capped local cache behind a blurhash placeholder,
-with download progress and a retry button on failure. Typing notices go
+with download progress and a retry button on failure. Clicking an image
+opens a full-screen lightbox: pan, zoom, rotate, arrow-key navigation
+across the room's images, and saving through the native file dialog.
+Typing notices go
 out while you type, the room is marked read when you open it and when you
 scroll to the bottom, and unsent drafts persist per room. Encrypted rooms
 need Phase 7 — until then they show as undecryptable.

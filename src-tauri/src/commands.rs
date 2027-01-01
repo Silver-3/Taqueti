@@ -758,8 +758,9 @@ pub struct RequestedMedia {
 }
 
 /// Ensure one event's media is cached so the UI can render it: the
-/// timeline shows the thumbnail when the event carries one, the full
-/// file otherwise. The UI asks by event ID; the shell resolves the full
+/// timeline's display copy — the thumbnail when the event carries one,
+/// the full file otherwise — or, with `full`, the full file for the
+/// lightbox. The UI asks by event ID; the shell resolves the full
 /// [`ruma::events::room::MediaSource`] — encrypted key material
 /// included — from the selected room's window, keeping crypto out of
 /// IPC. Progress and the outcome arrive as `media-update` events.
@@ -767,6 +768,7 @@ pub struct RequestedMedia {
 pub async fn request_media(
     state: State<'_, ShellState>,
     event_id: String,
+    full: bool,
 ) -> Result<RequestedMedia, String> {
     let client = state.client().ok_or("not signed in")?;
     let selection = state.timelines.selected().ok_or("no room is selected")?;
@@ -776,13 +778,14 @@ pub async fn request_media(
         let media = window
             .media_of(&event_id)
             .ok_or_else(|| format!("event {event_id} has no media"))?;
-        // The timeline renders the thumbnail when present; the full
-        // file only matters to the lightbox.
-        let source = media
-            .thumbnail
-            .as_ref()
-            .or(media.source.as_ref())
-            .ok_or_else(|| format!("event {event_id} has no media file"))?;
+        let source = if full {
+            media.source.as_ref()
+        } else {
+            // The timeline renders the thumbnail when present; the full
+            // file only matters to the lightbox.
+            media.thumbnail.as_ref().or(media.source.as_ref())
+        }
+        .ok_or_else(|| format!("event {event_id} has no media file"))?;
         let mxc = source_mxc(source).ok_or("media source carries no mxc URI")?;
         (mxc.to_string(), source.clone(), cache_filename(&media.info))
     };
@@ -794,6 +797,67 @@ pub async fn request_media(
         mxc,
         state: download,
     })
+}
+
+/// Save one event's full media file to a location the user picks. The
+/// lightbox only offers this once the file is cached, so the copy reads
+/// the cache path the timeline's download already wrote — re-derived
+/// here from the event so no path crosses IPC.
+#[tauri::command]
+pub async fn download_media(
+    app: tauri::AppHandle,
+    state: State<'_, ShellState>,
+    event_id: String,
+) -> Result<(), String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let selection = state.timelines.selected().ok_or("no room is selected")?;
+    let (path, default_name) = {
+        let window = selection.window.lock().await;
+        let media = window
+            .media_of(&event_id)
+            .ok_or_else(|| format!("event {event_id} has no media"))?;
+        let source = media
+            .source
+            .as_ref()
+            .ok_or_else(|| format!("event {event_id} has no media file"))?;
+        let mxc = source_mxc(source).ok_or("media source carries no mxc URI")?;
+        let filename = cache_filename(&media.info);
+        let path = state
+            .media
+            .cache_path(mxc, filename.as_deref())
+            .map_err(|err| err.to_string())?;
+        let default_name = filename.unwrap_or_else(|| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "media".to_string())
+        });
+        (path, default_name)
+    };
+
+    if !path.is_file() {
+        return Err("the media is not cached yet".to_string());
+    }
+
+    // The native save dialog hands its answer to a callback; bridge it
+    // into this async command with a oneshot.
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_file_name(&default_name)
+        .save_file(move |chosen| {
+            let _ = sender.send(chosen);
+        });
+    let destination = receiver
+        .await
+        .map_err(|_| "the save dialog failed".to_string())?;
+    let Some(destination) = destination else {
+        return Ok(()); // the user cancelled
+    };
+    let destination = destination.into_path().map_err(|err| err.to_string())?;
+
+    std::fs::copy(&path, &destination).map_err(|err| format!("couldn't save the file: {err}"))?;
+    Ok(())
 }
 
 /// The `mxc://` URI a media source points at, encrypted files included.
