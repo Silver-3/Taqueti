@@ -67,6 +67,23 @@ Reconnect/backoff, fatal-auth handling, and sign-out/resume were covered only by
 unit tests here; re-verify them against a real server whenever the sync loop
 changes.
 
+### Fatal-auth re-verification — before the Phase 5 run
+
+The Phase 5 run could not start: the profile's stored session had expired
+server-side — the first sync requests answered 401 UnknownToken and the
+refresh attempt 403 ("refresh token isn't valid anymore"). The sync loop
+classified it correctly (fatal; the loop gave up after one attempt, no
+reconnect storm), but the app had nowhere to go: the shell kept the dead
+client and the UI stayed on the signed-in view — rendering blank, a
+separate question still open — with no path back to sign-in.
+
+Fixed: a fatal sync event now wipes the dead session's local traces (SDK
+store + keyring; no token invalidation — the server already rejects it,
+element-web's soft-logout semantics) and emits `session-ended`; the UI
+lands on the login screen with the reason in an error banner. Next run:
+confirm a stale session boots to the login screen with the reason, and
+that signing in again recovers from there.
+
 ## Phase 5 — timeline & messaging (pending run)
 
 Not yet smoke-tested against a real homeserver. The core is unit-tested

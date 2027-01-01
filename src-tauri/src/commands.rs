@@ -38,7 +38,7 @@ use taqueti_core::{
     },
     verification::{self, VerificationHub, VerificationSummary},
 };
-use tauri::{Emitter, State};
+use tauri::{Emitter, Manager, State};
 use tokio::sync::broadcast;
 
 /// Who the shell believes is signed in — everything the UI may know.
@@ -195,12 +195,27 @@ impl ShellState {
         }
     }
 
+    /// A fatal sync failure means the session itself is dead: wipe its
+    /// local traces the way sign-out does, minus the token invalidation —
+    /// the server already rejects it — and forget the live client, so the
+    /// UI can land the user back on the login screen. Sync must have
+    /// stopped before calling this; the fatal event ends the loop.
+    fn end_dead_session(&self) {
+        self.timelines.clear();
+        self.threads.clear();
+        if let Err(source) = session::wipe_local(self.secrets(), self.sdk_store_dir()) {
+            tracing::warn!(%source, "could not wipe a dead session's local traces");
+        }
+        self.set_client(None);
+    }
+
     /// Start the sync loop for the live client and forward its progress to
     /// the UI: `sync-status` on every loop event, plus `room-list-update`
     /// whenever a sync response may have changed room data. Also watches
     /// the device list, emitting `devices-update` on changes. Called when
     /// a client becomes live (sign-in or resume); the tasks end when the
-    /// loop does (stop, fatal error, or logout).
+    /// loop does (stop, fatal error, or logout). A fatal error also wipes
+    /// the dead session and emits `session-ended` with its reason.
     fn start_sync(&self, app: &tauri::AppHandle, client: Client) {
         let mut events = match self.sync.start_stream(client.clone()) {
             Ok(events) => events,
@@ -231,15 +246,25 @@ impl ShellState {
         let sync = self.sync.clone();
         tauri::async_runtime::spawn(async move {
             while let Some(event) = events.recv().await {
-                if matches!(event, sync::SyncEvent::Updated) {
-                    match room_list::build_room_list(&client).await {
+                match event {
+                    sync::SyncEvent::Updated => match room_list::build_room_list(&client).await {
                         Ok(snapshot) => {
                             let _ = app.emit("room-list-update", &snapshot);
                         }
                         Err(source) => {
                             tracing::warn!(%source, "room list rebuild failed");
                         }
+                    },
+                    sync::SyncEvent::Fatal { error } => {
+                        // The session is dead: wipe it and send the UI
+                        // back to the login screen with the reason.
+                        let state = app.state::<ShellState>();
+                        state.end_dead_session();
+                        let _ = app.emit("session-ended", error);
                     }
+                    sync::SyncEvent::Started { .. }
+                    | sync::SyncEvent::Reconnecting { .. }
+                    | sync::SyncEvent::Stopped => {}
                 }
                 let _ = app.emit("sync-status", sync.status());
             }
@@ -2463,5 +2488,20 @@ mod tests {
         assert_eq!(state.resume().await.unwrap(), None);
         assert!(state.secrets().get("session").unwrap().is_none());
         assert!(state.client().is_none());
+    }
+
+    #[tokio::test]
+    async fn end_dead_session_wipes_the_session_and_forgets_the_client() {
+        let (_dir, state) = state();
+        state.secrets().set("session", STORED_SESSION).unwrap();
+        state.resume().await.unwrap().expect("restored");
+        let store_dir = state.sdk_store_dir().to_path_buf();
+        assert!(store_dir.exists(), "restoring builds the SDK store");
+
+        state.end_dead_session();
+
+        assert!(state.client().is_none());
+        assert!(state.secrets().get("session").unwrap().is_none());
+        assert!(!store_dir.exists());
     }
 }

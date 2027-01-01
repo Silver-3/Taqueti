@@ -10,12 +10,12 @@ use crate::store::AppData;
 use crate::views::login::LoginView;
 use crate::views::sessions::SignedInView;
 
-/// What the shell shows: bootstrapping, the login screen, or the
-/// signed-in app.
+/// What the shell shows: bootstrapping, the login screen (optionally
+/// with the reason the previous session ended), or the signed-in app.
 #[derive(Clone)]
 enum Screen {
     Loading,
-    Login,
+    Login(Option<String>),
     SignedIn(SessionInfo),
 }
 
@@ -26,6 +26,7 @@ pub fn App() -> Element {
     // Copies for the closures below; AppData is a bag of Copy signals.
     let events_data = data;
     let mut login_data = data;
+    let mut session_screen = screen;
 
     // Keep the sidebar's data current while the shell syncs. The
     // listeners live for the app's lifetime.
@@ -88,6 +89,12 @@ pub fn App() -> Element {
                 data.sync_status.set(status);
             })
             .await;
+            ipc::listen_event("session-ended", move |reason: String| {
+                // The shell wiped a dead session; land on the login
+                // screen with the reason the sync loop gave up.
+                session_screen.set(Screen::Login(Some(reason)));
+            })
+            .await;
             let mut media_data = data;
             ipc::listen_event("media-update", move |update: MediaUpdate| {
                 media_data.record_media_update(&update.mxc, update.state);
@@ -128,7 +135,7 @@ pub fn App() -> Element {
         wasm_bindgen_futures::spawn_local(async move {
             let next = match crate::ipc::resume_session().await {
                 Ok(Some(session)) => Screen::SignedIn(session),
-                _ => Screen::Login,
+                _ => Screen::Login(None),
             };
             screen.set(next);
         });
@@ -143,9 +150,12 @@ pub fn App() -> Element {
                     p { class: "muted", "Checking for a stored session…" }
                 }
             },
-            Screen::Login => rsx! {
+            Screen::Login(notice) => rsx! {
                 main { class: "shell",
                     h1 { "Taqueti" }
+                    if let Some(reason) = notice {
+                        p { class: "banner error", "Session ended — {reason}" }
+                    }
                     LoginView {
                         on_signed_in: Callback::new(move |session: SessionInfo| {
                             // A fresh session starts from a clean slate.
@@ -158,7 +168,7 @@ pub fn App() -> Element {
             Screen::SignedIn(session) => rsx! {
                 SignedInView {
                     session,
-                    on_signed_out: Callback::new(move |_| screen.set(Screen::Login)),
+                    on_signed_out: Callback::new(move |_| screen.set(Screen::Login(None))),
                 }
             },
         }

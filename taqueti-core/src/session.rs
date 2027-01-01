@@ -95,6 +95,16 @@ pub async fn logout(
     Ok(())
 }
 
+/// Wipe the session's local traces without touching the server: the SDK
+/// store first, then the credentials. A session the server already
+/// rejects cannot be invalidated over the network — element-web's soft
+/// logout is purely local — so this skips the token round-trip.
+pub fn wipe_local(secrets: &dyn SecretStore, sdk_store_dir: &Path) -> Result<(), LogoutError> {
+    remove_store(sdk_store_dir)?;
+    clear(secrets)?;
+    Ok(())
+}
+
 fn remove_store(dir: &Path) -> Result<(), LogoutError> {
     match std::fs::remove_dir_all(dir) {
         Ok(()) => Ok(()),
@@ -260,6 +270,18 @@ mod tests {
         let logouts = mock.requests_for("/_matrix/client/v3/logout");
         assert_eq!(logouts.len(), 1);
         assert_eq!(logouts[0].method, "POST");
+        assert!(load(&secrets).unwrap().is_none());
+        assert!(!store_dir.exists());
+    }
+
+    #[test]
+    fn wipe_local_clears_the_store_and_credentials_without_network() {
+        let (_dir, store_dir) = used_store_dir();
+        let secrets = MemorySecretStore::default();
+        save(&secrets, &fixture_session()).unwrap();
+
+        wipe_local(&secrets, &store_dir).unwrap();
+
         assert!(load(&secrets).unwrap().is_none());
         assert!(!store_dir.exists());
     }
