@@ -387,6 +387,10 @@ pub fn ComposerView() -> Element {
                     class: "composer-input",
                     placeholder: "Send a message…",
                     rows: 1,
+                    // Bound, so toggling the preview off (which
+                    // unmounts the textarea) restores the draft
+                    // instead of remounting an empty box.
+                    value: "{draft}",
                     oninput: on_input,
                     onkeydown: on_keydown,
                 }
