@@ -50,7 +50,9 @@ direct message with them. A joined room's ⋯ button marks it unread or
 read, or leaves it after a confirming question.
 
 Chatting works: open a room and the timeline loads with message grouping,
-day separators, an unread divider, and reply quotes. Send messages with
+day separators, an unread divider, and reply quotes. Threaded messages
+carry a reply-count chip under their root, kept fresh as replies arrive.
+Send messages with
 markdown (a preview shows exactly what will send), `/me` emotes, reply,
 edit, and react with emoji; your own sends show local echoes with
 sending/failed states and a retry button. Images and stickers render as

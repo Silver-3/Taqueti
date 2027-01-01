@@ -856,6 +856,8 @@ pub struct DisplayEvent {
     pub category: EventCategory,
     pub content: Option<DisplayContent>,
     pub reply_to: Option<ReplyPreview>,
+    /// Mirrors `taqueti_core::timeline::ThreadSummary`.
+    pub thread_summary: Option<ThreadSummary>,
     pub reactions: Vec<Reaction>,
     pub is_edited: bool,
     pub send_state: Option<SendState>,
@@ -1059,6 +1061,21 @@ pub struct ReplyPreview {
     pub event_id: String,
     pub sender_name: Option<String>,
     pub body: Option<String>,
+}
+
+/// A thread root's summary. Mirrors
+/// `taqueti_core::timeline::ThreadSummary`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ThreadSummary {
+    /// Replies in the thread, root excluded.
+    pub reply_count: u64,
+    /// True when the signed-in user replied in this thread.
+    pub participated: bool,
+    /// The thread's latest message-like event, when the server bundled
+    /// it; the target of "jump to latest" affordances.
+    pub latest_event_id: Option<String>,
+    /// Its plain-text body, for the chip's preview.
+    pub latest_body: Option<String>,
 }
 
 /// One reaction emoji on an event, with everyone who reacted. Mirrors

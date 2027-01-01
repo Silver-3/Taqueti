@@ -1179,6 +1179,31 @@ button.danger {
   color: #8a8a94;
 }
 
+/* -- thread chip (root events with a bundled thread aggregation) */
+
+.thread-chip {
+  align-items: center;
+  display: flex;
+  gap: 0.4rem;
+  margin-top: 0.25rem;
+  min-width: 0;
+}
+
+.thread-count {
+  color: #8a8a94;
+  flex-shrink: 0;
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.thread-preview {
+  color: #8a8a94;
+  font-size: 0.75rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .send-state {
   color: #8a8a94;
   font-size: 0.75rem;

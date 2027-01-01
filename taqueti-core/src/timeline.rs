@@ -74,6 +74,9 @@ pub struct DisplayEvent {
     pub content: Option<DisplayContent>,
     /// The event this one replies to, when known.
     pub reply_to: Option<ReplyPreview>,
+    /// The thread summary of a thread root, when the server bundled the
+    /// thread's aggregation — element's reply-count chip.
+    pub thread_summary: Option<ThreadSummary>,
     /// Reactions, one entry per distinct emoji key.
     pub reactions: Vec<Reaction>,
     /// True when an edit replaced this event's content.
@@ -218,6 +221,24 @@ pub struct ReplyPreview {
     pub body: Option<String>,
 }
 
+/// A thread root's summary — the data behind element's reply-count chip.
+/// It rides the server's bundled aggregation
+/// (`unsigned["m.relations"]["m.thread"]`); a root the server has not
+/// bundled carries no summary, so the chip waits for the aggregation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ThreadSummary {
+    /// Replies in the thread, root excluded.
+    pub reply_count: u64,
+    /// True when the signed-in user replied in this thread — element's
+    /// "My threads" filter reads the same flag from the aggregation.
+    pub participated: bool,
+    /// The thread's latest message-like event, when the server bundled
+    /// it; the target of "jump to latest" affordances.
+    pub latest_event_id: Option<String>,
+    /// Its plain-text body, for the chip's preview.
+    pub latest_body: Option<String>,
+}
+
 /// One reaction emoji on an event, with everyone who reacted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Reaction {
@@ -311,6 +332,9 @@ pub struct WindowEvent {
     pub content: WindowContent,
     /// The relation this event carries, if any.
     pub relation: Option<WindowRelation>,
+    /// A thread root's summary from the server's bundled aggregation;
+    /// replies and un-bundled roots carry `None`.
+    pub thread_summary: Option<ThreadSummary>,
     /// Local-echo state; `None` for server events.
     pub echo: Option<EchoState>,
     /// The authenticity shield for an encrypted delivery, when the
@@ -530,6 +554,14 @@ pub enum WindowRelation {
     Replacement {
         target: String,
         content: WindowContent,
+    },
+    /// A thread message: the thread's root event it belongs to, plus the
+    /// `m.in_reply_to` fallback — the thread's latest message when
+    /// `is_falling_back` (element's fallback for clients without thread
+    /// support), otherwise the event being replied to within the thread.
+    Thread {
+        root: String,
+        reply_to: Option<String>,
     },
     /// A reaction: `key` on the target event.
     Annotation { target: String, key: String },
@@ -866,8 +898,44 @@ impl TimelineWindow {
         for event in chunk {
             if let Some(window_event) = resolve_event(event, &names) {
                 let txn = transaction_id_of(event);
+                // A thread reply for a root already in the window bumps
+                // the root's summary: the server re-sends updated
+                // aggregations in later syncs but does not re-emit the
+                // root, so without the event cache the window keeps the
+                // count current itself. Repeat deliveries change nothing.
+                let fresh = !self
+                    .events
+                    .iter()
+                    .any(|existing| existing.event_id == window_event.event_id);
+                if fresh
+                    && let Some(WindowRelation::Thread { root, .. }) =
+                        window_event.relation.as_ref()
+                {
+                    self.bump_thread_summary(root, &window_event);
+                }
                 self.append_live(window_event, txn.as_deref());
             }
+        }
+    }
+
+    /// Re-derive a thread root's summary when one of its replies arrives
+    /// live. A root outside the window keeps its fetched count until the
+    /// next fetch reloads it.
+    fn bump_thread_summary(&mut self, root: &str, reply: &WindowEvent) {
+        let Some(root_event) = self.events.iter_mut().find(|event| event.event_id == root) else {
+            return;
+        };
+        let Some(summary) = root_event.thread_summary.as_mut() else {
+            return;
+        };
+        summary.reply_count += 1;
+        summary.latest_event_id = Some(reply.event_id.clone());
+        summary.latest_body = match &reply.content {
+            WindowContent::Message { body, .. } => Some(body.clone()),
+            _ => None,
+        };
+        if self.own_user.as_deref() == Some(reply.sender.as_str()) {
+            summary.participated = true;
         }
     }
 
@@ -1028,6 +1096,9 @@ fn resolve_event(
         }
     }?;
     resolved.shield = shield;
+    // Thread roots carry the server's bundled aggregation — the reply
+    // count, participation flag and latest message behind the chip.
+    resolved.thread_summary = thread_summary_of(event);
     // Link-preview bundles ride in content keys ruma drops, so they
     // parse from the raw JSON and attach to the text message.
     if let WindowContent::Message {
@@ -1048,6 +1119,30 @@ fn resolve_event(
         *raw_json = pretty_event_json(event.raw().json().get());
     }
     Some(resolved)
+}
+
+/// A thread root's summary from the server's bundled aggregation
+/// (`unsigned["m.relations"]["m.thread"]`). Roots the server has not
+/// bundled — ones this client just sent, or a server that does not
+/// aggregate — carry no summary, so the chip waits for the aggregation.
+fn thread_summary_of(event: &TimelineEvent) -> Option<ThreadSummary> {
+    let bundled = matrix_sdk::serde_helpers::extract_bundled_thread(event.raw())?;
+    let latest = &bundled.latest_event;
+    Some(ThreadSummary {
+        reply_count: widen(Some(&bundled.count)).unwrap_or(0),
+        participated: bundled.current_user_participated,
+        latest_event_id: latest
+            .get_field::<ruma::OwnedEventId>("event_id")
+            .ok()
+            .flatten()
+            .map(|id| id.to_string()),
+        latest_body: latest.deserialize().ok().and_then(|event| match event {
+            AnySyncMessageLikeEvent::RoomMessage(SyncMessageLikeEvent::Original(original)) => {
+                Some(original.content.body().to_string())
+            }
+            _ => None,
+        }),
+    })
 }
 
 /// The badge for a decrypted event's verification state, decorated the
@@ -1133,6 +1228,7 @@ impl EventBase {
             ts: self.ts,
             content,
             relation,
+            thread_summary: None,
             echo: None,
             shield: None,
         }
@@ -1238,6 +1334,7 @@ fn resolve_sync_timeline(
                                 ),
                             })
                         }
+                        Some(Relation::Thread(thread)) => Some(thread_window_relation(thread)),
                         _ => None,
                     };
                     Some(base.window_event(
@@ -1434,6 +1531,7 @@ fn resolve_plain_timeline(
                                 ),
                             })
                         }
+                        Some(Relation::Thread(thread)) => Some(thread_window_relation(thread)),
                         _ => None,
                     };
                     Some(base.window_event(
@@ -1571,11 +1669,25 @@ fn resolve_room_message(
                 content: new_content,
             })
         }
-        // Thread relations and custom relation types: phase 9+.
+        Some(Relation::Thread(thread)) => Some(thread_window_relation(thread)),
+        // Custom relation types: phase 9+.
         _ => None,
     };
 
     Some(base.window_event(message_content(&content.msgtype), relation))
+}
+
+/// The window relation of an `m.thread` relation: the thread's root, plus
+/// the `m.in_reply_to` fallback (the thread's latest message for
+/// unthreaded clients, or the event being replied to within the thread).
+fn thread_window_relation(thread: &ruma::events::relation::Thread) -> WindowRelation {
+    WindowRelation::Thread {
+        root: thread.event_id.to_string(),
+        reply_to: thread
+            .in_reply_to
+            .as_ref()
+            .map(|reply| reply.event_id.to_string()),
+    }
 }
 
 /// The display fields of a message: the msgtype string, the plain body,
@@ -2212,7 +2324,7 @@ fn build_snapshot(
                 }
                 hidden[index] = true; // redactions never render alone
             }
-            Some(WindowRelation::Reply { .. }) | None => {}
+            Some(WindowRelation::Reply { .. }) | Some(WindowRelation::Thread { .. }) | None => {}
         }
     }
 
@@ -2337,6 +2449,7 @@ fn build_snapshot(
             category,
             content: Some(display),
             reply_to,
+            thread_summary: event.thread_summary.clone(),
             reactions: reactions[index].clone(),
             is_edited: edited[index],
             send_state: event.echo.as_ref().map(SendState::from),
@@ -2587,6 +2700,7 @@ mod tests {
                 url_previews: Vec::new(),
             },
             relation: None,
+            thread_summary: None,
             echo: None,
             shield: None,
         }
@@ -2611,6 +2725,7 @@ mod tests {
                 raw_json: None,
             },
             relation: Some(relation),
+            thread_summary: None,
             echo: None,
             shield: None,
         }
@@ -2995,6 +3110,166 @@ mod tests {
         assert_eq!(fallback.body, None);
     }
 
+    // -- Threads -----------------------------------------------------------------
+
+    #[test]
+    fn thread_relations_resolve_from_the_wire() {
+        // The first message of a thread: a regular message carrying
+        // element's fallback reply for clients without thread support.
+        let event = live_event(
+            "$r1",
+            "@bob:example.org",
+            "first reply",
+            day_noon_ms(0),
+            Some(json!({
+                "rel_type": "m.thread",
+                "event_id": "$root",
+                "m.in_reply_to": {"event_id": "$root"},
+                "is_falling_back": true,
+            })),
+            None,
+        );
+        let resolved = resolve_event(&event, &HashMap::new()).expect("thread reply resolves");
+        match resolved.relation {
+            Some(WindowRelation::Thread { root, reply_to }) => {
+                assert_eq!(root, "$root");
+                assert_eq!(reply_to.as_deref(), Some("$root"));
+            }
+            other => panic!("expected a thread relation, got {other:?}"),
+        }
+
+        // A reply within the thread: the fallback points at the event
+        // being replied to, and `is_falling_back` stays unset.
+        let event = live_event(
+            "$r2",
+            "@alice:example.org",
+            "in-thread reply",
+            day_noon_ms(0),
+            Some(json!({
+                "rel_type": "m.thread",
+                "event_id": "$root",
+                "m.in_reply_to": {"event_id": "$r1"},
+            })),
+            None,
+        );
+        let resolved = resolve_event(&event, &HashMap::new()).expect("thread reply resolves");
+        match resolved.relation {
+            Some(WindowRelation::Thread { root, reply_to }) => {
+                assert_eq!(root, "$root");
+                assert_eq!(reply_to.as_deref(), Some("$r1"));
+            }
+            other => panic!("expected a thread relation, got {other:?}"),
+        }
+
+        // The legacy unstable relation type lands on the same variant.
+        let event = live_event(
+            "$r3",
+            "@bob:example.org",
+            "legacy thread",
+            day_noon_ms(0),
+            Some(json!({
+                "rel_type": "io.element.thread",
+                "event_id": "$root",
+            })),
+            None,
+        );
+        let resolved = resolve_event(&event, &HashMap::new()).expect("legacy thread resolves");
+        match resolved.relation {
+            Some(WindowRelation::Thread { root, reply_to }) => {
+                assert_eq!(root, "$root");
+                assert_eq!(reply_to, None);
+            }
+            other => panic!("expected a thread relation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn root_summaries_come_from_bundled_aggregations() {
+        // The server bundles the thread's aggregation into the root's
+        // unsigned data: count, participation and the latest message.
+        let event = live_event(
+            "$root",
+            "@bob:example.org",
+            "the root",
+            day_noon_ms(0),
+            None,
+            Some(json!({
+                "m.relations": {"m.thread": {
+                    "count": 5,
+                    "current_user_participated": true,
+                    "latest_event": {
+                        "type": "m.room.message",
+                        "event_id": "$r5",
+                        "sender": "@alice:example.org",
+                        "origin_server_ts": day_noon_ms(0),
+                        "content": {"msgtype": "m.text", "body": "latest here"}
+                    }
+                }}
+            })),
+        );
+        let resolved = resolve_event(&event, &HashMap::new()).expect("root resolves");
+        let summary = resolved.thread_summary.clone().expect("bundled summary");
+        assert_eq!(summary.reply_count, 5);
+        assert!(summary.participated);
+        assert_eq!(summary.latest_event_id.as_deref(), Some("$r5"));
+        assert_eq!(summary.latest_body.as_deref(), Some("latest here"));
+
+        // The snapshot carries the summary to the UI.
+        let snapshot = build_snapshot(
+            "!general:example.org",
+            std::slice::from_ref(&resolved),
+            false,
+            None,
+            None,
+        );
+        assert_eq!(snapshot.events[0].thread_summary, Some(summary));
+
+        // A root the server has not bundled carries no summary: the
+        // chip waits for the aggregation.
+        let bare = live_event(
+            "$bare",
+            "@bob:example.org",
+            "no thread",
+            day_noon_ms(0),
+            None,
+            None,
+        );
+        let resolved = resolve_event(&bare, &HashMap::new()).expect("bare resolves");
+        assert_eq!(resolved.thread_summary, None);
+    }
+
+    #[test]
+    fn thread_replies_render_inline_with_their_root() {
+        let noon = day_noon_ms(0);
+        let mut root = message_event("$root", "bob", noon, "the root");
+        root.thread_summary = Some(ThreadSummary {
+            reply_count: 1,
+            participated: false,
+            latest_event_id: Some("$r1".to_string()),
+            latest_body: Some("first reply".to_string()),
+        });
+        let mut reply = message_event("$r1", "alice", noon + 1000, "first reply");
+        reply.relation = Some(WindowRelation::Thread {
+            root: "$root".to_string(),
+            reply_to: Some("$root".to_string()),
+        });
+        let snapshot = build_snapshot("!general:example.org", &[root, reply], false, None, None);
+        // Element shows thread replies in the main timeline: both events
+        // render, and only the root carries the chip's summary.
+        assert_eq!(
+            event_ids(&snapshot),
+            vec!["$root".to_string(), "$r1".to_string()]
+        );
+        assert_eq!(
+            snapshot.events[0]
+                .thread_summary
+                .as_ref()
+                .map(|s| s.reply_count),
+            Some(1)
+        );
+        assert_eq!(snapshot.events[1].thread_summary, None);
+    }
+
     // -- Local echoes ------------------------------------------------------------
 
     #[test]
@@ -3198,6 +3473,7 @@ mod tests {
                 raw_json: None,
             },
             relation: None,
+            thread_summary: None,
             echo: None,
             shield: None,
         };
@@ -3910,6 +4186,7 @@ mod tests {
                 max_selections: 1,
             },
             relation: None,
+            thread_summary: None,
             echo: None,
             shield: None,
         }
@@ -3932,6 +4209,7 @@ mod tests {
                 labels: Vec::new(),
             },
             relation: None,
+            thread_summary: None,
             echo: None,
             shield: None,
         }
@@ -4256,6 +4534,34 @@ mod tests {
         )
     }
 
+    /// A live plaintext message with extra `content` and `unsigned` keys —
+    /// thread relations and bundled thread aggregations ride those.
+    fn live_event(
+        id: &str,
+        sender: &str,
+        body: &str,
+        ts: u64,
+        relates_to: Option<serde_json::Value>,
+        unsigned: Option<serde_json::Value>,
+    ) -> TimelineEvent {
+        let mut event = json!({
+            "type": "m.room.message",
+            "content": {"msgtype": "m.text", "body": body},
+            "event_id": id,
+            "sender": sender,
+            "origin_server_ts": ts,
+        });
+        if let Some(relates_to) = relates_to {
+            event["content"]["m.relates_to"] = relates_to;
+        }
+        if let Some(unsigned) = unsigned {
+            event["unsigned"] = unsigned;
+        }
+        TimelineEvent::from_plaintext(
+            ruma::serde::Raw::from_json_string(event.to_string()).expect("event JSON parses"),
+        )
+    }
+
     #[tokio::test]
     async fn absorb_live_replaces_echoes_and_resolves_names() {
         let mock = MockHomeserver::start();
@@ -4286,6 +4592,7 @@ mod tests {
                     url_previews: Vec::new(),
                 },
                 relation: None,
+                thread_summary: None,
                 echo: Some(EchoState::Sending),
                 shield: None,
             },
@@ -4360,5 +4667,81 @@ mod tests {
             transaction_id_of(&live_message("$y", "@bob:example.org", "y", now, None)),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn absorb_live_bumps_the_root_summary() {
+        let mock = MockHomeserver::start();
+        mock.route(SYNC_PATH, 200, ROOM_SYNC);
+        let client = signed_in_client(&mock.base_url()).await;
+        client.sync_once(SyncSettings::default()).await.unwrap();
+        let room = client
+            .get_room(&RoomId::parse("!general:example.org").unwrap())
+            .unwrap();
+
+        let mut window = TimelineWindow::new("!general:example.org");
+        window.set_own_user("@alice:example.org".parse().expect("user id parses"));
+        let now = now_millis();
+        // The root, fetched with the server's aggregation bundled.
+        let mut root = message_event("$root", "bob", now - 3000, "the root");
+        root.thread_summary = Some(ThreadSummary {
+            reply_count: 2,
+            participated: false,
+            latest_event_id: None,
+            latest_body: None,
+        });
+        window.append_live(root, None);
+
+        // Bob's reply arrives: the count ticks up and the latest message
+        // becomes the reply — bob is not the signed-in user, so
+        // participation stays false.
+        window
+            .absorb_live(
+                &room,
+                &[live_event(
+                    "$r1",
+                    "@bob:example.org",
+                    "first reply",
+                    now - 2000,
+                    Some(json!({
+                        "rel_type": "m.thread",
+                        "event_id": "$root",
+                        "m.in_reply_to": {"event_id": "$root"},
+                        "is_falling_back": true,
+                    })),
+                    None,
+                )],
+            )
+            .await;
+
+        // Alice replies too: her participation flips the flag.
+        let alice_reply = || {
+            live_event(
+                "$r2",
+                "@alice:example.org",
+                "my reply",
+                now - 1000,
+                Some(json!({
+                    "rel_type": "m.thread",
+                    "event_id": "$root",
+                    "m.in_reply_to": {"event_id": "$r1"},
+                })),
+                None,
+            )
+        };
+        window.absorb_live(&room, &[alice_reply()]).await;
+
+        // A repeat delivery changes nothing.
+        window.absorb_live(&room, &[alice_reply()]).await;
+
+        let snapshot = window.snapshot(None);
+        let summary = snapshot.events[0]
+            .thread_summary
+            .as_ref()
+            .expect("root summary");
+        assert_eq!(summary.reply_count, 4);
+        assert!(summary.participated);
+        assert_eq!(summary.latest_event_id.as_deref(), Some("$r2"));
+        assert_eq!(summary.latest_body.as_deref(), Some("my reply"));
     }
 }

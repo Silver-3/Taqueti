@@ -360,4 +360,14 @@ the Phase 4 section above.
   empty view. Server-side checks: the leave POST, the flag's account-data
   PUT, and — on a second account — that a declined invite vanishes from
   both lists.
+- Threads: send a message from a second account, then reply to it with
+  a thread relation (a thread-capable client, or a hand-sent
+  `m.relates_to` with `rel_type: m.thread`); once the homeserver bundles
+  the aggregation, the root's chip appears below the bubble — "1 reply",
+  then "2 replies" as replies arrive — with the latest message's
+  preview. The count ticks up live for replies that arrive while the
+  room is open (the window re-derives it locally; the server does not
+  re-emit the root). Server-side checks: the root event's
+  `unsigned["m.relations"]["m.thread"]` carrying the count, and the
+  reply's `m.relates_to` naming the root.
 

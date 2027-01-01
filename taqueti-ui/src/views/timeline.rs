@@ -612,6 +612,18 @@ fn MessageRow(event: &DisplayEvent, ctx: &RowContext) -> Element {
                         }
                     }
                 }
+                // The thread chip: element shows it on a root once the
+                // server has bundled the thread's aggregation.
+                if let Some(summary) = &event.thread_summary
+                    && summary.reply_count > 0
+                {
+                    div { class: "thread-chip",
+                        span { class: "thread-count", "{reply_count_label(summary.reply_count)}" }
+                        if let Some(body) = &summary.latest_body {
+                            span { class: "thread-preview", "{quote_snippet(body)}" }
+                        }
+                    }
+                }
                 if let Some(SendState::Failed { error }) = &event.send_state {
                     div { class: "send-state failed",
                         span { "Failed to send: {error}" }
@@ -1950,6 +1962,15 @@ pub(crate) fn quote_snippet(body: &str) -> String {
         format!("{}…", collapsed.chars().take(140).collect::<String>())
     } else {
         collapsed
+    }
+}
+
+/// Element's thread chip label: "1 reply" / "N replies".
+fn reply_count_label(count: u64) -> String {
+    if count == 1 {
+        "1 reply".to_string()
+    } else {
+        format!("{count} replies")
     }
 }
 
