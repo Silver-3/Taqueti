@@ -36,6 +36,7 @@ New reference material goes in `docs/`, not in this file. Add a row here when a 
 
 ## Docs
 
+- `PLAN.md` is a checklist: only tick the `[x]` boxes as work ships — never rewrite its bullets, append notes, or restructure it. Implementation detail goes in `docs/`.
 - Keep the docs current when you change behavior, add endpoints, or make decisions future agents would need to know — this file for the core rules, the relevant `docs/` file for the detail — and auto-commit those doc updates as part of the change.
 - Keep AGENTS.md thin: new reference material goes in `docs/`, not here.
 - Keep `README.md` current — it's the user-facing face (features, setup). Update it in the same commit whenever user-visible behavior changes.
