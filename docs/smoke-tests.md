@@ -22,8 +22,10 @@ and any *expected-but-alarming* output so later runs don't chase it as a
 regression.
 
 Items that assume two clients — typing, DMs, invites, poll tallies, SAS
-verification, key restore — need a second signed-in instance: run another
-`cargo tauri dev` under a different `XDG_CONFIG_HOME`; the config's
+verification, key restore — need a second signed-in instance. Two
+`cargo tauri dev` runs from one checkout fight over dx serve's fixed
+port 1420, so build once (`cargo tauri build`) and run the `taqueti`
+binary a second time under a different `XDG_CONFIG_HOME`; the config's
 `profile` key selects the data dir, and two instances must not share one.
 
 ## Phase 4 — sync & room list
