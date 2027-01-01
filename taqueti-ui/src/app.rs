@@ -4,7 +4,7 @@ use dioxus::prelude::*;
 
 use crate::ipc::{
     self, MediaUpdate, RoomListSnapshot, SessionInfo, SyncStatus, TimelineSnapshot, TypingUpdate,
-    UploadUpdate,
+    UploadUpdate, VerificationSummary,
 };
 use crate::store::AppData;
 use crate::views::login::LoginView;
@@ -24,27 +24,27 @@ pub fn App() -> Element {
     let data = use_context_provider(AppData::default);
 
     // Copies for the closures below; AppData is a bag of Copy signals.
-    let events_data = data.clone();
-    let mut login_data = data.clone();
+    let events_data = data;
+    let mut login_data = data;
 
     // Keep the sidebar's data current while the shell syncs. The
     // listeners live for the app's lifetime.
     use_effect(move || {
-        let mut data = events_data.clone();
+        let mut data = events_data;
         wasm_bindgen_futures::spawn_local(async move {
-            let mut rooms_data = data.clone();
+            let mut rooms_data = data;
             ipc::listen_event("room-list-update", move |snapshot: RoomListSnapshot| {
                 // FnMut: mutate the captured store, never move out of the
                 // event payload.
                 rooms_data.rooms.set(snapshot.rooms.clone());
-                let rooms_data = rooms_data.clone();
+                let rooms_data = rooms_data;
                 wasm_bindgen_futures::spawn_local(async move {
                     let mut data = rooms_data;
                     data.reload_spaces().await;
                 });
             })
             .await;
-            let mut timeline_data = data.clone();
+            let mut timeline_data = data;
             ipc::listen_event("timeline-update", move |snapshot: TimelineSnapshot| {
                 // The shell emits for the selected room only; a late
                 // event from a room the user already left must not
@@ -66,12 +66,12 @@ pub fn App() -> Element {
                 data.sync_status.set(status);
             })
             .await;
-            let mut media_data = data.clone();
+            let mut media_data = data;
             ipc::listen_event("media-update", move |update: MediaUpdate| {
                 media_data.record_media_update(&update.mxc, update.state);
             })
             .await;
-            let mut upload_data = data.clone();
+            let mut upload_data = data;
             ipc::listen_event("upload-update", move |update: UploadUpdate| {
                 // Progress for a room the user already left is dropped.
                 let selected = upload_data.selected_room.read().clone();
@@ -79,6 +79,14 @@ pub fn App() -> Element {
                     upload_data.upload.set(Some(update));
                 }
             })
+            .await;
+            let verification_data = data;
+            ipc::listen_event(
+                "verification-update",
+                move |summary: VerificationSummary| {
+                    verification_data.record_verification(summary);
+                },
+            )
             .await;
         });
     });

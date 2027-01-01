@@ -56,7 +56,7 @@ pub fn TimelineView(own_user: String) -> Element {
 
     // Row actions: reply and edit hand the target to the composer, react
     // and retry go straight to the shell.
-    let mut reply_data = data.clone();
+    let mut reply_data = data;
     let on_reply = Callback::new(move |event: DisplayEvent| {
         reply_data.reply_target.set(Some(ComposerTarget {
             event_id: event.event_id.clone(),
@@ -67,7 +67,7 @@ pub fn TimelineView(own_user: String) -> Element {
         reply_data.edit_target.set(None);
         picker_open.set(None);
     });
-    let mut edit_data = data.clone();
+    let mut edit_data = data;
     let on_edit = Callback::new(move |event: DisplayEvent| {
         edit_data.edit_target.set(Some(ComposerTarget {
             event_id: event.event_id.clone(),
@@ -104,13 +104,13 @@ pub fn TimelineView(own_user: String) -> Element {
 
     // Selecting a room loads its timeline; the store drops replies from
     // rooms the user already left.
-    let selection_data = data.clone();
+    let selection_data = data;
     use_effect(move || {
         let selected = selection_data.selected_room.read().clone();
         let Some(room) = selected else {
             return;
         };
-        let mut data = selection_data.clone();
+        let mut data = selection_data;
         wasm_bindgen_futures::spawn_local(async move {
             data.select_room(&room).await;
         });
@@ -119,7 +119,7 @@ pub fn TimelineView(own_user: String) -> Element {
     // Every snapshot lands here: a fresh room starts at the bottom, an
     // older page restores the position it displaced, and events arriving
     // while the reader is up the timeline feed the counter.
-    let timeline_data = data.clone();
+    let timeline_data = data;
     use_effect(move || {
         let snapshot = timeline_data.timeline.read().clone();
         let Some(snapshot) = snapshot else {
@@ -181,7 +181,7 @@ pub fn TimelineView(own_user: String) -> Element {
     // all; videos play from the full file; animated images swap to it
     // on hover. Progress and the outcome arrive as `media-update`
     // events. File rows stay text until their click asks for the file.
-    let mut media_data = data.clone();
+    let mut media_data = data;
     use_effect(move || {
         let Some(snapshot) = media_data.timeline.read().clone() else {
             // The room changed: nothing from the old timeline is asked
@@ -245,16 +245,16 @@ pub fn TimelineView(own_user: String) -> Element {
             }
         }
         for (event_id, full) in requests {
-            spawn_media_request(media_data.clone(), event_id, full);
+            spawn_media_request(media_data, event_id, full);
         }
         for (event_id, link) in preview_requests {
-            spawn_preview_request(media_data.clone(), event_id, link);
+            spawn_preview_request(media_data, event_id, link);
         }
     });
 
     // Scrolling: track the bottom edge — reaching it counts as reading —
     // and fetch the next older page when the reader reaches the top.
-    let scroll_data = data.clone();
+    let scroll_data = data;
     let on_scroll = move |_| {
         let Some(element) = scroll_element() else {
             return;
@@ -276,7 +276,7 @@ pub fn TimelineView(own_user: String) -> Element {
             loading_older.set(true);
             anchor.set(Some((element.scroll_height(), top)));
             let room = scroll_data.selected_room.peek().clone();
-            let mut data = scroll_data.clone();
+            let mut data = scroll_data;
             wasm_bindgen_futures::spawn_local(async move {
                 match ipc::load_older_messages().await {
                     Ok(snapshot) => {
@@ -729,7 +729,6 @@ fn PollOptionRow(
         0
     };
     let onclick = {
-        let data = data.clone();
         let event_id = event_id.clone();
         let answer_id = answer.id.clone();
         let answer_text = answer.text.clone();
@@ -739,7 +738,7 @@ fn PollOptionRow(
             if ended || checked {
                 return;
             }
-            let mut data = data.clone();
+            let mut data = data;
             let event_id = event_id.clone();
             let answer_id = answer_id.clone();
             let answer_text = answer_text.clone();
@@ -938,7 +937,7 @@ fn ImageTile(event: DisplayEvent, media: DisplayMedia, sticker: bool) -> Element
     let show_full = hovered && gif && animated_src.is_some();
 
     // Clicking an image opens the lightbox on it; stickers stay put.
-    let click_data = data.clone();
+    let click_data = data;
     let click_event = event.clone();
     let on_click = move |_: Event<MouseData>| {
         if !sticker {
@@ -970,7 +969,7 @@ fn ImageTile(event: DisplayEvent, media: DisplayMedia, sticker: bool) -> Element
             " failed",
             rsx! {
                 span { class: "media-error", "Couldn't load media: {error}" }
-                {media_retry_button(data.clone(), event.event_id.clone(), false)}
+                {media_retry_button(data, event.event_id.clone(), false)}
             },
         ),
         Some(MediaState::Downloading { received, total }) => (
@@ -1029,10 +1028,8 @@ fn FileRow(event: DisplayEvent, media: Option<DisplayMedia>) -> Element {
     };
 
     let on_click = {
-        let data = data.clone();
         let event_id = event.event_id.clone();
         move |_| {
-            let data = data.clone();
             let event_id = event_id.clone();
             wasm_bindgen_futures::spawn_local(async move {
                 // Ask for the file first so the row can show the
@@ -1088,7 +1085,7 @@ fn AudioMessage(event: DisplayEvent, media: DisplayMedia) -> Element {
 
     // The hidden element's events drive the player's face.
     let on_play = {
-        let mut data = data.clone();
+        let mut data = data;
         let event_id = event.event_id.clone();
         move |_| {
             // The room plays one audio message at a time: pausing the
@@ -1262,7 +1259,7 @@ fn AudioMessage(event: DisplayEvent, media: DisplayMedia) -> Element {
                 },
                 Some(MediaState::Failed { error }) => rsx! {
                     span { class: "media-error", "Couldn't load audio: {error}" }
-                    {media_retry_button(data.clone(), event.event_id.clone(), true)}
+                    {media_retry_button(data, event.event_id.clone(), true)}
                 },
                 Some(MediaState::Downloading { received, total }) => rsx! {
                     span { class: "media-progress", "{progress_label(*received, *total)}" }
@@ -1317,7 +1314,7 @@ fn VideoMessage(event: DisplayEvent, media: DisplayMedia) -> Element {
         }
         Some(MediaState::Failed { error }) => rsx! {
             span { class: "media-error", "Couldn't load video: {error}" }
-            {media_retry_button(data.clone(), event.event_id.clone(), true)}
+            {media_retry_button(data, event.event_id.clone(), true)}
         },
         Some(MediaState::Downloading { received, total }) => rsx! {
             {poster_face(&media, poster)}
@@ -1365,7 +1362,7 @@ fn media_retry_button(data: AppData, event_id: String, full: bool) -> Element {
                 move |evt: Event<MouseData>| {
                     // The retry is not the media's own click action.
                     evt.stop_propagation();
-                    spawn_media_request(data.clone(), event_id.clone(), full)
+                    spawn_media_request(data, event_id.clone(), full)
                 }
             },
             "Retry"

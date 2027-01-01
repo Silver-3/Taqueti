@@ -101,6 +101,53 @@ pub async fn bootstrap_cross_signing(password: &str) -> Result<(), String> {
     call("bootstrap_cross_signing", &json!({ "password": password })).await
 }
 
+/// The verification flows still going on.
+pub async fn list_verifications() -> Result<Vec<VerificationSummary>, String> {
+    call_no_args("list_verifications").await
+}
+
+/// Start SAS verification with one of the account's devices.
+pub async fn start_verification(
+    user_id: &str,
+    device_id: &str,
+) -> Result<VerificationSummary, String> {
+    call(
+        "start_verification",
+        &json!({ "userId": user_id, "deviceId": device_id }),
+    )
+    .await
+}
+
+/// Accept an incoming verification request.
+pub async fn accept_verification(flow_id: &str) -> Result<(), String> {
+    call("accept_verification", &json!({ "flowId": flow_id })).await
+}
+
+/// Decline an incoming verification request.
+pub async fn decline_verification(flow_id: &str) -> Result<(), String> {
+    call("decline_verification", &json!({ "flowId": flow_id })).await
+}
+
+/// Start the short-auth-string comparison once both sides are ready.
+pub async fn start_sas(flow_id: &str) -> Result<(), String> {
+    call("start_sas", &json!({ "flowId": flow_id })).await
+}
+
+/// Confirm that the compared short auth strings match.
+pub async fn confirm_sas(flow_id: &str) -> Result<(), String> {
+    call("confirm_sas", &json!({ "flowId": flow_id })).await
+}
+
+/// Report that the compared short auth strings do not match.
+pub async fn mismatch_sas(flow_id: &str) -> Result<(), String> {
+    call("mismatch_sas", &json!({ "flowId": flow_id })).await
+}
+
+/// Cancel the short-auth-string comparison.
+pub async fn cancel_sas(flow_id: &str) -> Result<(), String> {
+    call("cancel_sas", &json!({ "flowId": flow_id })).await
+}
+
 /// Sign out: invalidate the token and wipe the local session.
 pub async fn logout() -> Result<(), String> {
     call_no_args("logout").await
@@ -415,6 +462,44 @@ pub struct SessionDevice {
     /// Cross-signing verification, `None` when the crypto store has never
     /// seen the device — mirrors `taqueti_core::devices::SessionDevice`.
     pub is_verified: Option<bool>,
+}
+
+/// The stage a verification flow is at. Mirrors
+/// `taqueti_core::verification::VerificationPhase`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationPhase {
+    WaitingForAcceptance,
+    AwaitingDecision,
+    Ready,
+    SasPending,
+    Compare,
+    AwaitingPartner,
+    Verified,
+    Cancelled,
+}
+
+/// One emoji of the short auth string. Mirrors
+/// `taqueti_core::verification::SasEmojiEntry`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SasEmojiEntry {
+    pub symbol: String,
+    pub description: String,
+}
+
+/// Everything the UI knows about one verification flow. Mirrors
+/// `taqueti_core::verification::VerificationSummary`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct VerificationSummary {
+    pub flow_id: String,
+    pub other_user_id: String,
+    pub device_id: Option<String>,
+    pub phase: VerificationPhase,
+    pub we_started: bool,
+    pub is_self_verification: bool,
+    pub emojis: Option<Vec<SasEmojiEntry>>,
+    pub decimals: Option<[u16; 3]>,
+    pub cancel_reason: Option<String>,
 }
 
 /// A timeline ready to render. Mirrors

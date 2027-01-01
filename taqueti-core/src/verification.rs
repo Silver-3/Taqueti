@@ -190,6 +190,12 @@ impl VerificationHub {
             .collect()
     }
 
+    /// Forget every flow without reporting them — the client they belong
+    /// to is going away (logout), and the next sign-in starts clean.
+    pub fn reset(&self) {
+        self.flows.lock().unwrap().clear();
+    }
+
     fn request(&self, flow_id: &str) -> Option<VerificationRequest> {
         let flows = self.flows.lock().unwrap();
         flows.get(flow_id)?.request.clone()
@@ -658,6 +664,33 @@ mod tests {
         let cancels =
             mock.requests_for("/_matrix/client/v3/sendToDevice/m.key.verification.cancel/");
         assert_eq!(cancels.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reset_forgets_flows_without_reporting_them() {
+        let mock = MockHomeserver::start();
+        mock.route_prefix("/_matrix/client/v3/sendToDevice/", 200, "{}");
+        let client = mock_hs::signed_in_client(&mock.base_url()).await;
+        let (collected, sink) = collecting_sink();
+        let hub = VerificationHub::new(sink);
+        hub.attach(&client);
+
+        let summary = start_verification(
+            &client,
+            &hub,
+            client.user_id().unwrap(),
+            &ruma::owned_device_id!("DEV1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hub.list().len(), 1);
+
+        hub.reset();
+
+        assert!(hub.list().is_empty());
+        assert!(hub.summary(&summary.flow_id).is_none());
+        // The reset is silent: only the tracking summary reached the sink.
+        assert_eq!(collected.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

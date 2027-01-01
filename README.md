@@ -17,9 +17,12 @@ tokens live in the OS keyring, never in plaintext. The signed-in view lists
 every device you are signed in on with last-seen info and whether it is
 cross-signing verified, signs out individual
 sessions (password-confirmed, as the homeserver requires), sets up
-cross-signing so your devices can verify each other, and signs out of
-Taqueti itself, wiping local data. After sign-in the app syncs (sliding
-sync where the homeserver supports it, sync v2 otherwise) and shows the
+cross-signing so your devices can verify each other, and verifies a
+session with the emoji-comparison flow element uses — an incoming request
+raises a banner, and the comparison dialog walks you through matching
+emojis and decimals. Signing out of Taqueti itself wipes local data.
+After sign-in the app syncs (sliding sync where the homeserver supports
+it, sync v2 otherwise) and shows the
 room list: invites, favourites, DMs, spaces as folders, unread and mention
 counts.
 

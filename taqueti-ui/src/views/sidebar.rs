@@ -23,20 +23,19 @@ pub fn Sidebar(
     let mut error = use_signal(|| None::<String>);
     let expanded_spaces = use_signal(Vec::<String>::new);
 
-    // Signals are Copy; pull the handles the closures need out of the
-    // store (AppData clones are cheap bags of signal handles). The clones
-    // happen in the closure bodies: an `async move` block would move the
-    // capture itself, which an FnMut closure forbids.
-    let mount_data = data.clone();
-    let select_data = data.clone();
-    let logout_data = data.clone();
+    // AppData is a bag of Copy signals, so the closures below get their
+    // own copies; the `mut` bindings inside them serve the store's
+    // `&mut self` helpers.
+    let mount_data = data;
+    let select_data = data;
+    let logout_data = data;
     let mut filter = data.filter;
     let mut selected_room = data.selected_room;
 
     // Load rooms, spaces and the sync state on mount; the shell's events
     // (wired in `App`) keep them current afterwards.
     use_effect(move || {
-        let mut data = mount_data.clone();
+        let mut data = mount_data;
         wasm_bindgen_futures::spawn_local(async move {
             data.reload().await;
             data.load_sync_status().await;
@@ -66,7 +65,7 @@ pub fn Sidebar(
         .collect();
 
     let on_select_space = Callback::new(move |space_id: Option<String>| {
-        let mut data = select_data.clone();
+        let mut data = select_data;
         wasm_bindgen_futures::spawn_local(async move {
             data.select_space(space_id).await;
         });
@@ -135,7 +134,7 @@ pub fn Sidebar(
                                     }
                                     busy.set(true);
                                     error.set(None);
-                                    let mut data = logout_data.clone();
+                                    let mut data = logout_data;
                                     wasm_bindgen_futures::spawn_local(async move {
                                         match ipc::logout().await {
                                             // The shell wiped everything; the app
@@ -314,8 +313,10 @@ fn SpaceBranch(
 }
 
 /// The session/device management dialog, opened from the account menu.
+/// `user_id` is the signed-in account — the one a device verification
+/// request targets.
 #[component]
-pub fn SessionsDialog(on_close: Callback) -> Element {
+pub fn SessionsDialog(user_id: String, on_close: Callback) -> Element {
     let devices = use_signal(Vec::<SessionDevice>::new);
     let devices_error = use_signal(|| None::<String>);
     // The device whose sign-out is being confirmed, if any.
@@ -333,7 +334,14 @@ pub fn SessionsDialog(on_close: Callback) -> Element {
         wasm_bindgen_futures::spawn_local(load_devices(devices, devices_error));
     });
 
-    let devices_now = devices.read().cloned();
+    // Pair each device with its id so the row gets a stable key without
+    // borrowing the device it moves into the component.
+    let device_rows: Vec<(String, SessionDevice)> = devices
+        .read()
+        .clone()
+        .into_iter()
+        .map(|device| (device.device_id.clone(), device))
+        .collect();
     let devices_error_now = devices_error.read().cloned();
     let confirming_now = confirming.read().cloned();
     let confirm_password_value = confirm_password.read().to_string();
@@ -354,39 +362,19 @@ pub fn SessionsDialog(on_close: Callback) -> Element {
                 if let Some(message) = &devices_error_now {
                     p { class: "error", "{message}" }
                 }
-                if devices_now.is_empty() && devices_error_now.is_none() {
+                if device_rows.is_empty() && devices_error_now.is_none() {
                     p { class: "muted", "Loading sessions…" }
                 }
-                for device in devices_now {
-                    div { key: "{device.device_id}", class: "device",
-                        div { class: "device-main",
-                            span { class: "device-name",
-                                {
-                                    device.display_name.clone()
-                                        .unwrap_or(device.device_id.clone())
-                                }
-                            }
-                            if device.is_current {
-                                span { class: "badge", "This device" }
-                            }
-                        }
-                        span {
-                            class: "device-meta",
-                            "{verification_text(&device)} · {last_seen_text(&device)}"
-                        }
-                        if !device.is_current {
-                            button {
-                                class: "link danger",
-                                onclick: move |_| {
-                                    let device_id = device.device_id.clone();
-                                    cross_signing_prompt.set(false);
-                                    confirming.set(Some(device_id));
-                                    confirm_password.set(String::new());
-                                    error.set(None);
-                                },
-                                "Sign out"
-                            }
-                        }
+                for (device_id, device) in device_rows {
+                    DeviceRow {
+                        key: "{device_id}",
+                        device,
+                        user_id: user_id.clone(),
+                        confirming,
+                        confirm_password,
+                        cross_signing_prompt,
+                        error,
+                        on_close,
                     }
                 }
 
@@ -500,6 +488,96 @@ pub fn SessionsDialog(on_close: Callback) -> Element {
                     class: "link",
                     onclick: move |_| on_close.call(()),
                     "Close"
+                }
+            }
+        }
+    }
+}
+
+/// One session/device row: identity, trust state, and the actions for the
+/// devices the user does not operate — verification start and sign-out.
+/// Each button gets its own id binding: two `move` closures cannot share
+/// one capture.
+#[component]
+fn DeviceRow(
+    device: SessionDevice,
+    user_id: String,
+    mut confirming: Signal<Option<String>>,
+    mut confirm_password: Signal<String>,
+    mut cross_signing_prompt: Signal<bool>,
+    mut error: Signal<Option<String>>,
+    on_close: Callback,
+) -> Element {
+    let data = use_context::<AppData>();
+    let mut verifying = use_signal(|| false);
+
+    let signout_id = device.device_id.clone();
+    let verify_id = device.device_id.clone();
+
+    let is_current = device.is_current;
+    // Element flattens the tri-state here: a device the crypto store has
+    // never seen counts as unverified, so it can be verified too.
+    let show_verify = device.is_verified != Some(true);
+    let name = device
+        .display_name
+        .clone()
+        .unwrap_or(device.device_id.clone());
+    let meta = format!(
+        "{} · {}",
+        verification_text(&device),
+        last_seen_text(&device)
+    );
+    let verifying_now = *verifying.read();
+
+    rsx! {
+        div { class: "device",
+            div { class: "device-main",
+                span { class: "device-name", "{name}" }
+                if is_current {
+                    span { class: "badge", "This device" }
+                }
+            }
+            span { class: "device-meta", "{meta}" }
+            if !is_current {
+                div { class: "device-actions",
+                    if show_verify {
+                        button {
+                            class: "link",
+                            disabled: verifying_now,
+                            onclick: move |_| {
+                                if *verifying.read() {
+                                    return;
+                                }
+                                verifying.set(true);
+                                let user = user_id.clone();
+                                let device_id = verify_id.clone();
+                                wasm_bindgen_futures::spawn_local(async move {
+                                    match ipc::start_verification(&user, &device_id).await {
+                                        Ok(summary) => {
+                                            let flow_id = summary.flow_id.clone();
+                                            data.record_verification(summary);
+                                            data.show_verification(flow_id);
+                                            // The verification flow takes over the screen.
+                                            on_close.call(());
+                                        }
+                                        Err(message) => error.set(Some(message)),
+                                    }
+                                    verifying.set(false);
+                                });
+                            },
+                            if verifying_now { "Starting…" } else { "Verify" }
+                        }
+                    }
+                    button {
+                        class: "link danger",
+                        onclick: move |_| {
+                            cross_signing_prompt.set(false);
+                            confirming.set(Some(signout_id.clone()));
+                            confirm_password.set(String::new());
+                            error.set(None);
+                        },
+                        "Sign out"
+                    }
                 }
             }
         }

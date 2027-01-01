@@ -28,6 +28,7 @@ use taqueti_core::{
     session::{self, PersistedSession},
     spaces, sync,
     timeline::{MediaInfo, PAGE_SIZE, TimelineFetch, TimelineSnapshot, TimelineWindow},
+    verification::{self, VerificationHub, VerificationSummary},
 };
 use tauri::{Emitter, State};
 use tokio::sync::broadcast;
@@ -63,11 +64,28 @@ pub struct ShellState {
     /// Each bundled sticker's uploaded mxc, so a sticker uploads once
     /// per session; plaintext URIs only.
     sticker_cache: Mutex<HashMap<String, ruma::OwnedMxcUri>>,
+    /// Live SAS verification flows; the sink forwards each summary to the
+    /// UI as a `verification-update` event.
+    verification: Arc<VerificationHub>,
+    verification_tx: broadcast::Sender<VerificationSummary>,
 }
 
 impl ShellState {
+    /// The verification hub plus the sender its sink reports summaries
+    /// through; [`ShellState::start_verification_forwarder`] drains the
+    /// channel into UI events.
+    fn verification_pair() -> (Arc<VerificationHub>, broadcast::Sender<VerificationSummary>) {
+        let (verification_tx, _) = broadcast::channel(64);
+        let sink_tx = verification_tx.clone();
+        let verification = VerificationHub::new(move |summary| {
+            let _ = sink_tx.send(summary);
+        });
+        (verification, verification_tx)
+    }
+
     /// State for a profile, secrets in the OS keyring.
     pub fn new(paths: &Paths, profile: &str, media_cache: MediaCache) -> Self {
+        let (verification, verification_tx) = Self::verification_pair();
         Self {
             secrets: Arc::new(KeyringStore::for_profile(profile)),
             sdk_store_dir: paths.sdk_store_dir(profile),
@@ -76,6 +94,8 @@ impl ShellState {
             timelines: TimelineHub::default(),
             media: MediaQueue::new(media_cache),
             sticker_cache: Mutex::new(HashMap::new()),
+            verification,
+            verification_tx,
         }
     }
 
@@ -88,6 +108,7 @@ impl ShellState {
         secrets: Arc<dyn SecretStore>,
         media_cache: MediaCache,
     ) -> Self {
+        let (verification, verification_tx) = Self::verification_pair();
         Self {
             secrets,
             sdk_store_dir: paths.sdk_store_dir(profile),
@@ -96,6 +117,8 @@ impl ShellState {
             timelines: TimelineHub::default(),
             media: MediaQueue::new(media_cache),
             sticker_cache: Mutex::new(HashMap::new()),
+            verification,
+            verification_tx,
         }
     }
 
@@ -120,13 +143,45 @@ impl ShellState {
         });
     }
 
+    /// Forward verification summaries to the UI as `verification-update`
+    /// events. Started once at launch; the task ends when the app drops
+    /// its receiver at shutdown.
+    pub fn start_verification_forwarder(&self, app: &tauri::AppHandle) {
+        let mut updates = self.verification_tx.subscribe();
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                match updates.recv().await {
+                    Ok(summary) => {
+                        let _ = app.emit("verification-update", &summary);
+                    }
+                    // A slow UI must not kill the forwarder: the dropped
+                    // summaries are stale snapshots a later one replaces.
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
     /// The live client, if signed in. [`Client`] clones are cheap.
     pub fn client(&self) -> Option<Client> {
         self.client.lock().unwrap().clone()
     }
 
     fn set_client(&self, client: Option<Client>) {
-        *self.client.lock().unwrap() = client;
+        match client {
+            // The hub's event handlers belong to the client they track;
+            // a new client means fresh flows.
+            Some(client) => {
+                self.verification.attach(&client);
+                *self.client.lock().unwrap() = Some(client);
+            }
+            None => {
+                self.verification.reset();
+                *self.client.lock().unwrap() = None;
+            }
+        }
     }
 
     /// Start the sync loop for the live client and forward its progress to
@@ -667,6 +722,89 @@ pub async fn bootstrap_cross_signing(
 ) -> Result<(), String> {
     let client = state.client().ok_or("not signed in")?;
     encryption::bootstrap_cross_signing(&client, &password)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// The verification flows still going on, for the sessions dialog and the
+/// incoming-request banner.
+#[tauri::command]
+pub async fn list_verifications(
+    state: State<'_, ShellState>,
+) -> Result<Vec<VerificationSummary>, String> {
+    Ok(state.verification.list())
+}
+
+/// Start SAS verification with one of the account's devices — the "verify
+/// this session" entry point in the sessions list.
+#[tauri::command]
+pub async fn start_verification(
+    state: State<'_, ShellState>,
+    user_id: String,
+    device_id: String,
+) -> Result<VerificationSummary, String> {
+    let client = state.client().ok_or("not signed in")?;
+    let user =
+        <&ruma::UserId>::try_from(user_id.as_str()).map_err(|_| "that is not a valid user id")?;
+    // Device ids carry no syntax the store would reject, so the owned
+    // conversion is infallible.
+    let device = ruma::OwnedDeviceId::from(device_id.as_str());
+    verification::start_verification(&client, &state.verification, user, &device)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Accept an incoming verification request.
+#[tauri::command]
+pub async fn accept_verification(
+    state: State<'_, ShellState>,
+    flow_id: String,
+) -> Result<(), String> {
+    verification::accept_request(&state.verification, &flow_id)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Decline an incoming verification request.
+#[tauri::command]
+pub async fn decline_verification(
+    state: State<'_, ShellState>,
+    flow_id: String,
+) -> Result<(), String> {
+    verification::decline_request(&state.verification, &flow_id)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Start the short-auth-string comparison once both sides are ready.
+#[tauri::command]
+pub async fn start_sas(state: State<'_, ShellState>, flow_id: String) -> Result<(), String> {
+    verification::start_sas(&state.verification, &flow_id)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Confirm that the compared short auth strings match.
+#[tauri::command]
+pub async fn confirm_sas(state: State<'_, ShellState>, flow_id: String) -> Result<(), String> {
+    verification::sas_confirm(&state.verification, &flow_id)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Report that the compared short auth strings do not match, cancelling
+/// the flow.
+#[tauri::command]
+pub async fn mismatch_sas(state: State<'_, ShellState>, flow_id: String) -> Result<(), String> {
+    verification::sas_mismatch(&state.verification, &flow_id)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Cancel the short-auth-string comparison.
+#[tauri::command]
+pub async fn cancel_sas(state: State<'_, ShellState>, flow_id: String) -> Result<(), String> {
+    verification::sas_cancel(&state.verification, &flow_id)
         .await
         .map_err(|source| source.to_string())
 }

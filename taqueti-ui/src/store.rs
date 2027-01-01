@@ -9,7 +9,10 @@ use std::collections::HashMap;
 
 use dioxus::prelude::*;
 
-use crate::ipc::{self, MediaState, RoomListItem, SpaceNode, SyncStatus, TimelineSnapshot};
+use crate::ipc::{
+    self, MediaState, RoomListItem, SpaceNode, SyncStatus, TimelineSnapshot, VerificationPhase,
+    VerificationSummary,
+};
 
 /// What the composer is replying to or editing: enough to quote the
 /// message and carry its reply relation.
@@ -41,7 +44,7 @@ pub struct Lightbox {
     pub index: usize,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct AppData {
     /// The room list, in display order.
     pub rooms: Signal<Vec<RoomListItem>>,
@@ -85,6 +88,11 @@ pub struct AppData {
     /// The upload in flight, if any — the composer's upload row. The
     /// filename arrives with the first byte-progress event.
     pub upload: Signal<Option<ipc::UploadUpdate>>,
+    /// The verification flows still going on, mirrored from the shell's
+    /// `verification-update` events.
+    pub verifications: Signal<Vec<VerificationSummary>>,
+    /// The flow the verification dialog is showing, if any.
+    pub open_verification: Signal<Option<String>>,
 }
 
 impl Default for AppData {
@@ -110,6 +118,8 @@ impl Default for AppData {
             lightbox: Signal::new(None),
             now_playing: Signal::new(None),
             upload: Signal::new(None),
+            verifications: Signal::new(Vec::new()),
+            open_verification: Signal::new(None),
         }
     }
 }
@@ -208,6 +218,67 @@ impl AppData {
         }
     }
 
+    /// Track a verification flow's latest summary: upsert by flow id. A
+    /// concluded flow leaves the mirror at once unless the dialog is
+    /// showing it — the dialog renders the result, then closes.
+    pub fn record_verification(&self, summary: VerificationSummary) {
+        let concluded = matches!(
+            summary.phase,
+            VerificationPhase::Verified | VerificationPhase::Cancelled
+        );
+        let mut verifications = self.verifications;
+        let open_verification = self.open_verification;
+        {
+            let mut flows = verifications.write();
+            match flows
+                .iter_mut()
+                .position(|flow| flow.flow_id == summary.flow_id)
+            {
+                Some(index) => flows[index] = summary.clone(),
+                None => flows.push(summary.clone()),
+            }
+        }
+        if concluded && open_verification.read().as_deref() != Some(summary.flow_id.as_str()) {
+            verifications
+                .write()
+                .retain(|flow| flow.flow_id != summary.flow_id);
+        }
+    }
+
+    /// Show the verification dialog for `flow_id`.
+    pub fn show_verification(&self, flow_id: String) {
+        let mut open_verification = self.open_verification;
+        open_verification.set(Some(flow_id));
+    }
+
+    /// Drop a verification flow from the mirror without concluding it —
+    /// the banner's "Ignore" path, where the decline already went through
+    /// the shell and the mirror just stops showing the request.
+    pub fn drop_verification(&self, flow_id: &str) {
+        let mut verifications = self.verifications;
+        verifications.write().retain(|flow| flow.flow_id != flow_id);
+    }
+
+    /// Close the verification dialog; a concluded flow it was showing
+    /// leaves the mirror with it.
+    pub fn close_verification(&self) {
+        let mut open_verification = self.open_verification;
+        let mut verifications = self.verifications;
+        if let Some(flow_id) = open_verification.read().clone() {
+            let concluded = verifications.read().iter().any(|flow| {
+                flow.flow_id == flow_id
+                    && matches!(
+                        flow.phase,
+                        VerificationPhase::Verified | VerificationPhase::Cancelled
+                    )
+            });
+            if concluded {
+                verifications.write().retain(|flow| flow.flow_id != flow_id);
+            }
+        }
+        open_verification.set(None);
+    }
+
     /// Wipe session data (sign-out, or a fresh sign-in) so nothing from a
     /// previous session lingers on screen.
     pub fn reset(&mut self) {
@@ -231,5 +302,7 @@ impl AppData {
         self.lightbox.set(None);
         self.now_playing.set(None);
         self.upload.set(None);
+        self.verifications.set(Vec::new());
+        self.open_verification.set(None);
     }
 }

@@ -153,7 +153,7 @@ pub fn ComposerView() -> Element {
     });
 
     let on_input = {
-        let mut data = data.clone();
+        let mut data = data;
         move |event: FormEvent| {
             let text = event.value();
             data.draft.set(text.clone());
@@ -168,7 +168,7 @@ pub fn ComposerView() -> Element {
     };
 
     let on_keydown = {
-        let data = data.clone();
+        let data = data;
         move |event: KeyboardEvent| {
             let query = emoji_query.peek().clone();
             let suggestions = query.as_deref().map(emoji_matches).unwrap_or_default();
@@ -187,7 +187,7 @@ pub fn ComposerView() -> Element {
                     }
                     Key::Enter | Key::Tab => {
                         event.prevent_default();
-                        complete_selection(data.clone(), emoji_query, *emoji_selected.peek());
+                        complete_selection(data, emoji_query, *emoji_selected.peek());
                     }
                     Key::Escape => {
                         event.prevent_default();
@@ -199,23 +199,23 @@ pub fn ComposerView() -> Element {
                 && !event.modifiers().contains(Modifiers::SHIFT)
             {
                 event.prevent_default();
-                send(data.clone(), pre_edit_draft, typing_last_sent);
+                send(data, pre_edit_draft, typing_last_sent);
             }
         }
     };
 
     let on_send_click = {
-        let data = data.clone();
+        let data = data;
         move |_| {
-            send(data.clone(), pre_edit_draft, typing_last_sent);
+            send(data, pre_edit_draft, typing_last_sent);
         }
     };
 
     let on_attach = {
-        let data = data.clone();
+        let data = data;
         move |_| {
             let reply = data.reply_target.peek().clone();
-            let mut data = data.clone();
+            let mut data = data;
             // The row appears with the dialog; the shell's first
             // progress event fills in the filename.
             data.upload.set(Some(ipc::UploadUpdate {
@@ -391,9 +391,9 @@ pub fn ComposerView() -> Element {
                                 "emoji-option"
                             },
                             onclick: {
-                                let data = data.clone();
+                                let data = data;
                                 move |_| {
-                                    complete_selection(data.clone(), emoji_query, index);
+                                    complete_selection(data, emoji_query, index);
                                 }
                             },
                             span { class: "emoji-character", "{character}" }
@@ -420,7 +420,7 @@ pub fn ComposerView() -> Element {
                                 class: "sticker-tile",
                                 title: "{sticker.name}",
                                 onclick: {
-                                    let mut data = data.clone();
+                                    let mut data = data;
                                     let sticker_id = sticker.id.clone();
                                     move |_| {
                                         record_sticker_recent(sticker_recents, &sticker_id);
@@ -509,7 +509,7 @@ pub fn ComposerView() -> Element {
                                 let mut poll_open = poll_open;
                                 let poll_question = poll_question;
                                 let poll_options = poll_options;
-                                let data = data.clone();
+                                let data = data;
                                 move |_| {
                                     let question = poll_question.read().trim().to_string();
                                     let answers: Vec<String> = poll_options
@@ -519,7 +519,7 @@ pub fn ComposerView() -> Element {
                                         .filter(|option| !option.is_empty())
                                         .collect();
                                     poll_open.set(false);
-                                    let mut data = data.clone();
+                                    let mut data = data;
                                     wasm_bindgen_futures::spawn_local(async move {
                                         if let Err(message) =
                                             ipc::create_poll(&question, &answers).await
@@ -888,7 +888,7 @@ fn send(
         }
     });
 
-    let mut data = data.clone();
+    let mut data = data;
     wasm_bindgen_futures::spawn_local(async move {
         let outcome = match &edit {
             Some(target) => ipc::edit_message(&target.event_id, &text).await,

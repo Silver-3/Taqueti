@@ -185,14 +185,30 @@ device-list updates. The next `cargo tauri dev` run should walk:
   triggers, so reopen after a moment rather than expecting it instantly.
 - A wrong password on the prompt surfaces the error ("incorrect password"), and
   the prompt stays open.
+- SAS round-trip between two sessions of one account (two profiles signed in
+  at once, so both devices are in the crypto store):
+  - On device A, Account menu → Sessions & devices → "Verify" on another
+    device's row — only non-current, unverified rows carry the button. The
+    sessions dialog closes and the comparison dialog opens in the waiting
+    state.
+  - On device B, the banner at the bottom reads "<device> wants to verify
+    this session" → "Start Verification" → both dialogs show the same emoji
+    list and the three decimals → "They match" on both → both reach their
+    verified state ("Device verified" on the verifying side, "Verified!" on
+    the other). The sessions rows read Verified once the key query
+    propagates — reopen after a moment rather than expecting it instantly.
+  - "Ignore" on the banner dismisses it; "Cancel" mid-comparison shows the
+    cancellation copy on both sides.
+  - If starting the request fails, the target device is likely not in the
+    crypto store yet (it populates via sync's e2ee extension and key
+    queries) — wait for a sync and retry. Element's request-timeout
+    countdown is not implemented; SDK-side expiry can still drop a request
+    left sitting.
 
 Expected-but-alarming: on a fresh account with no key backup, messages sent
 *before* this account received the room key stay undecryptable — that is what
-the upcoming key-backup commit addresses, not a regression. The SAS
-verification core (`taqueti-core/src/verification.rs`) has landed but has no
-UI yet — the real-server SAS round-trip (two devices confirming the same
-emoji list) gets walked once the verification dialog lands with it. Key
-backup and timeline identity badges are not implemented yet; this run covers
-the transport fix, cross-signing bootstrap, and the sessions verification
-display.
+the upcoming key-backup commit addresses, not a regression. Key backup and
+timeline identity badges are not implemented yet; this run covers the
+transport fix, cross-signing bootstrap, the sessions verification display,
+and the SAS dialog with its incoming-request banner.
 

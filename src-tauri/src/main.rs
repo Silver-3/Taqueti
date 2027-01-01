@@ -31,6 +31,14 @@ fn main() {
             commands::list_devices,
             commands::delete_devices,
             commands::bootstrap_cross_signing,
+            commands::list_verifications,
+            commands::start_verification,
+            commands::accept_verification,
+            commands::decline_verification,
+            commands::start_sas,
+            commands::confirm_sas,
+            commands::mismatch_sas,
+            commands::cancel_sas,
             commands::logout,
             commands::get_room_list,
             commands::get_space_tree,
@@ -69,6 +77,8 @@ fn main() {
             ));
             app.state::<commands::ShellState>()
                 .start_media_forwarder(app.handle());
+            app.state::<commands::ShellState>()
+                .start_verification_forwarder(app.handle());
 
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let file_menu = Submenu::with_items(app, "File", true, &[&quit])?;
