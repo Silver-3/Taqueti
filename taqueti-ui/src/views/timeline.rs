@@ -322,15 +322,19 @@ pub fn TimelineView(own_user: String) -> Element {
     };
     let room_id = data.selected_room.read().clone();
     let rooms = data.rooms.read().clone();
-    let (room_name, is_encrypted) = room_id.as_ref().map_or_else(
-        || (String::new(), false),
-        |id| {
-            rooms.iter().find(|room| &room.room_id == id).map_or_else(
-                || (id.clone(), false),
-                |room| (room.name.clone(), room.is_encrypted),
-            )
-        },
+    let selected = room_id
+        .as_ref()
+        .and_then(|id| rooms.iter().find(|room| &room.room_id == id));
+    let room_name = selected.map_or_else(
+        || room_id.clone().unwrap_or_default(),
+        |room| room.name.clone(),
     );
+    let is_encrypted = selected.is_some_and(|room| room.is_encrypted);
+    // Element's intro warning skips public rooms; invited rooms cannot
+    // send state, so the prompt only offers its button for joined rooms.
+    let encrypt_prompt = selected
+        .filter(|room| !room.is_encrypted && !room.is_public)
+        .and_then(|room| room_id.as_ref().map(|id| (id.clone(), room.is_invite)));
 
     rsx! {
         div { class: "timeline",
@@ -342,6 +346,9 @@ pub fn TimelineView(own_user: String) -> Element {
             }
             if let Some(message) = error {
                 p { class: "banner error", "{message}" }
+            }
+            if let Some((room_id, is_invite)) = encrypt_prompt {
+                EncryptionPrompt { room_id, is_invite }
             }
             div {
                 id: "timeline-scroll",
@@ -401,6 +408,93 @@ pub fn TimelineView(own_user: String) -> Element {
         }
     }
 }
+
+/// Element's unencrypted-room warning: the bubble that nags rooms without
+/// end-to-end encryption. The link opens element's irreversible
+/// confirmation — once enabled, encryption cannot be disabled, and only
+/// messages sent afterwards get encrypted. Invited rooms cannot send
+/// state, so they get the warning without the button.
+#[component]
+fn EncryptionPrompt(room_id: String, is_invite: bool) -> Element {
+    let mut confirming = use_signal(|| false);
+    let busy = use_signal(|| false);
+    let mut error = use_signal(|| None::<String>);
+
+    let confirm_room = room_id.clone();
+    let on_confirm = Callback::new(move |_| {
+        let room_id = confirm_room.clone();
+        let mut busy = busy;
+        let mut confirming = confirming;
+        let mut error = error;
+        busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match ipc::enable_encryption(&room_id).await {
+                Ok(()) => {
+                    // The room list flips the encryption flag on the next
+                    // sync; the bubble clears itself then.
+                    confirming.set(false);
+                }
+                Err(message) => error.set(Some(message)),
+            }
+            busy.set(false);
+        });
+    });
+
+    rsx! {
+        div { class: "encrypt-prompt",
+            div { class: "encrypt-prompt-text",
+                span { class: "encrypt-prompt-title", "End-to-end encryption isn't enabled" }
+                span {
+                    class: "encrypt-prompt-desc",
+                    "Your private messages are normally encrypted, but this room isn't. Usually this is due to an unsupported device or method being used, like email invites. "
+                    if !is_invite {
+                        button {
+                            class: "link",
+                            onclick: move |_| {
+                                error.set(None);
+                                confirming.set(true);
+                            },
+                            "Enable encryption"
+                        }
+                    }
+                }
+            }
+        }
+        if *confirming.read() {
+            div {
+                class: "overlay",
+                onclick: move |_| confirming.set(false),
+                div {
+                    class: "dialog",
+                    onclick: move |evt| evt.stop_propagation(),
+                    h2 { "Enable encryption?" }
+                    p {
+                        "Once enabled, encryption for a room cannot be disabled. Messages sent in an encrypted room cannot be seen by the server, only by the participants of the room. Enabling encryption may prevent many bots and bridges from working correctly."
+                    }
+                    if let Some(message) = &*error.read() {
+                        p { class: "error", "{message}" }
+                    }
+                    div { class: "dialog-actions",
+                        button {
+                            onclick: on_confirm,
+                            disabled: *busy.read(),
+                            "OK"
+                        }
+                        button {
+                            class: "link",
+                            onclick: move |_| {
+                                confirming.set(false);
+                                error.set(None);
+                            },
+                            "Cancel"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// One chat row: avatar column, sender header, reply quote, bubble,
 /// reactions, a hover action bar, and the echo's delivery state.
 fn MessageRow(event: &DisplayEvent, ctx: &RowContext) -> Element {

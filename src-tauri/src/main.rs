@@ -32,6 +32,7 @@ fn main() {
             commands::security_status,
             commands::delete_devices,
             commands::bootstrap_cross_signing,
+            commands::enable_encryption,
             commands::backup_status,
             commands::enable_backup,
             commands::restore_backup,

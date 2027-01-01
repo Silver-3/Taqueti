@@ -202,6 +202,16 @@ device-list updates. The next `cargo tauri dev` run should walk:
     or a new session from the web) raises "New login. Was this you?" with
     the device's name: "Yes, it was me" waves it through; "No" waves it
     through and opens the sessions dialog for review.
+- Enabling encryption in an existing room: select a room that was created
+  without encryption. The room header loses its lock badge and the bubble
+  "End-to-end encryption isn't enabled" appears with element's copy and an
+  "Enable encryption" link. The link opens the confirmation ("Enable
+  encryption?" — cannot be disabled, the server cannot see messages, bots
+  and bridges may break); OK sends the `m.room.encryption` state event,
+  the bubble clears on the next sync, and the header gains the lock badge.
+  Cancelling leaves the room untouched. A room whose power levels forbid
+  the state event answers with the permission error inside the dialog.
+  Invited rooms show the bubble without the link.
 - Account menu → Sessions & devices → "Set up cross-signing": the password
   prompt appears, the setup runs, and the section flips to "Cross-signing is
   set up — your devices can verify each other." Reopening the dialog shows the
@@ -256,7 +266,6 @@ key backup (above) is what makes that recoverable, and the undecryptable rows
 are how they look until then. This run covers the transport fix,
 cross-signing bootstrap, the sessions verification display, the SAS dialog
 with its incoming-request banner, key backup, the timeline's undecryptable
-rows and identity shields, and the unverified-session warnings; the
-enable-encryption-in-place prompt is still pending in the last Phase 7
-commit.
+rows and identity shields, the unverified-session warnings, and enabling
+encryption in an existing room — with that, Phase 7 is complete.
 

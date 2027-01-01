@@ -106,6 +106,12 @@ pub async fn bootstrap_cross_signing(password: &str) -> Result<(), String> {
     call("bootstrap_cross_signing", &json!({ "password": password })).await
 }
 
+/// Enable encryption in an existing room — irreversible and forward-only,
+/// so the UI confirms before calling this.
+pub async fn enable_encryption(room_id: &str) -> Result<(), String> {
+    call("enable_encryption", &json!({ "roomId": room_id })).await
+}
+
 /// Where the account stands with key backup.
 pub async fn backup_status() -> Result<KeyBackupStatus, String> {
     call_no_args("backup_status").await

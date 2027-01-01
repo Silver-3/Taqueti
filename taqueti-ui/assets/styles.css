@@ -635,6 +635,34 @@ button.danger {
   margin: 0;
 }
 
+/* Element's unencrypted-room warning: element renders it as a
+   crypto-event bubble with a critical icon; taqueti keeps the red-accent
+   card language. */
+.encrypt-prompt {
+  display: flex;
+  padding: 0.5rem 1rem 0;
+}
+
+.encrypt-prompt-text {
+  background: #1b1c23;
+  border: 1px solid #34363f;
+  border-left: 3px solid #e5484d;
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  padding: 0.5rem 0.75rem;
+}
+
+.encrypt-prompt-title {
+  font-weight: 600;
+}
+
+.encrypt-prompt-desc {
+  color: #8a8a94;
+  font-size: 0.85rem;
+}
+
 .timeline-scroll {
   flex: 1;
   min-height: 0;

@@ -23,11 +23,12 @@ raises a banner, and the comparison dialog walks you through matching
 emojis and decimals. Unverified sessions raise element's warnings: a bulk
 "You have unverified devices" toast when old ones exist (Review opens the
 sessions dialog, Later snoozes a week) and a "New login. Was this you?"
-toast when a device appears mid-session. Key backup guards the room keys
-themselves: enabling
-it from the sessions dialog hands you a recovery key exactly once, and a
-new device can restore the backup with that key — or your passphrase — to
-decrypt history again. Signing out of Taqueti itself wipes local data.
+toast when a device appears mid-session. Rooms that aren't encrypted get
+element's warning and a confirmation for the irreversible choice to
+enable encryption in place. Key backup guards the room keys themselves:
+enabling it from the sessions dialog hands you a recovery key exactly once,
+and a new device can restore the backup with that key — or your passphrase —
+to decrypt history again. Signing out of Taqueti itself wipes local data.
 After sign-in the app syncs (sliding sync where the homeserver supports
 it, sync v2 otherwise) and shows the
 room list: invites, favourites, DMs, spaces as folders, unread and mention

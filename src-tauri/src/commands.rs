@@ -756,6 +756,20 @@ pub async fn bootstrap_cross_signing(
         .map_err(|source| source.to_string())
 }
 
+/// Enable encryption in an existing room — the `m.room.encryption` state
+/// event the UI sends after its confirmation, element's security settings
+/// flow. Irreversible and forward-only.
+#[tauri::command]
+pub async fn enable_encryption(
+    state: State<'_, ShellState>,
+    room_id: String,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    encryption::enable_encryption(&client, &room_id)
+        .await
+        .map_err(|source| source.to_string())
+}
+
 /// Where the account stands with key backup, for the sessions dialog.
 #[tauri::command]
 pub async fn backup_status(state: State<'_, ShellState>) -> Result<BackupStatus, String> {

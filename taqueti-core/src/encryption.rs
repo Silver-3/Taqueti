@@ -1,6 +1,6 @@
 //! The account's cross-signing identity — the master, self-signing, and
 //! user-signing keys that let the user's devices verify one another — and
-//! bootstrapping it.
+//! bootstrapping it, plus enabling encryption in existing rooms.
 //!
 //! Mirrors element-web's `createCrossSigning`: the keys are created locally
 //! and uploaded, and the homeserver usually demands interactive auth for the
@@ -9,7 +9,11 @@
 //! account — the signature chain is created and trusted in the same step.
 
 use matrix_sdk::Client;
-use ruma::api::client::uiaa::{AuthData, MatrixUserIdentifier, Password, UserIdentifier};
+use ruma::{
+    EventEncryptionAlgorithm, RoomId,
+    api::client::uiaa::{AuthData, MatrixUserIdentifier, Password, UserIdentifier},
+    events::room::encryption::RoomEncryptionEventContent,
+};
 use thiserror::Error;
 
 /// Create the account's cross-signing keys, if it does not have them yet.
@@ -90,6 +94,60 @@ impl CrossSigningError {
             _ => Self::Server(error.to_string()),
         }
     }
+}
+
+/// Enable encryption in an existing room: the `m.room.encryption` state
+/// event with the Megolm algorithm — what element's room security settings
+/// send when the user confirms. The switch is irreversible and
+/// forward-only — only events sent after it get encrypted — so the UI
+/// confirms with element's wording before calling this.
+pub async fn enable_encryption(
+    client: &Client,
+    room_id: &str,
+) -> Result<(), EnableEncryptionError> {
+    let room_id = RoomId::parse(room_id)
+        .map_err(|source| EnableEncryptionError::InvalidRoomId(source.to_string()))?;
+    let room = client
+        .get_room(&room_id)
+        .ok_or(EnableEncryptionError::UnknownRoom)?;
+    // Element gates its settings toggle on power levels; the homeserver
+    // has the final say regardless, so the send plus the 403 mapping
+    // covers both paths.
+    match room
+        .send_state_event(RoomEncryptionEventContent::new(
+            EventEncryptionAlgorithm::MegolmV1AesSha2,
+        ))
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(error) => Err(classify_enable_error(&error)),
+    }
+}
+
+fn classify_enable_error(error: &matrix_sdk::Error) -> EnableEncryptionError {
+    let matrix_sdk::Error::Http(http) = error else {
+        return EnableEncryptionError::Server(error.to_string());
+    };
+    let forbidden = http
+        .as_client_api_error()
+        .is_some_and(|api_error| api_error.status_code.as_u16() == 403);
+    if forbidden {
+        return EnableEncryptionError::NoPermission;
+    }
+    EnableEncryptionError::Server(error.to_string())
+}
+
+/// Why enabling encryption in an existing room failed.
+#[derive(Debug, Error)]
+pub enum EnableEncryptionError {
+    #[error("that room ID is not valid: {0}")]
+    InvalidRoomId(String),
+    #[error("unknown room")]
+    UnknownRoom,
+    #[error("you don't have permission to enable encryption in this room")]
+    NoPermission,
+    #[error("enabling encryption failed: {0}")]
+    Server(String),
 }
 
 #[cfg(test)]
@@ -187,5 +245,88 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, CrossSigningError::NotLoggedIn), "{err:?}");
+    }
+
+    /// A joined plaintext room — the target of the enable-encryption flow.
+    const ROOM_SYNC: &str = r#"{
+        "next_batch": "s1",
+        "rooms": {
+            "join": {
+                "!general:example.org": {
+                    "state": {"events": [
+                        {"type": "m.room.create", "state_key": "", "sender": "@alice:example.org",
+                         "content": {"creator": "@alice:example.org", "room_version": "10"},
+                         "event_id": "$create", "origin_server_ts": 1000},
+                        {"type": "m.room.member", "state_key": "@alice:example.org",
+                         "sender": "@alice:example.org",
+                         "content": {"membership": "join"},
+                         "event_id": "$ma", "origin_server_ts": 1001}
+                    ]},
+                    "timeline": {"events": [], "limited": false},
+                    "unread_notifications": {"highlight_count": 0, "notification_count": 0}
+                }
+            }
+        }
+    }"#;
+
+    /// Sync the fixture room into the client's store.
+    async fn synced_plaintext_room(mock: &MockHomeserver) -> matrix_sdk::Client {
+        mock.route("/_matrix/client/v3/sync", 200, ROOM_SYNC);
+        let client = mock_hs::signed_in_client(&mock.base_url()).await;
+        client
+            .sync_once(matrix_sdk::config::SyncSettings::default())
+            .await
+            .unwrap();
+        client
+    }
+
+    #[tokio::test]
+    async fn enable_encryption_sends_the_megolm_state_event() {
+        let mock = MockHomeserver::start();
+        let client = synced_plaintext_room(&mock).await;
+        mock.route(
+            "/_matrix/client/v3/rooms/!general:example.org/state/m.room.encryption/",
+            200,
+            r#"{"event_id":"$enc1"}"#,
+        );
+
+        enable_encryption(&client, "!general:example.org")
+            .await
+            .unwrap();
+
+        let requests = mock.requests_for("/_matrix/client/v3/rooms/!general:example.org/state/");
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+        assert_eq!(body["algorithm"], "m.megolm.v1.aes-sha2");
+    }
+
+    #[tokio::test]
+    async fn enable_encryption_maps_a_forbidden_send_to_no_permission() {
+        let mock = MockHomeserver::start();
+        let client = synced_plaintext_room(&mock).await;
+        mock.route(
+            "/_matrix/client/v3/rooms/!general:example.org/state/m.room.encryption/",
+            403,
+            r#"{"errcode":"M_FORBIDDEN","error":"You don't have permission to post to this room"}"#,
+        );
+
+        let err = enable_encryption(&client, "!general:example.org")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, EnableEncryptionError::NoPermission),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn enable_encryption_reports_unknown_rooms() {
+        let mock = MockHomeserver::start();
+        let client = synced_plaintext_room(&mock).await;
+
+        let err = enable_encryption(&client, "!elsewhere:example.org")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EnableEncryptionError::UnknownRoom), "{err:?}");
     }
 }

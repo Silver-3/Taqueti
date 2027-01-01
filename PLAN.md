@@ -106,7 +106,7 @@
 - [x] Key backup: enable (recovery key + passphrase), restore, status checks — status/enable/restore in `taqueti-core/src/recovery.rs` mirroring element's `useKeyBackupStatus`; the sessions dialog carries the setup and restore prompts and shows the recovery key once
 - [x] Transparent encrypt/decrypt in the timeline; verified/unverified identity badges — undecryptable events stay as a sender row carrying element's failure copy, and decrypted events carry the SDK's lax shield state (element's tooltip copy) beside the sender's name
 - [x] Unverified-session warnings + "review all sessions" flow — reference: `device-listener/DeviceListenerOtherDevices.ts` — bulk "You have unverified devices" and per-new-device "New login. Was this you?" toasts, gated on cross-signing readiness and this device's trust; Review/No open the sessions dialog, Later snoozes a week
-- [ ] Encrypted-room indicators; prompt to upgrade existing rooms — the room list already carries the lock badge; what remains is element's enable-encryption-in-place prompt
+- [x] Encrypted-room indicators; prompt to upgrade existing rooms — the room list lock badge was already in; the prompt is the timeline bubble ("End-to-end encryption isn't enabled") with element's irreversible confirmation, sending `m.room.encryption` (Megolm); public rooms skip the bubble, invites get no button
 
 ## Phase 8 — Rooms, spaces & people
 
