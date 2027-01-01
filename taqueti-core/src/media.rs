@@ -180,6 +180,50 @@ impl MediaQueue {
         start
     }
 
+    /// Ensure `mxc` is cached, waiting out a download that is still in
+    /// flight: this starts (or dedupes against) the download like
+    /// [`MediaQueue::request`], then awaits the outcome on the queue's
+    /// channel. A click that lands before the bytes are on disk still
+    /// ends with the file cached — or with the download's error.
+    pub async fn ensure(
+        &self,
+        client: &Client,
+        mxc: &str,
+        source: MediaSource,
+        filename: Option<&str>,
+    ) -> Result<(), String> {
+        // Subscribe before requesting so the outcome cannot slip past the
+        // receiver between the two.
+        let mut updates = self.subscribe();
+        match self.request(client, mxc, source, filename) {
+            MediaState::Ready { .. } => return Ok(()),
+            MediaState::Failed { error } => return Err(error),
+            MediaState::Downloading { .. } => {}
+        }
+        loop {
+            match updates.recv().await {
+                Ok(update) if update.mxc == mxc => match update.state {
+                    MediaState::Ready { .. } => return Ok(()),
+                    MediaState::Failed { error } => return Err(error),
+                    MediaState::Downloading { .. } => {}
+                },
+                // A lagged receiver skips updates; the queue's recorded
+                // state is the ground truth.
+                Err(broadcast::error::RecvError::Lagged(_)) => match self.state(mxc) {
+                    Some(MediaState::Ready { .. }) => return Ok(()),
+                    Some(MediaState::Failed { error }) => return Err(error),
+                    _ => {}
+                },
+                // The sender outlives every borrow of the queue, so a
+                // closed channel means the queue itself is gone.
+                Err(_) => {
+                    return Err("the media queue closed".to_string());
+                }
+                Ok(_) => {}
+            }
+        }
+    }
+
     /// Abort an in-flight download; the entry goes away, so a later
     /// [`MediaQueue::request`] starts over. A `Ready` or unknown URI is a
     /// no-op.
@@ -486,6 +530,47 @@ mod tests {
         .await;
         queue.cancel(MXC);
         assert!(matches!(queue.state(MXC), Some(MediaState::Ready { .. })));
+    }
+
+    #[tokio::test]
+    async fn ensure_waits_out_a_download_already_in_flight() {
+        let (mock, client, queue, _dir) = setup().await;
+        mock.route(DOWNLOAD_PATH, 200, "image bytes");
+        mock.route(LEGACY_DOWNLOAD_PATH, 200, "image bytes");
+
+        // Kick the download off without waiting for it.
+        let started = queue.request(&client, MXC, source(), Some("photo.jpg"));
+        assert!(matches!(started, MediaState::Downloading { .. }));
+
+        // `ensure` dedupes against the in-flight download and waits for
+        // its outcome.
+        queue
+            .ensure(&client, MXC, source(), Some("photo.jpg"))
+            .await
+            .unwrap();
+        let path = queue.cache_path(MXC, Some("photo.jpg")).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"image bytes");
+    }
+
+    #[tokio::test]
+    async fn ensure_reports_a_failed_download() {
+        let (mock, client, queue, _dir) = setup().await;
+        mock.route(
+            DOWNLOAD_PATH,
+            404,
+            r#"{"errcode":"M_NOT_FOUND","error":"not found"}"#,
+        );
+        mock.route(
+            LEGACY_DOWNLOAD_PATH,
+            404,
+            r#"{"errcode":"M_NOT_FOUND","error":"not found"}"#,
+        );
+
+        let error = queue
+            .ensure(&client, MXC, source(), None)
+            .await
+            .unwrap_err();
+        assert!(!error.is_empty());
     }
 
     #[test]

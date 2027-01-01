@@ -976,6 +976,170 @@ button.danger {
   font-size: 0.75rem;
 }
 
+/* -- Rich media -- */
+
+.gif-badge {
+  background: rgba(0, 0, 0, 0.7);
+  border: 2px solid rgba(0, 0, 0, 0.2);
+  border-radius: 5px;
+  color: #fff;
+  left: 14px;
+  padding: 5px;
+  pointer-events: none;
+  position: absolute;
+  top: 2px;
+}
+
+.m-image-banner {
+  background: rgba(0, 0, 0, 0.6);
+  border-radius: 8px;
+  bottom: 8px;
+  color: #fff;
+  left: 8px;
+  max-width: min(100%, 350px);
+  overflow: hidden;
+  padding: 4px;
+  pointer-events: none;
+  position: absolute;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.m-file-row {
+  align-items: center;
+  background: #1e2028;
+  border: none;
+  border-radius: 8px;
+  color: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  gap: 0.4rem;
+  max-width: 100%;
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+}
+
+.m-file-row:hover {
+  background: #262833;
+}
+
+.m-file-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.m-file-size,
+.m-file-progress {
+  color: #8a8a94;
+  flex-shrink: 0;
+  font-size: 0.8rem;
+}
+
+.m-audio {
+  background: #1e2028;
+  border-radius: 8px;
+  display: inline-flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  max-width: 320px;
+  min-width: 240px;
+  padding: 0.6rem 0.75rem;
+}
+
+.m-audio-element {
+  display: none;
+}
+
+.m-audio-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.m-audio-waveform {
+  align-items: center;
+  display: flex;
+  gap: 2px;
+  height: 32px;
+}
+
+.m-audio-bar {
+  background: #4a4c58;
+  border-radius: 1px;
+  flex: 1;
+  min-width: 2px;
+}
+
+.m-audio-bar.played {
+  background: #4f6ef7;
+}
+
+.m-audio-controls {
+  align-items: center;
+  display: flex;
+  gap: 0.5rem;
+}
+
+.m-audio-play {
+  background: none;
+  border: none;
+  color: #e8e8ec;
+  cursor: pointer;
+  font-size: 0.9rem;
+  padding: 0.15rem 0.3rem;
+}
+
+.m-audio-seek {
+  background: #34363f;
+  border-radius: 3px;
+  cursor: pointer;
+  flex: 1;
+  height: 6px;
+  overflow: hidden;
+}
+
+.m-audio-seek-fill {
+  background: #4f6ef7;
+  height: 100%;
+}
+
+.m-audio-time {
+  color: #8a8a94;
+  flex-shrink: 0;
+  font-size: 0.75rem;
+}
+
+.m-video {
+  display: inline-block;
+  overflow: hidden;
+  position: relative;
+  vertical-align: bottom;
+}
+
+.m-video.failed {
+  align-items: center;
+  background: #16171d;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem;
+  justify-content: center;
+  padding: 0.5rem;
+}
+
+.m-video-element {
+  display: block;
+  height: 100%;
+  width: 100%;
+}
+
+.m-video-poster {
+  display: block;
+  height: 100%;
+  object-fit: cover;
+  width: 100%;
+}
+
 /* -- Lightbox -- */
 
 .lightbox {

@@ -799,9 +799,11 @@ pub async fn request_media(
     })
 }
 
-/// Save one event's full media file to a location the user picks. The
-/// lightbox only offers this once the file is cached, so the copy reads
-/// the cache path the timeline's download already wrote — re-derived
+/// Save one event's full media file to a location the user picks. A file
+/// row's click lands here whether or not the shell has the bytes yet: an
+/// uncached file is downloaded first — the queue dedupes against any
+/// download already in flight — so one click always ends at the save
+/// dialog. The copy reads the cache path the download wrote, re-derived
 /// here from the event so no path crosses IPC.
 #[tauri::command]
 pub async fn download_media(
@@ -812,7 +814,7 @@ pub async fn download_media(
     use tauri_plugin_dialog::DialogExt;
 
     let selection = state.timelines.selected().ok_or("no room is selected")?;
-    let (path, default_name) = {
+    let (path, default_name, mxc, source, filename) = {
         let window = selection.window.lock().await;
         let media = window
             .media_of(&event_id)
@@ -820,21 +822,31 @@ pub async fn download_media(
         let source = media
             .source
             .as_ref()
-            .ok_or_else(|| format!("event {event_id} has no media file"))?;
-        let mxc = source_mxc(source).ok_or("media source carries no mxc URI")?;
+            .ok_or_else(|| format!("event {event_id} has no media file"))?
+            .clone();
+        let mxc = source_mxc(&source)
+            .ok_or("media source carries no mxc URI")?
+            .to_string();
         let filename = cache_filename(&media.info);
         let path = state
             .media
-            .cache_path(mxc, filename.as_deref())
+            .cache_path(&mxc, filename.as_deref())
             .map_err(|err| err.to_string())?;
-        let default_name = filename.unwrap_or_else(|| {
+        let default_name = filename.clone().unwrap_or_else(|| {
             path.file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "media".to_string())
         });
-        (path, default_name)
+        (path, default_name, mxc, source, filename)
     };
 
+    if !path.is_file() {
+        let client = state.client().ok_or("not signed in")?;
+        state
+            .media
+            .ensure(&client, &mxc, source, filename.as_deref())
+            .await?;
+    }
     if !path.is_file() {
         return Err("the media is not cached yet".to_string());
     }
@@ -871,7 +883,8 @@ fn source_mxc(source: &ruma::events::room::MediaSource) -> Option<&str> {
 /// The filename the cache path takes its extension from: the uploaded
 /// filename when it carries one, else a synthetic name from the
 /// mimetype. The asset protocol serves content types by extension, and
-/// `<img>` rendering depends on a recognisable one.
+/// `<img>` rendering plus `<audio>`/`<video>` playback depend on a
+/// recognisable one.
 fn cache_filename(info: &MediaInfo) -> Option<String> {
     if let Some(name) = &info.filename
         && Path::new(name).extension().is_some()
@@ -886,6 +899,16 @@ fn cache_filename(info: &MediaInfo) -> Option<String> {
         Some("image/svg+xml") => "svg",
         Some("video/mp4") => "mp4",
         Some("video/webm") => "webm",
+        Some("video/ogg") => "ogv",
+        Some("video/quicktime") => "mov",
+        Some("video/x-matroska") => "mkv",
+        Some("audio/mpeg") => "mp3",
+        Some("audio/mp4") | Some("audio/m4a") => "m4a",
+        Some("audio/ogg") | Some("audio/opus") => "ogg",
+        Some("audio/webm") => "webm",
+        Some("audio/wav") | Some("audio/x-wav") => "wav",
+        Some("audio/flac") => "flac",
+        Some("audio/aac") => "aac",
         _ => return None,
     };
     Some(format!("media.{extension}"))
@@ -957,6 +980,14 @@ mod tests {
             ..MediaInfo::default()
         };
         assert_eq!(cache_filename(&bare).as_deref(), Some("media.gif"));
+
+        // Playback mimetypes get a recognisable extension too: the asset
+        // protocol serves content types by it.
+        let voice = MediaInfo {
+            mimetype: Some("audio/ogg".to_string()),
+            ..MediaInfo::default()
+        };
+        assert_eq!(cache_filename(&voice).as_deref(), Some("media.ogg"));
 
         let unknown = MediaInfo::default();
         assert_eq!(cache_filename(&unknown), None);

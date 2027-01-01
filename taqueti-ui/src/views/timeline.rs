@@ -7,13 +7,14 @@
 //! position, a jump-to-latest counter, and the read marker.
 
 use dioxus::prelude::*;
+use wasm_bindgen::JsCast;
 
 use crate::html::render_message_html;
 use crate::ipc::{
     self, DisplayContent, DisplayEvent, DisplayMedia, EventCategory, MediaState, Reaction,
     ReplyPreview, SendState,
 };
-use crate::store::{AppData, ComposerTarget, Lightbox};
+use crate::store::{AppData, ComposerTarget, EventMedia, Lightbox};
 use crate::views::composer::{ComposerView, quick_reactions};
 use crate::views::sidebar::initials;
 
@@ -173,10 +174,13 @@ pub fn TimelineView(own_user: String) -> Element {
         seen_ids.set(ids);
     });
 
-    // Image-like messages ask the shell to cache their display copy the
-    // first time they render; progress and the outcome arrive as
-    // `media-update` events. Video, audio, and files keep their text
-    // fallback until their players land.
+    // Media messages ask the shell to cache what they render the first
+    // time they appear: the display copy — the thumbnail when the event
+    // carries one — for images, stickers, and video posters, plus the
+    // full file for the media that plays. Audio has no display copy at
+    // all; videos play from the full file; animated images swap to it
+    // on hover. Progress and the outcome arrive as `media-update`
+    // events. File rows stay text until their click asks for the file.
     let mut media_data = data.clone();
     use_effect(move || {
         let Some(snapshot) = media_data.timeline.read().clone() else {
@@ -186,49 +190,41 @@ pub fn TimelineView(own_user: String) -> Element {
             media_data.media_full.write().clear();
             return;
         };
-        let mut requests: Vec<String> = Vec::new();
+        // (event id, full-file flag) pairs the snapshot has not asked
+        // for yet, in timeline order.
+        let mut requests: Vec<(String, bool)> = Vec::new();
         {
             let mut media = media_data.media.write();
+            let mut media_full = media_data.media_full.write();
             for event in &snapshot.events {
                 let Some(DisplayContent::Message {
                     msgtype,
-                    media: Some(_),
+                    media: Some(meta),
                     ..
                 }) = &event.content
                 else {
                     continue;
                 };
-                if msgtype != "m.image" && msgtype != "m.sticker" {
-                    continue;
+                if matches!(msgtype.as_str(), "m.image" | "m.sticker" | "m.video") {
+                    let entry = media.entry(event.event_id.clone()).or_default();
+                    if !entry.requested {
+                        entry.requested = true;
+                        requests.push((event.event_id.clone(), false));
+                    }
                 }
-                let entry = media.entry(event.event_id.clone()).or_default();
-                if entry.requested {
-                    continue;
+                let wants_full = matches!(msgtype.as_str(), "m.video" | "m.audio")
+                    || (msgtype == "m.image" && meta.animated);
+                if wants_full {
+                    let entry = media_full.entry(event.event_id.clone()).or_default();
+                    if !entry.requested {
+                        entry.requested = true;
+                        requests.push((event.event_id.clone(), true));
+                    }
                 }
-                entry.requested = true;
-                requests.push(event.event_id.clone());
             }
         }
-        for event_id in requests {
-            let mut data = media_data.clone();
-            wasm_bindgen_futures::spawn_local(async move {
-                match ipc::request_media(&event_id, false).await {
-                    Ok(requested) => {
-                        let mut media = data.media.write();
-                        if let Some(entry) = media.get_mut(&event_id) {
-                            entry.mxc = Some(requested.mxc.clone());
-                            entry.state = Some(requested.state);
-                        }
-                    }
-                    Err(message) => {
-                        tracing::warn!(%message, event_id, "media request failed");
-                        let mut media = data.media.write();
-                        if let Some(entry) = media.get_mut(&event_id) {
-                            entry.state = Some(MediaState::Failed { error: message });
-                        }
-                    }
-                }
-            });
+        for (event_id, full) in requests {
+            spawn_media_request(media_data.clone(), event_id, full);
         }
     });
 
@@ -542,6 +538,36 @@ fn MessageBody(event: &DisplayEvent) -> Element {
                     }
                 };
             }
+            // Videos, audio, and files render as their own faces; the
+            // body is the filename, which the face carries.
+            if msgtype == "m.video"
+                && let Some(media) = media
+            {
+                return rsx! {
+                    VideoMessage {
+                        event: event.clone(),
+                        media: media.clone(),
+                    }
+                };
+            }
+            if msgtype == "m.audio"
+                && let Some(media) = media
+            {
+                return rsx! {
+                    AudioMessage {
+                        event: event.clone(),
+                        media: media.clone(),
+                    }
+                };
+            }
+            if msgtype == "m.file" {
+                return rsx! {
+                    FileRow {
+                        event: event.clone(),
+                        media: media.clone(),
+                    }
+                };
+            }
             // Sender-provided Matrix HTML renders as markup; everything
             // else stays plain text.
             let html = formatted_body
@@ -565,12 +591,24 @@ fn MessageBody(event: &DisplayEvent) -> Element {
 
 /// One image or sticker message: the cached file once the shell has it,
 /// its blurhash placeholder until then, download progress and errors
-/// along the way.
+/// along the way. Every image carries element's hover banner — its
+/// filename with the size — and animated images add the GIF badge,
+/// swapping to the full file while hovered: Taqueti has no GIF setting
+/// yet, so animations never play on their own.
 #[component]
 fn ImageTile(event: DisplayEvent, media: DisplayMedia, sticker: bool) -> Element {
     let data = use_context::<AppData>();
     // Read, not peek: download progress re-renders the tile.
     let entry = data.media.read().get(&event.event_id).cloned();
+    // The animated file the hover swap shows; only animated images ask
+    // for it.
+    let gif = media.animated && !sticker;
+    let full = if gif {
+        data.media_full.read().get(&event.event_id).cloned()
+    } else {
+        None
+    };
+    let mut hover = use_signal(|| false);
 
     let sizing = tile_sizing(&media);
     let tile_class = if sticker {
@@ -579,6 +617,17 @@ fn ImageTile(event: DisplayEvent, media: DisplayMedia, sticker: bool) -> Element
         "m-image-tile"
     };
     let alt = message_body(&event);
+    let label = file_label(&media, &alt);
+    let ready = matches!(
+        entry.as_ref().and_then(|entry| entry.state.as_ref()),
+        Some(MediaState::Ready { .. })
+    );
+
+    // The hover swap needs the full file cached; until then the
+    // thumbnail stands.
+    let hovered = *hover.read();
+    let animated_src = ready_path(full.as_ref());
+    let show_full = hovered && gif && animated_src.is_some();
 
     // Clicking an image opens the lightbox on it; stickers stay put.
     let click_data = data.clone();
@@ -588,52 +637,32 @@ fn ImageTile(event: DisplayEvent, media: DisplayMedia, sticker: bool) -> Element
             open_lightbox_from(&click_data, &click_event);
         }
     };
+    let on_enter = move |_: Event<MouseData>| hover.set(true);
+    let on_leave = move |_: Event<MouseData>| hover.set(false);
 
     let (state_class, content) = match entry.as_ref().and_then(|entry| entry.state.as_ref()) {
-        Some(MediaState::Ready { path }) => (
-            "",
-            rsx! {
-                img {
-                    class: "m-image",
-                    src: "{ipc::asset_url(path)}",
-                    alt: "{alt}",
-                    title: "{alt}",
-                }
-            },
-        ),
+        Some(MediaState::Ready { path }) => {
+            let src = match (show_full, animated_src) {
+                (true, Some(animated)) => animated,
+                _ => path.as_str(),
+            };
+            (
+                "",
+                rsx! {
+                    img {
+                        class: "m-image",
+                        src: "{ipc::asset_url(src)}",
+                        alt: "{alt}",
+                        title: "{alt}",
+                    }
+                },
+            )
+        }
         Some(MediaState::Failed { error }) => (
             " failed",
             rsx! {
                 span { class: "media-error", "Couldn't load media: {error}" }
-                button {
-                    class: "retry-button",
-                    title: "Retry the download",
-                    onclick: {
-                        let data = data.clone();
-                        let event_id = event.event_id.clone();
-                        move |evt: Event<MouseData>| {
-                            // A retry is not a tile click: no lightbox.
-                            evt.stop_propagation();
-                            let mut data = data.clone();
-                            let event_id = event_id.clone();
-                            wasm_bindgen_futures::spawn_local(async move {
-                                match ipc::request_media(&event_id, false).await {
-                                    Ok(requested) => {
-                                        let mut media = data.media.write();
-                                        if let Some(entry) = media.get_mut(&event_id) {
-                                            entry.mxc = Some(requested.mxc.clone());
-                                            entry.state = Some(requested.state);
-                                        }
-                                    }
-                                    Err(message) => {
-                                        tracing::warn!(%message, "media retry failed");
-                                    }
-                                }
-                            });
-                        }
-                    },
-                    "Retry"
-                }
+                {media_retry_button(data.clone(), event.event_id.clone(), false)}
             },
         ),
         Some(MediaState::Downloading { received, total }) => (
@@ -652,9 +681,539 @@ fn ImageTile(event: DisplayEvent, media: DisplayMedia, sticker: bool) -> Element
             class: "{tile_class}{state_class}",
             style: "{sizing}",
             onclick: on_click,
+            onmouseenter: on_enter,
+            onmouseleave: on_leave,
             {content}
+            if gif && !hovered && ready {
+                span { class: "gif-badge", "GIF" }
+            }
+            if hovered && ready {
+                span { class: "m-image-banner", "{label}" }
+            }
         }
     }
+}
+
+/// One file message: the classic pill — a clip, the file's name with
+/// its size — whose click downloads it. Element's desktop-only
+/// open-with and reveal-in-folder actions have no web counterpart, so
+/// the row is download-only.
+#[component]
+fn FileRow(event: DisplayEvent, media: Option<DisplayMedia>) -> Element {
+    let data = use_context::<AppData>();
+    let name = media
+        .as_ref()
+        .and_then(|media| media.filename.clone())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| message_body(&event));
+    // The size's parenthesised label, when the event carries one.
+    let size_label = media
+        .as_ref()
+        .and_then(|media| media.size)
+        .map(|size| format!("({})", format_jedec(size)));
+    // Read, not peek: the click's download progress re-renders the row.
+    let entry = data.media_full.read().get(&event.event_id).cloned();
+    let progress = match entry.as_ref().and_then(|entry| entry.state.as_ref()) {
+        Some(MediaState::Downloading { received, total }) => {
+            Some(progress_label(*received, *total))
+        }
+        _ => None,
+    };
+
+    let on_click = {
+        let data = data.clone();
+        let event_id = event.event_id.clone();
+        move |_| {
+            let data = data.clone();
+            let event_id = event_id.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                // Ask for the file first so the row can show the
+                // download's progress; the shell's save step dedupes
+                // against it and waits for the bytes.
+                request_media_into(&data, &event_id, true).await;
+                if let Err(message) = ipc::download_media(&event_id).await {
+                    tracing::warn!(%message, event_id, "the file could not be downloaded");
+                }
+            });
+        }
+    };
+
+    rsx! {
+        button {
+            class: "m-file-row",
+            title: "{name}",
+            onclick: on_click,
+            span { class: "m-file-icon", "📎" }
+            span { class: "m-file-name", "{name}" }
+            if let Some(size_label) = size_label {
+                span { class: "m-file-size", "{size_label}" }
+            }
+            if let Some(progress) = progress {
+                span { class: "m-file-progress", "{progress}" }
+            }
+            span { class: "m-file-download", "⬇" }
+        }
+    }
+}
+
+/// One audio message: element's player face — the file's name, a
+/// play/pause button, a seek bar, and elapsed over total time — with
+/// the voice message's waveform above. The media element itself stays
+/// hidden and the room plays one audio message at a time. Nothing
+/// autoplays.
+#[component]
+fn AudioMessage(event: DisplayEvent, media: DisplayMedia) -> Element {
+    let data = use_context::<AppData>();
+    // Read, not peek: download progress and playback re-render the row.
+    let entry = data.media_full.read().get(&event.event_id).cloned();
+    let mut playing = use_signal(|| false);
+    let mut position_ms = use_signal(|| 0u64);
+    let mut dragging = use_signal(|| false);
+    // The event's advertised duration stands in until the element
+    // reports the real one.
+    let duration_ms = use_signal(move || media.duration_ms.unwrap_or(0));
+
+    let audio_id = format!("audio-{}", event.event_id);
+    let seek_id = format!("seek-{}", event.event_id);
+    let src = ready_path(entry.as_ref()).map(ipc::asset_url);
+    let label = file_label(&media, &message_body(&event));
+
+    // The hidden element's events drive the player's face.
+    let on_play = {
+        let mut data = data.clone();
+        let event_id = event.event_id.clone();
+        move |_| {
+            // The room plays one audio message at a time: pausing the
+            // previous player fires its own pause handler.
+            if let Some(previous) = data
+                .now_playing
+                .peek()
+                .clone()
+                .filter(|previous| *previous != event_id)
+            {
+                pause_media(&format!("audio-{previous}"));
+            }
+            data.now_playing.set(Some(event_id.clone()));
+            playing.set(true);
+        }
+    };
+    let on_pause = move |_| playing.set(false);
+    let on_time = {
+        let audio_id = audio_id.clone();
+        move |_| {
+            if let Some(element) = media_element(&audio_id) {
+                position_ms.set((element.current_time() * 1000.0) as u64);
+            }
+        }
+    };
+    // Two slots, two closures: a handler that captures the id moves
+    // into whichever slot takes it first.
+    let on_loaded = {
+        let audio_id = audio_id.clone();
+        move |_| audio_duration(&audio_id, duration_ms)
+    };
+    let on_duration = {
+        let audio_id = audio_id.clone();
+        move |_| audio_duration(&audio_id, duration_ms)
+    };
+    let on_ended = move |_| {
+        playing.set(false);
+        position_ms.set(0);
+    };
+
+    let toggle = {
+        let audio_id = audio_id.clone();
+        move |_| {
+            if let Some(element) = media_element(&audio_id) {
+                if element.paused() {
+                    let _ = element.play();
+                } else {
+                    let _ = element.pause();
+                }
+            }
+        }
+    };
+
+    // Seeking: the pointer's position across the bar, clamped to the
+    // file's length.
+    let on_seek_down = {
+        let audio_id = audio_id.clone();
+        let seek_id = seek_id.clone();
+        move |evt: Event<MouseData>| {
+            dragging.set(true);
+            if let Some(fraction) = pointer_fraction(&evt, &seek_id) {
+                seek_media(&audio_id, position_ms, fraction);
+            }
+        }
+    };
+    let on_seek_move = {
+        let audio_id = audio_id.clone();
+        let seek_id = seek_id.clone();
+        move |evt: Event<MouseData>| {
+            if *dragging.peek()
+                && let Some(fraction) = pointer_fraction(&evt, &seek_id)
+            {
+                seek_media(&audio_id, position_ms, fraction);
+            }
+        }
+    };
+    let on_seek_up = move |_| dragging.set(false);
+
+    let total = *duration_ms.read();
+    let position = (*position_ms.read()).min(total);
+    let fraction = if total > 0 {
+        position as f64 / total as f64
+    } else {
+        0.0
+    };
+    let play_title = if *playing.read() { "Pause" } else { "Play" };
+    // The waveform's bars: the peaks scaled to heights — a floor keeps
+    // silent peaks visible — each with the class its position earns.
+    let bars: Vec<(u32, String)> = media
+        .waveform
+        .as_deref()
+        .map(|peaks| {
+            let peaks = waveform_bars(peaks);
+            let count = peaks.len();
+            peaks
+                .iter()
+                .enumerate()
+                .map(|(index, peak)| {
+                    let played = (index as f64) / (count as f64) < fraction;
+                    (
+                        (u32::from(*peak) * 100 / 1024).max(4),
+                        if played {
+                            "m-audio-bar played".to_string()
+                        } else {
+                            "m-audio-bar".to_string()
+                        },
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    rsx! {
+        div {
+            class: "m-audio",
+            // The hidden element does the playing; the face above is
+            // the player's controls.
+            if let Some(src) = &src {
+                audio {
+                    id: "{audio_id}",
+                    class: "m-audio-element",
+                    src: "{src}",
+                    "preload": "metadata",
+                    onplay: on_play,
+                    onpause: on_pause,
+                    ontimeupdate: on_time,
+                    onloadedmetadata: on_loaded,
+                    ondurationchange: on_duration,
+                    onended: on_ended,
+                }
+            }
+            span { class: "m-audio-name", "{label}" }
+            match entry.as_ref().and_then(|entry| entry.state.as_ref()) {
+                Some(MediaState::Ready { .. }) => rsx! {
+                    if !bars.is_empty() {
+                        div {
+                            class: "m-audio-waveform",
+                            for (height, class) in &bars {
+                                div {
+                                    class: "{class}",
+                                    style: "height: {height}%",
+                                }
+                            }
+                        }
+                    }
+                    div {
+                        class: "m-audio-controls",
+                        button {
+                            class: "m-audio-play",
+                            title: "{play_title}",
+                            onclick: toggle,
+                            if *playing.read() { "⏸" } else { "▶" }
+                        }
+                        div {
+                            id: "{seek_id}",
+                            class: "m-audio-seek",
+                            onmousedown: on_seek_down,
+                            onmousemove: on_seek_move,
+                            onmouseup: on_seek_up,
+                            onmouseleave: on_seek_up,
+                            div {
+                                class: "m-audio-seek-fill",
+                                style: "width: {(fraction * 100.0) as u32}%",
+                            }
+                        }
+                        span {
+                            class: "m-audio-time",
+                            "{format_duration(position)} / {format_duration(total)}"
+                        }
+                    }
+                },
+                Some(MediaState::Failed { error }) => rsx! {
+                    span { class: "media-error", "Couldn't load audio: {error}" }
+                    {media_retry_button(data.clone(), event.event_id.clone(), true)}
+                },
+                Some(MediaState::Downloading { received, total }) => rsx! {
+                    span { class: "media-progress", "{progress_label(*received, *total)}" }
+                },
+                // No state yet: the request is in flight or about to
+                // be sent; the name alone stands.
+                None => rsx! {},
+            }
+        }
+    }
+}
+
+/// One video message: the poster while the shell fetches the file, then
+/// the video with native controls. Nothing autoplays.
+#[component]
+fn VideoMessage(event: DisplayEvent, media: DisplayMedia) -> Element {
+    let data = use_context::<AppData>();
+    // Read, not peek: download progress re-renders the video.
+    let display = data.media.read().get(&event.event_id).cloned();
+    let full = data.media_full.read().get(&event.event_id).cloned();
+    let sizing = tile_sizing(&media);
+
+    // The poster is the display copy — but only when it is a file of
+    // its own: a thumbnail-less event's display copy is the video.
+    let poster = ready_path(display.as_ref()).filter(|_| {
+        display.as_ref().and_then(|entry| entry.mxc.as_deref())
+            != full.as_ref().and_then(|entry| entry.mxc.as_deref())
+    });
+
+    let face = match full.as_ref().and_then(|entry| entry.state.as_ref()) {
+        Some(MediaState::Ready { path }) => {
+            let url = ipc::asset_url(path);
+            match poster {
+                Some(poster) => rsx! {
+                    video {
+                        class: "m-video-element",
+                        controls: true,
+                        src: "{url}",
+                        poster: "{ipc::asset_url(poster)}",
+                        "preload": "metadata",
+                    }
+                },
+                None => rsx! {
+                    video {
+                        class: "m-video-element",
+                        controls: true,
+                        src: "{url}",
+                        "preload": "metadata",
+                    }
+                },
+            }
+        }
+        Some(MediaState::Failed { error }) => rsx! {
+            span { class: "media-error", "Couldn't load video: {error}" }
+            {media_retry_button(data.clone(), event.event_id.clone(), true)}
+        },
+        Some(MediaState::Downloading { received, total }) => rsx! {
+            {poster_face(&media, poster)}
+            span { class: "media-progress", "{progress_label(*received, *total)}" }
+        },
+        // No state yet: the request is in flight or about to be sent.
+        None => rsx! { {poster_face(&media, poster)} },
+    };
+
+    let failed = matches!(
+        full.as_ref().and_then(|entry| entry.state.as_ref()),
+        Some(MediaState::Failed { .. })
+    );
+    rsx! {
+        div {
+            class: if failed { "m-video failed" } else { "m-video" },
+            style: "{sizing}",
+            {face}
+        }
+    }
+}
+
+/// The video's face before its file lands: the cached poster, or the
+/// blurhash placeholder without one.
+fn poster_face(media: &DisplayMedia, poster: Option<&str>) -> Element {
+    match poster {
+        Some(path) => rsx! {
+            img {
+                class: "m-video-poster",
+                src: "{ipc::asset_url(path)}",
+            }
+        },
+        None => rsx! { {placeholder(media)} },
+    }
+}
+
+/// The download failure's retry button: re-asks the shell for this
+/// event's media, into the map `full` selects.
+fn media_retry_button(data: AppData, event_id: String, full: bool) -> Element {
+    rsx! {
+        button {
+            class: "retry-button",
+            title: "Retry the download",
+            onclick: {
+                move |evt: Event<MouseData>| {
+                    // The retry is not the media's own click action.
+                    evt.stop_propagation();
+                    spawn_media_request(data.clone(), event_id.clone(), full)
+                }
+            },
+            "Retry"
+        }
+    }
+}
+
+/// Ask the shell to cache one event's media and record the reply in the
+/// map the request targets: the display copy in `media`, the full file
+/// in `media_full`.
+async fn request_media_into(data: &AppData, event_id: &str, full: bool) {
+    let result = ipc::request_media(event_id, full).await;
+    let mut signal = if full { data.media_full } else { data.media };
+    let mut media = signal.write();
+    match result {
+        Ok(requested) => {
+            if let Some(entry) = media.get_mut(event_id) {
+                entry.mxc = Some(requested.mxc.clone());
+                entry.state = Some(requested.state);
+            }
+        }
+        Err(message) => {
+            tracing::warn!(%message, event_id, "media request failed");
+            if let Some(entry) = media.get_mut(event_id) {
+                entry.state = Some(MediaState::Failed { error: message });
+            }
+        }
+    }
+}
+
+/// The same request, spawned: the timeline effect and the media faces
+/// fire and forget.
+fn spawn_media_request(data: AppData, event_id: String, full: bool) {
+    wasm_bindgen_futures::spawn_local(async move {
+        request_media_into(&data, &event_id, full).await;
+    });
+}
+
+/// The cached file's path, when the shell reports the entry ready.
+fn ready_path(entry: Option<&EventMedia>) -> Option<&str> {
+    match entry?.state.as_ref() {
+        Some(MediaState::Ready { path }) => Some(path.as_str()),
+        _ => None,
+    }
+}
+
+/// The page's media element by id, for driving playback from the
+/// player's controls.
+fn media_element(id: &str) -> Option<web_sys::HtmlMediaElement> {
+    web_sys::window()?
+        .document()?
+        .get_element_by_id(id)?
+        .dyn_into::<web_sys::HtmlMediaElement>()
+        .ok()
+}
+
+/// Pause the element with this id, if it exists.
+fn pause_media(id: &str) {
+    if let Some(element) = media_element(id) {
+        let _ = element.pause();
+    }
+}
+
+/// The element's duration, once it reports one.
+fn audio_duration(audio_id: &str, mut duration_ms: Signal<u64>) {
+    if let Some(element) = media_element(audio_id) {
+        let duration = element.duration();
+        if duration.is_finite() && duration > 0.0 {
+            duration_ms.set((duration * 1000.0) as u64);
+        }
+    }
+}
+
+/// Move the element's playhead to a fraction of its length, keeping
+/// the player's clock in step.
+fn seek_media(audio_id: &str, mut position: Signal<u64>, fraction: f64) {
+    if let Some(element) = media_element(audio_id) {
+        let duration = element.duration();
+        if duration.is_finite() && duration > 0.0 {
+            element.set_current_time((fraction * duration).clamp(0.0, duration));
+            position.set((fraction * duration * 1000.0) as u64);
+        }
+    }
+}
+
+/// The pointer's position across an element as a 0–1 fraction — the
+/// seek bar's click and drag anchor.
+fn pointer_fraction(evt: &Event<MouseData>, id: &str) -> Option<f64> {
+    let element = web_sys::window()?.document()?.get_element_by_id(id)?;
+    let rect = element.get_bounding_client_rect();
+    let width = rect.width();
+    if width <= 0.0 {
+        return None;
+    }
+    let point = evt.data.client_coordinates();
+    Some(((point.x - rect.left()) / width).clamp(0.0, 1.0))
+}
+
+/// The waveform's bars: the event's peaks, aggregated down to at most
+/// 48 columns so a dense peaks list stays readable.
+fn waveform_bars(peaks: &[u16]) -> Vec<u16> {
+    const MAX_BARS: usize = 48;
+    if peaks.len() <= MAX_BARS {
+        return peaks.to_vec();
+    }
+    let bucket = peaks.len().div_ceil(MAX_BARS);
+    peaks
+        .chunks(bucket)
+        .map(|chunk| chunk.iter().copied().max().unwrap_or(0))
+        .collect()
+}
+
+/// A playback position as `m:ss`, the player's clock face.
+fn format_duration(ms: u64) -> String {
+    let seconds = ms / 1000;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+/// A file's presentable label: its name with the size in parentheses —
+/// element's `presentableTextForFile`.
+fn file_label(media: &DisplayMedia, fallback: &str) -> String {
+    let name = media
+        .filename
+        .as_deref()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(fallback);
+    match media.size {
+        Some(size) => format!("{name} ({})", format_jedec(size)),
+        None => name.to_string(),
+    }
+}
+
+/// Element's file-size label: base-2 units spelled `KB`/`MB`/`GB`, two
+/// decimal places with trailing zeros stripped — `20.35 KB`, `1.5 KB`,
+/// `5 MB`.
+fn format_jedec(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        return format!("{bytes} B");
+    }
+    // Two decimals, then a value that rounded up into the next unit
+    // climbs into it — `1023.9995 KB` shows as `1 MB`.
+    let mut rounded = (value * 100.0).round() / 100.0;
+    if rounded >= 1024.0 && unit + 1 < UNITS.len() {
+        rounded /= 1024.0;
+        unit += 1;
+    }
+    let text = format!("{rounded:.2}");
+    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+    format!("{trimmed} {}", UNITS[unit])
 }
 
 /// Open the lightbox on `clicked`: the navigable set is the timeline's

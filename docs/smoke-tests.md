@@ -108,7 +108,18 @@ run should walk:
   and a backdrop click close. The save button (or Ctrl/⌘+S) offers the
   native save dialog pre-named with the event's filename; the copied file
   matches the cache entry.
-- Stickers render borderless at sticker size; video/audio/file messages
-  still show their text fallback (players are a later commit).
+- Stickers render borderless at sticker size.
+- A room with video messages: the poster (or blurhash placeholder) shows
+  while the full file downloads with a progress label, then native
+  controls appear and the video plays; nothing autoplays.
+- A voice message: the player shows the waveform, play/pause toggles,
+  dragging the seek bar moves the playhead, and the clock reads elapsed
+  over total; starting a second audio message pauses the first.
+- A file message: clicking the row downloads — progress shows on the row
+  while slow — and ends at the native save dialog pre-named with the
+  filename, even when the file is not cached yet (one click).
+- An animated image: the GIF badge shows; hovering hides the badge,
+  shows the filename banner, and swaps in the animated file. File-size
+  labels read JEDEC-style (`20.35 KB`, `1.5 MB`).
 - Cache cap: set `storage.media_cache_max_size_mib` low, restart, and
   confirm the oldest files are evicted (startup trim).

@@ -30,6 +30,10 @@ download into a size-capped local cache behind a blurhash placeholder,
 with download progress and a retry button on failure. Clicking an image
 opens a full-screen lightbox: pan, zoom, rotate, arrow-key navigation
 across the room's images, and saving through the native file dialog.
+Videos play with native controls behind a poster, audio and voice
+messages get a player with a seek bar and waveform, animated images
+carry the GIF badge and animate on hover, and file messages download
+with one click into the native save dialog.
 Typing notices go
 out while you type, the room is marked read when you open it and when you
 scroll to the bottom, and unsent drafts persist per room. Encrypted rooms

@@ -76,6 +76,9 @@ pub struct AppData {
     pub media_full: Signal<HashMap<String, EventMedia>>,
     /// The open lightbox, if any.
     pub lightbox: Signal<Option<Lightbox>>,
+    /// The event whose audio player holds the room's playback slot; the
+    /// room plays one audio message at a time.
+    pub now_playing: Signal<Option<String>>,
 }
 
 impl Default for AppData {
@@ -98,6 +101,7 @@ impl Default for AppData {
             media: Signal::new(HashMap::new()),
             media_full: Signal::new(HashMap::new()),
             lightbox: Signal::new(None),
+            now_playing: Signal::new(None),
         }
     }
 }
@@ -212,5 +216,6 @@ impl AppData {
         self.media.set(HashMap::new());
         self.media_full.set(HashMap::new());
         self.lightbox.set(None);
+        self.now_playing.set(None);
     }
 }
