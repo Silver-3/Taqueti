@@ -105,8 +105,8 @@
 - [x] Session verification: emoji decimal + verification request send/receive — flow registry, to-device discovery, and SAS ops in `taqueti-core/src/verification.rs`; shell commands plus the incoming-request banner, the sessions-dialog Verify button, and the SAS dialog in the UI (QR transitions stop tracking — SAS only for now)
 - [x] Key backup: enable (recovery key + passphrase), restore, status checks — status/enable/restore in `taqueti-core/src/recovery.rs` mirroring element's `useKeyBackupStatus`; the sessions dialog carries the setup and restore prompts and shows the recovery key once
 - [x] Transparent encrypt/decrypt in the timeline; verified/unverified identity badges — undecryptable events stay as a sender row carrying element's failure copy, and decrypted events carry the SDK's lax shield state (element's tooltip copy) beside the sender's name
-- [ ] Unverified-session warnings + "review all sessions" flow — reference: `hooks/useEncryptionStatus.ts`
-- [ ] Encrypted-room indicators; prompt to upgrade existing rooms
+- [x] Unverified-session warnings + "review all sessions" flow — reference: `device-listener/DeviceListenerOtherDevices.ts` — bulk "You have unverified devices" and per-new-device "New login. Was this you?" toasts, gated on cross-signing readiness and this device's trust; Review/No open the sessions dialog, Later snoozes a week
+- [ ] Encrypted-room indicators; prompt to upgrade existing rooms — the room list already carries the lock badge; what remains is element's enable-encryption-in-place prompt
 
 ## Phase 8 — Rooms, spaces & people
 

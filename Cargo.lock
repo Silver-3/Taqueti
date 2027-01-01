@@ -5633,6 +5633,7 @@ name = "taqueti"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "open",
  "serde",
  "serde_json",

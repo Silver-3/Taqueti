@@ -29,6 +29,7 @@ fn main() {
             commands::login_sso,
             commands::resume_session,
             commands::list_devices,
+            commands::security_status,
             commands::delete_devices,
             commands::bootstrap_cross_signing,
             commands::backup_status,

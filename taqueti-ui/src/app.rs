@@ -88,6 +88,14 @@ pub fn App() -> Element {
                 },
             )
             .await;
+            let mut security_data = data;
+            ipc::listen_event("devices-update", move |_: ()| {
+                // The payload carries nothing; the warnings recompute
+                // from a fresh device fetch.
+                let next = *security_data.security_recheck.read() + 1;
+                security_data.security_recheck.set(next);
+            })
+            .await;
         });
     });
 

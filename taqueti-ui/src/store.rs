@@ -93,6 +93,9 @@ pub struct AppData {
     pub verifications: Signal<Vec<VerificationSummary>>,
     /// The flow the verification dialog is showing, if any.
     pub open_verification: Signal<Option<String>>,
+    /// Bumped whenever the unverified-session warnings should recompute:
+    /// on device-list changes and after the sessions dialog closes.
+    pub security_recheck: Signal<u64>,
 }
 
 impl Default for AppData {
@@ -120,6 +123,7 @@ impl Default for AppData {
             upload: Signal::new(None),
             verifications: Signal::new(Vec::new()),
             open_verification: Signal::new(None),
+            security_recheck: Signal::new(0),
         }
     }
 }
@@ -304,5 +308,6 @@ impl AppData {
         self.upload.set(None);
         self.verifications.set(Vec::new());
         self.open_verification.set(None);
+        self.security_recheck.set(0);
     }
 }

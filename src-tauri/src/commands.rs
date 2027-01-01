@@ -187,9 +187,10 @@ impl ShellState {
 
     /// Start the sync loop for the live client and forward its progress to
     /// the UI: `sync-status` on every loop event, plus `room-list-update`
-    /// whenever a sync response may have changed room data. Called when a
-    /// client becomes live (sign-in or resume); the drain task ends when
-    /// the loop does (stop, fatal error, or logout).
+    /// whenever a sync response may have changed room data. Also watches
+    /// the device list, emitting `devices-update` on changes. Called when
+    /// a client becomes live (sign-in or resume); the tasks end when the
+    /// loop does (stop, fatal error, or logout).
     fn start_sync(&self, app: &tauri::AppHandle, client: Client) {
         let mut events = match self.sync.start_stream(client.clone()) {
             Ok(events) => events,
@@ -198,6 +199,24 @@ impl ShellState {
                 return;
             }
         };
+        // Device-list changes nudge the UI's unverified-session warnings
+        // to recompute; the payload carries nothing, the UI refetches.
+        // The task ends when the stream does — logout drops the client.
+        let devices_app = app.clone();
+        let devices_client = client.clone();
+        tauri::async_runtime::spawn(async move {
+            use futures_util::StreamExt;
+            match devices_client.encryption().devices_stream().await {
+                Ok(mut stream) => {
+                    while stream.next().await.is_some() {
+                        let _ = devices_app.emit("devices-update", ());
+                    }
+                }
+                Err(source) => {
+                    tracing::debug!(%source, "device update stream unavailable");
+                }
+            }
+        });
         let app = app.clone();
         let sync = self.sync.clone();
         tauri::async_runtime::spawn(async move {
@@ -698,6 +717,16 @@ pub async fn list_devices(state: State<'_, ShellState>) -> Result<Vec<SessionDev
     devices::list_devices(&client)
         .await
         .map_err(|source| source.to_string())
+}
+
+/// The gates on the unverified-session warnings: whether the account has
+/// cross-signing keys and whether this device is trusted itself.
+#[tauri::command]
+pub async fn security_status(
+    state: State<'_, ShellState>,
+) -> Result<devices::SecurityStatus, String> {
+    let client = state.client().ok_or("not signed in")?;
+    Ok(devices::security_status(&client).await)
 }
 
 /// Sign out of ("delete") the given devices — the password confirms the

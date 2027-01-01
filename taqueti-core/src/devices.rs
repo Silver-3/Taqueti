@@ -90,6 +90,42 @@ async fn device_trust(client: &Client) -> HashMap<String, bool> {
         .collect()
 }
 
+/// Where the account stands on the two questions element's
+/// unverified-session warnings gate on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SecurityStatus {
+    /// The account's cross-signing keys are all present — without them
+    /// there is nothing to verify devices against, and element shows no
+    /// warnings at all.
+    pub cross_signing_ready: bool,
+    /// This device is itself cross-signing verified — warning an
+    /// untrusted device about untrusted devices is noise, so element
+    /// suppresses the bulk warning until this holds.
+    pub current_device_trusted: bool,
+}
+
+/// The gates on the unverified-session warnings, mirroring
+/// element's `DeviceListenerOtherDevices.recheck`.
+pub async fn security_status(client: &Client) -> SecurityStatus {
+    let cross_signing_ready = client
+        .encryption()
+        .cross_signing_status()
+        .await
+        .is_some_and(|status| status.is_complete());
+    let current_device_trusted = match client.device_id() {
+        Some(device) => device_trust(client)
+            .await
+            .get(device.as_str())
+            .copied()
+            .unwrap_or(false),
+        None => false,
+    };
+    SecurityStatus {
+        cross_signing_ready,
+        current_device_trusted,
+    }
+}
+
 /// Delete ("sign out of") the given devices.
 ///
 /// Homeservers almost always require interactive auth for this: the first
@@ -227,6 +263,53 @@ mod tests {
         assert_eq!(devices[0].is_verified, Some(false));
         // DEV2 never published encryption keys, so the store cannot tell.
         assert_eq!(devices[1].is_verified, None);
+    }
+
+    #[tokio::test]
+    async fn security_status_gates_on_cross_signing_and_device_trust() {
+        let mock = MockHomeserver::start();
+        let client = mock_hs::signed_in_client(&mock.base_url()).await;
+
+        // A fresh account has no cross-signing keys, and its own device
+        // is not trusted yet: element shows no unverified-session
+        // warnings until the account bootstraps cross-signing.
+        let status = security_status(&client).await;
+        assert!(!status.cross_signing_ready);
+        assert!(!status.current_device_trusted);
+    }
+
+    #[tokio::test]
+    async fn security_status_sees_a_bootstrapped_account() {
+        let mock = MockHomeserver::start();
+        mock.route(
+            "/_matrix/client/v3/keys/query",
+            200,
+            r#"{"device_keys":{},"master_keys":{}}"#,
+        );
+        mock.route(
+            "/_matrix/client/v3/keys/upload",
+            200,
+            r#"{"one_time_key_counts":{}}"#,
+        );
+        mock.route("/_matrix/client/v3/keys/signatures/upload", 200, "{}");
+        // The device signing-key upload is the interactive-auth step.
+        mock.route_sequence(
+            "/_matrix/client/v3/keys/device_signing/upload",
+            vec![(401, UIA_PASSWORD.to_string()), (200, "{}".to_string())],
+        );
+        let client = mock_hs::signed_in_client(&mock.base_url()).await;
+
+        crate::encryption::bootstrap_cross_signing(&client, "w0rdpass")
+            .await
+            .unwrap();
+
+        let status = security_status(&client).await;
+        assert!(status.cross_signing_ready);
+        // The device signature that would make this device trusted only
+        // arrives with the key query bootstrap triggers, and the mock
+        // answers it empty — the trusted state is covered by the
+        // real-server smoke run, like the sessions list's flag.
+        assert!(!status.current_device_trusted);
     }
 
     #[tokio::test]

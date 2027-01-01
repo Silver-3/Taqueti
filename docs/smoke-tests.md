@@ -187,6 +187,21 @@ device-list updates. The next `cargo tauri dev` run should walk:
   propagates (reopen the room after a moment), the shield is gone: an
   unverified-but-signed identity draws no badge under element's lax rules.
   Verifying the device via SAS likewise leaves no shield.
+- Unverified-session warnings (bottom-right, element's toasts):
+  - On a fresh account without cross-signing, no warnings appear at all —
+    element gates them on the account having cross-signing keys.
+  - After cross-signing setup, when other devices exist that were already
+    there at launch and are unverified, the bulk toast appears: "You have
+    unverified devices" / "Review to ensure your account is safe".
+    "Review" opens the sessions dialog and waves them through; "Later"
+    waves them through and snoozes the reminder for a week — restarting
+    the app within the week must not bring it back.
+  - While this device is itself untrusted, the bulk toast stays quiet
+    (element's gate) even with unverified old devices around.
+  - A device that signs in during the session (second profile logging in,
+    or a new session from the web) raises "New login. Was this you?" with
+    the device's name: "Yes, it was me" waves it through; "No" waves it
+    through and opens the sessions dialog for review.
 - Account menu → Sessions & devices → "Set up cross-signing": the password
   prompt appears, the setup runs, and the section flips to "Cross-signing is
   set up — your devices can verify each other." Reopening the dialog shows the
@@ -240,7 +255,8 @@ until the sender's device shares the key or a backup is restored — enabling
 key backup (above) is what makes that recoverable, and the undecryptable rows
 are how they look until then. This run covers the transport fix,
 cross-signing bootstrap, the sessions verification display, the SAS dialog
-with its incoming-request banner, key backup, and the timeline's undecryptable
-rows and identity shields; unverified-session warnings are still pending in
-the last Phase 7 commit.
+with its incoming-request banner, key backup, the timeline's undecryptable
+rows and identity shields, and the unverified-session warnings; the
+enable-encryption-in-place prompt is still pending in the last Phase 7
+commit.
 

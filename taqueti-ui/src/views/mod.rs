@@ -3,6 +3,7 @@
 pub mod composer;
 pub mod lightbox;
 pub mod login;
+pub mod security;
 pub mod sessions;
 pub mod sidebar;
 pub mod timeline;

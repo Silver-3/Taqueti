@@ -20,7 +20,11 @@ sessions (password-confirmed, as the homeserver requires), sets up
 cross-signing so your devices can verify each other, and verifies a
 session with the emoji-comparison flow element uses — an incoming request
 raises a banner, and the comparison dialog walks you through matching
-emojis and decimals. Key backup guards the room keys themselves: enabling
+emojis and decimals. Unverified sessions raise element's warnings: a bulk
+"You have unverified devices" toast when old ones exist (Review opens the
+sessions dialog, Later snoozes a week) and a "New login. Was this you?"
+toast when a device appears mid-session. Key backup guards the room keys
+themselves: enabling
 it from the sessions dialog hands you a recovery key exactly once, and a
 new device can restore the backup with that key — or your passphrase — to
 decrypt history again. Signing out of Taqueti itself wipes local data.

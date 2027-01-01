@@ -560,6 +560,47 @@ button.danger {
   z-index: 20;
 }
 
+/* Unverified-session warnings: element stacks its toasts in a corner;
+   taqueti keeps the banner's visual language. */
+.security-toasts {
+  bottom: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  position: fixed;
+  right: 1rem;
+  width: min(24rem, 92vw);
+  z-index: 21;
+}
+
+.security-toast {
+  align-items: center;
+  background: #1b1c23;
+  border: 1px solid #34363f;
+  border-radius: 10px;
+  display: flex;
+  gap: 0.75rem;
+  justify-content: space-between;
+  padding: 0.75rem 1rem;
+}
+
+.security-toast-text {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  min-width: 0;
+}
+
+.security-toast-title {
+  font-weight: 600;
+}
+
+.security-toast-desc {
+  color: #8a8a94;
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
 /* -- timeline */
 
 .content.chat {

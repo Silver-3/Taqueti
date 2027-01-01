@@ -7,13 +7,14 @@ use dioxus::prelude::*;
 use crate::ipc::{self, SessionInfo};
 use crate::store::AppData;
 use crate::views::lightbox::LightboxView;
+use crate::views::security::SecurityWarnings;
 use crate::views::sidebar::{SessionsDialog, Sidebar};
 use crate::views::timeline::TimelineView;
 use crate::views::verification::{IncomingVerificationBanner, VerificationDialog};
 
 #[component]
 pub fn SignedInView(session: SessionInfo, on_signed_out: Callback) -> Element {
-    let data = use_context::<AppData>();
+    let mut data = use_context::<AppData>();
     let mut sessions_open = use_signal(|| false);
 
     // Flows already in flight at sign-in never repeat as events (the
@@ -61,10 +62,19 @@ pub fn SignedInView(session: SessionInfo, on_signed_out: Callback) -> Element {
             }
         }
         IncomingVerificationBanner {}
+        SecurityWarnings {
+            on_review: Callback::new(move |_| sessions_open.set(true)),
+        }
         if *sessions_open.read() {
             SessionsDialog {
                 user_id: session.user_id.clone(),
-                on_close: Callback::new(move |_| sessions_open.set(false)),
+                on_close: Callback::new(move |_| {
+                    sessions_open.set(false);
+                    // Trust may have changed in the dialog — a device
+                    // verified or deleted — so the warnings recompute.
+                    let next = *data.security_recheck.read() + 1;
+                    data.security_recheck.set(next);
+                }),
             }
         }
         if data.open_verification.read().is_some() {

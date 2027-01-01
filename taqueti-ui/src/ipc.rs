@@ -85,6 +85,11 @@ pub async fn list_devices() -> Result<Vec<SessionDevice>, String> {
     call_no_args("list_devices").await
 }
 
+/// The gates on the unverified-session warnings.
+pub async fn security_status() -> Result<SecurityStatus, String> {
+    call_no_args("security_status").await
+}
+
 /// Sign out of the given devices; the password confirms the interactive
 /// auth the homeserver requires.
 pub async fn delete_devices(password: &str, device_ids: &[String]) -> Result<(), String> {
@@ -480,6 +485,14 @@ pub struct SessionDevice {
     /// Cross-signing verification, `None` when the crypto store has never
     /// seen the device — mirrors `taqueti_core::devices::SessionDevice`.
     pub is_verified: Option<bool>,
+}
+
+/// Where the account stands on the security warnings' gates. Mirrors
+/// `taqueti_core::devices::SecurityStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct SecurityStatus {
+    pub cross_signing_ready: bool,
+    pub current_device_trusted: bool,
 }
 
 /// Where the account stands with key backup. Mirrors
