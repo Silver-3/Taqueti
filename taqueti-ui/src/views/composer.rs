@@ -292,6 +292,11 @@ pub fn ComposerView() -> Element {
     let draft = data.draft.read().clone();
     let reply = data.reply_target.read().clone();
     let edit = data.edit_target.read().clone();
+    // Thread mode: while a thread is open the composer composes into
+    // the thread — element's thread view composes — unless a reply or
+    // edit target takes precedence. The thread signal reads
+    // reactively, so the banner follows the panel.
+    let in_thread = data.thread.read().is_some() && reply.is_none() && edit.is_none();
     let preview = preview_html.read().clone();
     let query = emoji_query.read().clone();
     let selected = *emoji_selected.read();
@@ -362,6 +367,11 @@ pub fn ComposerView() -> Element {
                         onclick: cancel_edit,
                         "✕"
                     }
+                }
+            }
+            if in_thread {
+                div { class: "composer-banner thread",
+                    span { class: "composer-banner-text", "Replying in thread" }
                 }
             }
             if *preview_on.read() {
@@ -869,6 +879,17 @@ fn send(
     let room = data.selected_room.peek().clone();
     let edit = data.edit_target.peek().clone();
     let reply = data.reply_target.peek().clone();
+    // Thread mode: a reply or edit target takes precedence — those
+    // compose against the room timeline — otherwise the message goes
+    // into the open thread, as element's thread view composes.
+    let thread_root = if edit.is_none() && reply.is_none() {
+        data.thread
+            .peek()
+            .as_ref()
+            .map(|thread| thread.root_event_id.clone())
+    } else {
+        None
+    };
 
     data.draft.set(String::new());
     data.reply_target.set(None);
@@ -897,6 +918,7 @@ fn send(
                     &text,
                     reply.as_ref().map(|target| target.event_id.as_str()),
                     reply.as_ref().map(|target| target.sender.as_str()),
+                    thread_root.as_deref(),
                 )
                 .await
             }

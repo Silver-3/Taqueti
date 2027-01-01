@@ -26,13 +26,13 @@ use ruma::{
         },
         reaction::ReactionEventContent,
         receipt::ReceiptThread,
-        relation::Annotation,
+        relation::{Annotation, Thread},
         room::{
             ImageInfo, MediaSource,
             message::{
                 AddMentions, AudioInfo, AudioMessageEventContent, EmoteMessageEventContent,
                 FileInfo, FileMessageEventContent, ForwardThread, ImageMessageEventContent,
-                MessageType, ReplyMetadata, RoomMessageEventContent,
+                MessageType, ReplyMetadata, ReplyWithinThread, RoomMessageEventContent,
                 RoomMessageEventContentWithoutRelation, VideoInfo, VideoMessageEventContent,
             },
         },
@@ -44,8 +44,8 @@ use tokio::sync::mpsc;
 use crate::markdown::MessageContent;
 use crate::stickers::Sticker;
 use crate::timeline::{
-    EchoState, MediaInfo, PollAnswer, TimelineWindow, WindowContent, WindowEvent, WindowMedia,
-    WindowRelation, echo_id, now_millis,
+    EchoState, FailedEcho, MediaInfo, PollAnswer, ThreadWindow, TimelineWindow, WindowContent,
+    WindowEvent, WindowMedia, WindowRelation, echo_id, now_millis,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -99,6 +99,16 @@ pub struct ReplyTarget<'a> {
     pub sender: &'a str,
 }
 
+/// The thread a message composes into: the thread's root event, and the
+/// event the message falls back to. Element's thread composer sends
+/// plain messages with the thread's latest event as the fallback, so
+/// unthreaded clients can show them in context.
+#[derive(Debug, Clone, Copy)]
+pub struct ThreadSend<'a> {
+    pub root: &'a str,
+    pub fallback: &'a str,
+}
+
 /// Send composer text as a message, optionally as a reply.
 ///
 /// Puts the local echo into the window first, then sends; the echo ends
@@ -137,17 +147,78 @@ pub async fn send_text(
     }
 }
 
+/// Send composer text into a thread: the echo lands in the thread
+/// window first — the panel shows it at once — and in the room window,
+/// where the main timeline shows it where the server's copy will land.
+/// The echo ends up `Sent` or `Failed { error }` once the request
+/// completes, in both windows.
+pub async fn send_thread_text(
+    thread_window: &mut ThreadWindow,
+    room_window: &mut TimelineWindow,
+    room: &Room,
+    text: &str,
+    thread: ThreadSend<'_>,
+) -> Result<SendReceipt, SendError> {
+    let txn_id = TransactionId::new();
+    let txn_str = txn_id.to_string();
+    let (emote, text) = strip_command_prefix(text);
+    let markdown = MessageContent::from_markdown(text);
+    let own_user = room.own_user_id();
+    let content = build_thread_content(&markdown, emote, own_user, &thread)?;
+
+    insert_thread_echo(
+        thread_window,
+        room_window,
+        room,
+        &txn_str,
+        &markdown,
+        emote,
+        &thread,
+    )
+    .await;
+
+    match room.send(content).with_transaction_id(txn_id).await {
+        Ok(result) => {
+            thread_window.set_echo_state(&txn_str, EchoState::Sent);
+            room_window.set_echo_state(&txn_str, EchoState::Sent);
+            Ok(SendReceipt {
+                txn_id: txn_str,
+                event_id: result.response.event_id.to_string(),
+            })
+        }
+        Err(error) => {
+            let failed = EchoState::Failed {
+                error: error.to_string(),
+            };
+            thread_window.set_echo_state(&txn_str, failed.clone());
+            room_window.set_echo_state(&txn_str, failed);
+            Err(SendError::Sdk(error))
+        }
+    }
+}
+
 /// Retry a failed send under its original transaction ID: the server's
 /// confirmation arrives with the same ID and replaces the echo, so the
 /// timeline shows one message, not two.
 pub async fn retry_send(
     window: &mut TimelineWindow,
+    thread_window: Option<&mut ThreadWindow>,
     room: &Room,
     echo_event_id: &str,
 ) -> Result<SendReceipt, SendError> {
     let failed = window
         .failed_echo(echo_event_id)
         .ok_or_else(|| SendError::UnknownEcho(echo_event_id.to_string()))?;
+    // A thread echo re-sends into its thread: the thread relation
+    // carries over, and the echo in the open thread window — when the
+    // thread is still open — follows the send.
+    if let Some((root, fallback)) = &failed.thread {
+        let thread = ThreadSend {
+            root,
+            fallback: fallback.as_deref().unwrap_or(root.as_str()),
+        };
+        return retry_thread_send(window, thread_window, room, &failed, &thread).await;
+    }
     let reply_to = failed
         .reply
         .as_ref()
@@ -230,15 +301,53 @@ pub async fn retry_send(
     }
 }
 
+/// Re-send a failed thread message under its original transaction ID:
+/// the thread relation carries over, and the echo — in the room window,
+/// and in the open thread window when the thread is still open — moves
+/// back through `Sending` to its outcome.
+async fn retry_thread_send(
+    room_window: &mut TimelineWindow,
+    mut thread_window: Option<&mut ThreadWindow>,
+    room: &Room,
+    failed: &FailedEcho,
+    thread: &ThreadSend<'_>,
+) -> Result<SendReceipt, SendError> {
+    // Thread echoes are composer text: an emote's body carries no
+    // prefix and markdown re-renders it.
+    let own_user = room.own_user_id();
+    let emote = failed.msgtype == "m.emote";
+    let markdown = MessageContent::from_markdown(&failed.body);
+    let content = build_thread_content(&markdown, emote, own_user, thread)?;
+    let txn_id: OwnedTransactionId = failed.txn_id.as_str().into();
+
+    let mut set_states = |state: EchoState| {
+        room_window.set_echo_state(&failed.txn_id, state.clone());
+        if let Some(window) = &mut thread_window {
+            window.set_echo_state(&failed.txn_id, state);
+        }
+    };
+    set_states(EchoState::Sending);
+    match room.send(content).with_transaction_id(txn_id).await {
+        Ok(result) => {
+            set_states(EchoState::Sent);
+            Ok(SendReceipt {
+                txn_id: failed.txn_id.clone(),
+                event_id: result.response.event_id.to_string(),
+            })
+        }
+        Err(error) => {
+            set_states(EchoState::Failed {
+                error: error.to_string(),
+            });
+            Err(SendError::Sdk(error))
+        }
+    }
+}
+
 /// The event content for composer text: an emote or a text message,
-/// plain or HTML depending on whether markdown changed anything, plus
-/// the reply relation when replying.
-fn build_message_content(
-    markdown: &MessageContent,
-    emote: bool,
-    reply_to: Option<ReplyTarget<'_>>,
-) -> Result<RoomMessageEventContent, SendError> {
-    let content = if emote {
+/// plain or HTML depending on whether markdown changed anything.
+fn base_message_content(markdown: &MessageContent, emote: bool) -> RoomMessageEventContent {
+    if emote {
         let emote = match markdown.formatted_body.as_deref() {
             Some(html) => EmoteMessageEventContent::html(&markdown.body, html),
             None => EmoteMessageEventContent::plain(&markdown.body),
@@ -249,8 +358,38 @@ fn build_message_content(
             Some(html) => RoomMessageEventContent::text_html(&markdown.body, html),
             None => RoomMessageEventContent::text_plain(&markdown.body),
         }
-    };
-    apply_reply(content, reply_to)
+    }
+}
+
+/// The event content for composer text, plus the reply relation when
+/// replying.
+fn build_message_content(
+    markdown: &MessageContent,
+    emote: bool,
+    reply_to: Option<ReplyTarget<'_>>,
+) -> Result<RoomMessageEventContent, SendError> {
+    apply_reply(base_message_content(markdown, emote), reply_to)
+}
+
+/// The event content for a message composed into a thread: element's
+/// thread-composer shape — a plain new message in the thread carries the
+/// thread relation with `is_falling_back` set and the thread's latest
+/// event as the fallback, so unthreaded clients can show the message in
+/// context. The relation carries no mention, as element's does.
+fn build_thread_content(
+    markdown: &MessageContent,
+    emote: bool,
+    own_user: &UserId,
+    thread: &ThreadSend<'_>,
+) -> Result<RoomMessageEventContent, SendError> {
+    let content = base_message_content(markdown, emote);
+    let root = parse_event_id(thread.root)?;
+    let fallback = parse_event_id(thread.fallback)?;
+    // The metadata's thread points at the root; its event is the reply
+    // fallback unthreaded clients see.
+    let thread_relation = Thread::without_fallback(root);
+    let metadata = ReplyMetadata::new(&fallback, own_user, Some(&thread_relation));
+    Ok(content.make_for_thread(metadata, ReplyWithinThread::No, AddMentions::No))
 }
 
 /// Split the composer's command prefixes off the text, as element does:
@@ -283,8 +422,9 @@ fn apply_reply(
     let event_id = parse_event_id(target.event_id)?;
     let sender = UserId::parse(target.sender)
         .map_err(|error| SendError::InvalidEventId(error.to_string()))?;
-    // Threads are not rendered yet, so the original's thread relation
-    // is not forwarded; the reply relation carries no mention, as in
+    // A room-timeline reply does not forward the target's thread
+    // relation — thread messages compose from the thread panel's
+    // composer instead; the reply relation carries no mention, as in
     // element.
     Ok(content.make_reply_to(
         ReplyMetadata::new(&event_id, &sender, None),
@@ -874,6 +1014,48 @@ async fn insert_echo(
     );
 }
 
+/// The local echo of a thread message: the message as typed, under the
+/// echo ID, in both windows — the thread panel shows it at once, and the
+/// room timeline shows it where the server's copy will land. The echo
+/// carries the thread relation, so it renders like the real event will.
+async fn insert_thread_echo(
+    thread_window: &mut ThreadWindow,
+    room_window: &mut TimelineWindow,
+    room: &Room,
+    txn_str: &str,
+    markdown: &MessageContent,
+    emote: bool,
+    thread: &ThreadSend<'_>,
+) {
+    let (sender, sender_name, sender_avatar_url) = echo_sender(room).await;
+    let echo = WindowEvent {
+        event_id: echo_id(txn_str),
+        sender,
+        sender_name,
+        sender_avatar_url,
+        ts: now_millis(),
+        content: WindowContent::Message {
+            msgtype: if emote { "m.emote" } else { "m.text" }.to_string(),
+            body: markdown.body.clone(),
+            formatted_body: markdown.formatted_body.clone(),
+            format: markdown.format.map(str::to_string),
+            media: None,
+            url_previews: Vec::new(),
+        },
+        relation: Some(WindowRelation::Thread {
+            root: thread.root.to_string(),
+            // The server's copy carries the same fallback, so the echo
+            // renders like the real event.
+            reply_to: Some(thread.fallback.to_string()),
+        }),
+        thread_summary: None,
+        echo: Some(EchoState::Sending),
+        shield: None,
+    };
+    room_window.append_live(echo.clone(), None);
+    thread_window.insert_echo(echo);
+}
+
 /// The logged-in user as the timeline shows them: display name and avatar
 /// from their membership in the room, localpart as fallback.
 async fn echo_sender(room: &Room) -> (String, String, Option<String>) {
@@ -1135,7 +1317,7 @@ mod tests {
 
         // The server recovers: the most recently registered prefix wins.
         mock.route_prefix(SEND_PREFIX, 200, r#"{"event_id":"$retried"}"#);
-        let receipt = retry_send(&mut window, &room, &echo_id(&txn))
+        let receipt = retry_send(&mut window, None, &room, &echo_id(&txn))
             .await
             .unwrap();
 
@@ -1172,7 +1354,7 @@ mod tests {
         let txn = echo_txn_of(&mock);
 
         mock.route_prefix(SEND_PREFIX, 200, r#"{"event_id":"$retried2"}"#);
-        retry_send(&mut window, &room, &echo_id(&txn))
+        retry_send(&mut window, None, &room, &echo_id(&txn))
             .await
             .unwrap();
 
@@ -1190,7 +1372,7 @@ mod tests {
         let (_client, room, mut window) = synced_room(&mock).await;
 
         // No echo lives under that ID at all.
-        let error = retry_send(&mut window, &room, "$not-an-echo")
+        let error = retry_send(&mut window, None, &room, "$not-an-echo")
             .await
             .unwrap_err();
         assert!(matches!(error, SendError::UnknownEcho(_)));
@@ -1250,6 +1432,131 @@ mod tests {
         assert_eq!(body["body"], "**bold**");
         assert_eq!(body["format"], "org.matrix.custom.html");
         assert_eq!(body["formatted_body"], "<strong>bold</strong>");
+    }
+
+    #[tokio::test]
+    async fn send_thread_text_posts_into_both_windows() {
+        let mock = MockHomeserver::start();
+        mock.route_prefix(SEND_PREFIX, 200, r#"{"event_id":"$sent1"}"#);
+        let (_client, room, mut room_window) = synced_room(&mock).await;
+        let mut thread_window = ThreadWindow::new(
+            "!general:example.org",
+            ruma::EventId::parse("$root").unwrap(),
+        );
+
+        let receipt = send_thread_text(
+            &mut thread_window,
+            &mut room_window,
+            &room,
+            "hello thread",
+            ThreadSend {
+                root: "$root",
+                fallback: "$latest",
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt.event_id, "$sent1");
+
+        // The request carries the thread relation as element's thread
+        // composer sends it: the root, the thread's latest event as the
+        // reply fallback for unthreaded clients, and the falling-back
+        // flag set.
+        let requests = mock.requests_for(SEND_PREFIX);
+        assert_eq!(requests.len(), 1);
+        let body = json_body(&requests[0]);
+        assert_eq!(body["body"], "hello thread");
+        let relates = &body["m.relates_to"];
+        assert_eq!(relates["rel_type"], "m.thread");
+        assert_eq!(relates["event_id"], "$root");
+        assert_eq!(relates["m.in_reply_to"]["event_id"], "$latest");
+        assert_eq!(relates["is_falling_back"], true);
+
+        // The echo sits in both windows — the panel shows it at once,
+        // the room timeline where the server's copy will land — and
+        // both moved to Sent.
+        assert_eq!(
+            echo_display(&room_window, &receipt.txn_id),
+            Some(SendState::Sent)
+        );
+        let echo = thread_window
+            .snapshot()
+            .events
+            .into_iter()
+            .find(|event| event.event_id == echo_id(&receipt.txn_id))
+            .expect("echo in the thread window");
+        assert_eq!(echo.send_state, Some(SendState::Sent));
+    }
+
+    #[tokio::test]
+    async fn thread_send_failure_retries_into_the_thread() {
+        let mock = MockHomeserver::start();
+        mock.route_prefix(
+            SEND_PREFIX,
+            403,
+            r#"{"errcode":"M_FORBIDDEN","error":"nope"}"#,
+        );
+        let (_client, room, mut room_window) = synced_room(&mock).await;
+        let mut thread_window = ThreadWindow::new(
+            "!general:example.org",
+            ruma::EventId::parse("$root").unwrap(),
+        );
+
+        send_thread_text(
+            &mut thread_window,
+            &mut room_window,
+            &room,
+            "hello thread",
+            ThreadSend {
+                root: "$root",
+                fallback: "$root",
+            },
+        )
+        .await
+        .unwrap_err();
+        let txn = echo_txn_of(&mock);
+
+        // Both windows' echoes carry the failure…
+        assert!(matches!(
+            echo_display(&room_window, &txn),
+            Some(SendState::Failed { .. })
+        ));
+        let echo = thread_window
+            .snapshot()
+            .events
+            .into_iter()
+            .find(|event| event.event_id == echo_id(&txn))
+            .expect("echo in the thread window");
+        assert!(matches!(echo.send_state, Some(SendState::Failed { .. })));
+
+        // …and the retry re-sends into the thread under the same
+        // transaction ID, with the thread relation carried over.
+        mock.route_prefix(SEND_PREFIX, 200, r#"{"event_id":"$retried"}"#);
+        let receipt = retry_send(
+            &mut room_window,
+            Some(&mut thread_window),
+            &room,
+            &echo_id(&txn),
+        )
+        .await
+        .unwrap();
+
+        let requests = mock.requests_for(SEND_PREFIX);
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].path.ends_with(&txn), "{}", requests[1].path);
+        let body = json_body(&requests[1]);
+        assert_eq!(body["m.relates_to"]["rel_type"], "m.thread");
+        assert_eq!(body["m.relates_to"]["event_id"], "$root");
+        assert_eq!(body["m.relates_to"]["is_falling_back"], true);
+        assert_eq!(receipt.event_id, "$retried");
+        assert_eq!(echo_display(&room_window, &txn), Some(SendState::Sent));
+        let echo = thread_window
+            .snapshot()
+            .events
+            .into_iter()
+            .find(|event| event.event_id == echo_id(&txn))
+            .expect("echo in the thread window");
+        assert_eq!(echo.send_state, Some(SendState::Sent));
     }
 
     #[tokio::test]
@@ -1564,7 +1871,7 @@ mod tests {
 
         // The server recovers: the most recently registered prefix wins.
         mock.route_prefix(SEND_PREFIX, 200, r#"{"event_id":"$retried"}"#);
-        let receipt = retry_send(&mut window, &room, &echo_id(&txn))
+        let receipt = retry_send(&mut window, None, &room, &echo_id(&txn))
             .await
             .unwrap();
 
@@ -1671,7 +1978,7 @@ mod tests {
 
         // The server recovers: the most recently registered prefix wins.
         mock.route_prefix(SEND_PREFIX, 200, r#"{"event_id":"$st3"}"#);
-        let result = retry_send(&mut window, &room, &echo_id(&txn))
+        let result = retry_send(&mut window, None, &room, &echo_id(&txn))
             .await
             .unwrap();
 
@@ -1758,7 +2065,7 @@ mod tests {
         let txn = echo_txn_of(&mock);
 
         mock.route_prefix(SEND_PREFIX, 200, r#"{"event_id":"$v1"}"#);
-        let result = retry_send(&mut window, &room, &echo_id(&txn))
+        let result = retry_send(&mut window, None, &room, &echo_id(&txn))
             .await
             .unwrap();
 
@@ -1844,7 +2151,7 @@ mod tests {
 
         // The server recovers: the most recently registered prefix wins.
         mock.route_prefix(SEND_PREFIX, 200, r#"{"event_id":"$emote1"}"#);
-        let receipt = retry_send(&mut window, &room, &echo_id(&txn))
+        let receipt = retry_send(&mut window, None, &room, &echo_id(&txn))
             .await
             .unwrap();
 

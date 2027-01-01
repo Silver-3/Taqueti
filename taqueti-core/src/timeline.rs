@@ -617,6 +617,10 @@ pub struct FailedEcho {
     /// The replied-to event's ID and sender, when the message was a
     /// reply.
     pub reply: Option<(String, String)>,
+    /// The thread the message composed into — its root event, and the
+    /// reply fallback the echo carried — when the message was a thread
+    /// message; a retry re-sends it into the thread.
+    pub thread: Option<(String, Option<String>)>,
     /// A poll start echo: the question and the answers as
     /// (ID, text) pairs, which the retry re-sends as a new poll.
     pub poll_start: Option<(String, Vec<(String, String)>)>,
@@ -848,12 +852,19 @@ impl TimelineWindow {
                 .map(|sender| (target.clone(), sender.to_string())),
             _ => None,
         };
+        let thread = match &event.relation {
+            Some(WindowRelation::Thread { root, reply_to }) => {
+                Some((root.clone(), reply_to.clone()))
+            }
+            _ => None,
+        };
         Some(FailedEcho {
             txn_id,
             body,
             msgtype,
             media,
             reply,
+            thread,
             poll_start,
             poll_vote,
         })
@@ -1064,17 +1075,72 @@ impl ThreadWindow {
                     &window_event.relation,
                     Some(WindowRelation::Thread { root, .. }) if root == self.root_event_id.as_str()
                 );
-                if is_reply
-                    && !self
-                        .events
-                        .iter()
-                        .any(|existing| existing.event_id == window_event.event_id)
-                {
-                    self.events.push(window_event);
-                    trim_oldest(&mut self.events);
+                if is_reply {
+                    // The server's copy of a local echo carries the same
+                    // transaction ID and replaces it, as the room window's
+                    // does.
+                    let txn = transaction_id_of(event);
+                    self.push_live(window_event, txn.as_deref());
                 }
             }
         }
+    }
+
+    /// Insert a local echo into the window: the message as typed, under
+    /// its echo ID — the server's copy (same transaction ID) replaces it
+    /// when sync delivers it, as the room window's does.
+    pub fn insert_echo(&mut self, event: WindowEvent) {
+        self.push_live(event, None);
+    }
+
+    /// Move a local echo to a new delivery state, once the send request
+    /// completes.
+    pub fn set_echo_state(&mut self, txn_id: &str, state: EchoState) {
+        let id = echo_id(txn_id);
+        if let Some(event) = self.events.iter_mut().find(|event| event.event_id == id) {
+            event.echo = Some(state);
+        }
+    }
+
+    /// The event a plain thread message falls back to: the thread's
+    /// latest real event, or its root when the thread holds no replies
+    /// yet — element's thread composer sends plain messages with the
+    /// thread's latest event as the fallback, so unthreaded clients can
+    /// show them in context. Local echoes never count: their transaction
+    /// IDs are not event IDs the server accepts.
+    pub fn fallback_event_id(&self) -> &str {
+        self.events
+            .iter()
+            .rev()
+            .find(|event| event.echo.is_none())
+            .map(|event| event.event_id.as_str())
+            .unwrap_or(self.root_event_id.as_str())
+    }
+
+    /// Add a live event: an event already present stays, and the
+    /// server's copy of a local echo — same transaction ID — replaces
+    /// the echo, as [`TimelineWindow::append_live`] does.
+    fn push_live(&mut self, event: WindowEvent, transaction_id: Option<&str>) {
+        if self
+            .events
+            .iter()
+            .any(|existing| existing.event_id == event.event_id)
+        {
+            return;
+        }
+        if let Some(txn) = transaction_id {
+            let echo = echo_id(txn);
+            if let Some(existing) = self
+                .events
+                .iter_mut()
+                .find(|existing| existing.event_id == echo)
+            {
+                *existing = event;
+                return;
+            }
+        }
+        self.events.push(event);
+        trim_oldest(&mut self.events);
     }
 
     /// The renderable snapshot: the root first, then the replies, with the
@@ -3676,6 +3742,28 @@ mod tests {
         assert!(window.failed_echo("txn:nope").is_none());
     }
 
+    #[test]
+    fn failed_thread_echo_keeps_its_thread_context() {
+        let mut window = TimelineWindow::new("!general:example.org");
+        let mut echo = message_event("txn:abc123", "alice", 1000, "thread message");
+        echo.echo = Some(EchoState::Failed {
+            error: "network down".to_string(),
+        });
+        echo.relation = Some(WindowRelation::Thread {
+            root: "$root".to_string(),
+            reply_to: Some("$latest".to_string()),
+        });
+        window.append_live(echo, None);
+
+        // A retry re-sends the message into the thread: the echo's
+        // thread relation carries the root and the reply fallback.
+        let failed = window.failed_echo("txn:abc123").expect("failed echo");
+        assert_eq!(
+            failed.thread,
+            Some(("$root".to_string(), Some("$latest".to_string())))
+        );
+    }
+
     // -- Window merging ------------------------------------------------------------
 
     #[test]
@@ -5304,6 +5392,81 @@ mod tests {
             .await;
         let snapshot = window.snapshot();
         assert_eq!(thread_ids(&snapshot), vec!["$reply1", "$reply2"]);
+    }
+
+    #[tokio::test]
+    async fn thread_window_echo_replaced_by_the_server_copy() {
+        let mock = MockHomeserver::start();
+        mock.route(SYNC_PATH, 200, ROOM_SYNC);
+        let client = signed_in_client(&mock.base_url()).await;
+        client.sync_once(SyncSettings::default()).await.unwrap();
+        let room = client
+            .get_room(&RoomId::parse("!general:example.org").unwrap())
+            .unwrap();
+
+        let now = now_millis();
+        let root_id = "$threadroot";
+        let mut window = ThreadWindow::new(
+            "!general:example.org",
+            ruma::EventId::parse(root_id).unwrap(),
+        );
+        // The echo of a sent message renders like the real event…
+        let mut echo = message_event(&echo_id("abc123"), "alice", now - 2000, "thread message");
+        echo.relation = Some(WindowRelation::Thread {
+            root: root_id.to_string(),
+            reply_to: Some(root_id.to_string()),
+        });
+        echo.echo = Some(EchoState::Sending);
+        window.insert_echo(echo);
+        assert_eq!(thread_ids(&window.snapshot()), vec![echo_id("abc123")]);
+
+        // …and the server's copy — same transaction ID — replaces it,
+        // so the panel shows one message, not two.
+        window
+            .absorb_live(
+                &room,
+                &[live_event(
+                    "$sent",
+                    "@alice:example.org",
+                    "thread message",
+                    now - 1000,
+                    Some(json!({
+                        "rel_type": "m.thread",
+                        "event_id": root_id,
+                        "m.in_reply_to": {"event_id": root_id},
+                        "is_falling_back": true,
+                    })),
+                    Some(json!({"transaction_id": "abc123"})),
+                )],
+            )
+            .await;
+        assert_eq!(thread_ids(&window.snapshot()), vec!["$sent"]);
+    }
+
+    #[test]
+    fn thread_fallback_skips_echoes() {
+        let mut window = ThreadWindow::new(
+            "!general:example.org",
+            ruma::EventId::parse("$root").unwrap(),
+        );
+        // With no replies, the root is the fallback.
+        assert_eq!(window.fallback_event_id(), "$root");
+
+        let noon = day_noon_ms(0);
+        window
+            .events
+            .push(message_event("$reply1", "bob", noon - 2000, "first"));
+        window
+            .events
+            .push(message_event("$reply2", "bob", noon - 1000, "second"));
+        // The thread's latest real event is the fallback…
+        assert_eq!(window.fallback_event_id(), "$reply2");
+        // …and an echo under construction never is: its transaction ID
+        // is not an event ID the server accepts.
+        let mut echo = message_event(&echo_id("abc123"), "alice", noon, "pending");
+        echo.echo = Some(EchoState::Sending);
+        window.insert_echo(echo);
+        assert_eq!(window.fallback_event_id(), "$reply2");
     }
 
     #[tokio::test]

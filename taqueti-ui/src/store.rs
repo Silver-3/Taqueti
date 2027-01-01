@@ -234,6 +234,9 @@ impl AppData {
                 let selected = self.selected_room.read().clone();
                 if selected.as_deref() == Some(room_id) {
                     self.thread_list.set(Some(snapshot));
+                    // The shell ended the thread behind the list, so
+                    // the composer's thread mode ends with it.
+                    self.thread.set(None);
                     true
                 } else {
                     false

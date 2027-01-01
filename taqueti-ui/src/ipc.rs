@@ -613,6 +613,7 @@ pub async fn send_message(
     text: &str,
     reply_event_id: Option<&str>,
     reply_sender: Option<&str>,
+    thread_root: Option<&str>,
 ) -> Result<(), String> {
     call(
         "send_message",
@@ -620,6 +621,7 @@ pub async fn send_message(
             "text": text,
             "replyEventId": reply_event_id,
             "replySender": reply_sender,
+            "threadRoot": thread_root,
         }),
     )
     .await

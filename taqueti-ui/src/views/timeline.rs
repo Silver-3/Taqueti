@@ -85,6 +85,20 @@ pub fn TimelineView(own_user: String) -> Element {
             thread_panel.set(None);
         }
     });
+    // The panel's absence ends the UI's thread state too: a late
+    // emission from a closing thread must not keep the composer in
+    // thread mode, nor leave a list behind a closed panel. The panel
+    // state reads reactively, so the effect re-runs when it changes.
+    let mut panel_state = data;
+    use_effect(move || {
+        let panel_open = thread_panel.read().is_some();
+        if !panel_open
+            && (panel_state.thread.peek().is_some() || panel_state.thread_list.peek().is_some())
+        {
+            panel_state.thread.set(None);
+            panel_state.thread_list.set(None);
+        }
+    });
 
     // Row actions: reply and edit hand the target to the composer, react
     // and retry go straight to the shell.
@@ -430,9 +444,13 @@ pub fn TimelineView(own_user: String) -> Element {
     // The dialog needs the room id; closing it clears the flag.
     let close_settings = Callback::new(move |_| settings_open.set(false));
     // Closing the thread panel ends the thread and its list in the
-    // shell: the ✕ closes the whole right-panel area.
+    // shell: the ✕ closes the whole right-panel area. The UI's thread
+    // state ends with it, so the composer's thread mode does too.
     let close_thread_panel = Callback::new(move |_| {
         thread_panel.set(None);
+        let mut data = data;
+        data.thread.set(None);
+        data.thread_list.set(None);
         wasm_bindgen_futures::spawn_local(async move {
             if let Err(message) = ipc::close_thread().await {
                 tracing::warn!(%message, "thread close failed");
@@ -599,6 +617,7 @@ pub fn TimelineView(own_user: String) -> Element {
                             from_list,
                             on_back: on_back_to_list,
                             on_close: close_thread_panel,
+                            on_retry,
                         }
                     },
                 }
@@ -861,6 +880,7 @@ fn ThreadPanelView(
     from_list: bool,
     on_back: Callback,
     on_close: Callback,
+    on_retry: Callback<String>,
 ) -> Element {
     let data = use_context::<AppData>();
 
@@ -951,7 +971,7 @@ fn ThreadPanelView(
                     p { class: "empty-note muted", "No replies yet" }
                 }
                 for event in snapshot.events.iter() {
-                    {ThreadRow(event)}
+                    {ThreadRow(event, &on_retry)}
                 }
             }
         },
@@ -1140,8 +1160,9 @@ fn ThreadListRow(event: &DisplayEvent, on_open: &Callback<String>) -> Element {
 
 /// One thread row: the sender header, the message body, and its
 /// reactions. Element's thread view renders replies like timeline rows;
-/// the action bar and composer land with reply-in-thread.
-fn ThreadRow(event: &DisplayEvent) -> Element {
+/// the row action bar waits on reply-within-thread. A local echo shows
+/// its delivery state, as a timeline row does.
+fn ThreadRow(event: &DisplayEvent, on_retry: &Callback<String>) -> Element {
     rsx! {
         div {
             class: if event.show_sender { "event-row" } else { "event-row grouped" },
@@ -1180,6 +1201,23 @@ fn ThreadRow(event: &DisplayEvent) -> Element {
                             }
                         }
                     }
+                }
+                if let Some(SendState::Failed { error }) = &event.send_state {
+                    div { class: "send-state failed",
+                        span { "Failed to send: {error}" }
+                        button {
+                            class: "retry-button",
+                            title: "Retry this send",
+                            onclick: {
+                                let on_retry = *on_retry;
+                                let event_id = event.event_id.clone();
+                                move |_| on_retry.call(event_id.clone())
+                            },
+                            "Retry"
+                        }
+                    }
+                } else if matches!(event.send_state, Some(SendState::Sending)) {
+                    div { class: "send-state", "Sending…" }
                 }
             }
         }

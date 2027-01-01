@@ -529,21 +529,53 @@ impl TimelineHub {
         outcome.map(|_| ()).map_err(|source| source.to_string())
     }
 
-    /// Retry a failed send under its original transaction ID.
+    /// Retry a failed send under its original transaction ID. A thread
+    /// echo's retry re-sends it into the thread: the open thread's
+    /// window joins the echo's update when the thread is still open.
     async fn retry_message(
         &self,
         app: &tauri::AppHandle,
         client: &Client,
         echo_event_id: &str,
+        thread: Option<&ThreadSelection>,
     ) -> Result<(), String> {
         let selection = self.selected().ok_or("no room is selected")?;
         let room = Self::room(client, &selection.room_id)?;
         let outcome = {
+            // The thread's window locks before the room's, as the
+            // thread send locks them, so the two never wait on each
+            // other in reverse.
+            let mut thread_window = match thread {
+                Some(thread) => Some(thread.window.lock().await),
+                None => None,
+            };
             let mut window = selection.window.lock().await;
-            sending::retry_send(&mut window, &room, echo_event_id).await
+            sending::retry_send(
+                &mut window,
+                thread_window.as_deref_mut(),
+                &room,
+                echo_event_id,
+            )
+            .await
         };
         Self::emit(app, &selection, &room).await;
+        if let Some(thread) = thread {
+            ThreadHub::emit(app, thread).await;
+        }
         outcome.map(|_| ()).map_err(|source| source.to_string())
+    }
+
+    /// Whether a failed echo carries a thread's relation — a thread
+    /// echo's retry re-sends it into the thread.
+    async fn echo_is_thread_send(&self, echo_event_id: &str) -> bool {
+        let Some(selection) = self.selected() else {
+            return false;
+        };
+        let window = selection.window.lock().await;
+        window
+            .failed_echo(echo_event_id)
+            .and_then(|failed| failed.thread)
+            .is_some()
     }
 
     /// End the selection and its observer — sign-out tears the timeline
@@ -818,6 +850,13 @@ impl ThreadHub {
                         {
                             let mut window = window.lock().await;
                             window.absorb_live(&room, &updates.timeline.events).await;
+                        }
+                        // A thread closing while this batch was in
+                        // flight ends the emission with it: the UI must
+                        // not see a late snapshot of a thread it no
+                        // longer shows.
+                        if *cancel.borrow() {
+                            break;
                         }
                         let _ = Self::emit(&app, &selection).await;
                     }
@@ -1668,7 +1707,10 @@ pub async fn load_more_thread_list(
 }
 
 /// Send a message in the selected room. `reply_event_id` and
-/// `reply_sender` come in pairs when the message is a reply.
+/// `reply_sender` come in pairs when the message is a reply. With no
+/// reply target and `thread_root` set, the message goes into the open
+/// thread — the composer's thread mode, as element's thread view
+/// composes.
 #[tauri::command]
 pub async fn send_message(
     state: State<'_, ShellState>,
@@ -1676,20 +1718,65 @@ pub async fn send_message(
     text: String,
     reply_event_id: Option<String>,
     reply_sender: Option<String>,
+    thread_root: Option<String>,
 ) -> Result<(), String> {
     let client = state.client().ok_or("not signed in")?;
     let reply_to = match (&reply_event_id, &reply_sender) {
         (Some(event_id), Some(sender)) => Some(ReplyTarget { event_id, sender }),
         _ => None,
     };
+    // A reply target takes precedence — the composer's replies go to
+    // the room timeline; otherwise a thread root sends into the open
+    // thread.
+    if reply_to.is_none()
+        && let Some(root) = &thread_root
+    {
+        return send_thread_message(&state, &app, &client, &text, root).await;
+    }
     state
         .timelines
         .send_message(&app, &client, &text, reply_to)
         .await
 }
 
+/// Send the composer's text into the open thread: the echo lands in
+/// both windows — the panel shows it at once, the room timeline where
+/// the server's copy will land — and both emit once the send ends.
+async fn send_thread_message(
+    state: &State<'_, ShellState>,
+    app: &tauri::AppHandle,
+    client: &Client,
+    text: &str,
+    root: &str,
+) -> Result<(), String> {
+    let thread = state.threads.selected().ok_or("no thread is open")?;
+    let room_id = thread.window.lock().await.room_id().to_string();
+    let selection = state.timelines.selected().ok_or("no room is selected")?;
+    if selection.room_id != room_id {
+        return Err(format!("room {room_id} is not the selected one"));
+    }
+    let room = TimelineHub::room(client, &room_id)?;
+    let outcome = {
+        // The thread's window locks before the room's, so the thread
+        // send and a retry never wait on each other in reverse.
+        let mut thread_window = thread.window.lock().await;
+        let mut room_window = selection.window.lock().await;
+        let fallback = thread_window.fallback_event_id().to_string();
+        let thread = sending::ThreadSend {
+            root,
+            fallback: &fallback,
+        };
+        sending::send_thread_text(&mut thread_window, &mut room_window, &room, text, thread).await
+    };
+    TimelineHub::emit(app, &selection, &room).await;
+    ThreadHub::emit(app, &thread).await;
+    outcome.map(|_| ()).map_err(|source| source.to_string())
+}
+
 /// Retry a failed send under its original transaction ID; the echo
-/// moves back through `Sending` to its outcome.
+/// moves back through `Sending` to its outcome. A thread echo re-sends
+/// into its thread — the open thread's window joins it when the thread
+/// is still open.
 #[tauri::command]
 pub async fn retry_message(
     state: State<'_, ShellState>,
@@ -1697,9 +1784,14 @@ pub async fn retry_message(
     echo_event_id: String,
 ) -> Result<(), String> {
     let client = state.client().ok_or("not signed in")?;
+    let thread = if state.timelines.echo_is_thread_send(&echo_event_id).await {
+        state.threads.selected()
+    } else {
+        None
+    };
     state
         .timelines
-        .retry_message(&app, &client, &echo_event_id)
+        .retry_message(&app, &client, &echo_event_id, thread.as_deref())
         .await
 }
 

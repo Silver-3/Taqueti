@@ -385,4 +385,14 @@ the Phase 4 section above.
   the query. Clicking a row opens the thread with the way back to the
   list; scrolling the list's bottom pages in older threads. The ✕
   closes the list, and so does switching rooms.
+- Composer thread mode: with the thread panel open, the composer shows
+  "Replying in thread" and sending lands the message in the thread —
+  the PUT goes to `/rooms/{roomId}/send/{txnId}/m.room.message` with an
+  `m.relates_to` of `m.thread`: the root's ID, the thread's latest
+  event as `m.in_reply_to`, `is_falling_back: true`. The echo appears in
+  the panel at once ("Sending…") and in the room timeline, and the
+  server's copy replaces it in both. A failed send shows Retry in both;
+  the retry re-sends into the thread under the same transaction ID. A
+  reply target (💬 on a row) takes precedence: that send composes
+  against the room timeline, not the thread.
 
