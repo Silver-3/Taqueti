@@ -17,7 +17,7 @@ use matrix_sdk::{
     deserialized_responses::{ShieldState, ShieldStateCode, TimelineEvent, VerificationState},
 };
 use ruma::{
-    OwnedEventId, OwnedMxcUri, OwnedUserId, RoomId, UInt,
+    EventId, OwnedEventId, OwnedMxcUri, OwnedUserId, RoomId, UInt,
     events::{
         AnyMessageLikeEvent, AnySyncMessageLikeEvent, AnySyncStateEvent, AnySyncTimelineEvent,
         AnyTimelineEvent, MessageLikeEvent, StateEvent, SyncMessageLikeEvent, SyncStateEvent,
@@ -43,6 +43,10 @@ pub const PAGE_SIZE: u16 = 50;
 /// The window is capped so a long-open room cannot grow without bound;
 /// element-web's new timeline VM caps at 1000 messages.
 pub const WINDOW_LIMIT: usize = 500;
+
+/// Context events fetched on each side of a jumped-to event: element's
+/// permalink jump lands the reader in the middle of a `/context` page.
+const JUMP_CONTEXT: u16 = 20;
 
 // -- Display model (crosses IPC) ------------------------------------------
 
@@ -568,10 +572,11 @@ pub enum WindowRelation {
         target: String,
         content: WindowContent,
     },
-    /// A thread message: the thread's root event it belongs to, plus the
-    /// `m.in_reply_to` fallback — the thread's latest message when
-    /// `is_falling_back` (element's fallback for clients without thread
-    /// support), otherwise the event being replied to within the thread.
+    /// A thread message: the thread's root event it belongs to, plus
+    /// the event being replied to within the thread — `None` for a
+    /// plain thread message, whose `m.in_reply_to` is only element's
+    /// fallback for clients without thread support and never renders a
+    /// quote.
     Thread {
         root: String,
         reply_to: Option<String>,
@@ -618,8 +623,10 @@ pub struct FailedEcho {
     /// reply.
     pub reply: Option<(String, String)>,
     /// The thread the message composed into — its root event, and the
-    /// reply fallback the echo carried — when the message was a thread
-    /// message; a retry re-sends it into the thread.
+    /// event being replied to within the thread — when the message was
+    /// a thread message; a retry re-sends it into the thread. A plain
+    /// thread message carries no reply target, so its retry falls back
+    /// to the root as the reply fallback.
     pub thread: Option<(String, Option<String>)>,
     /// A poll start echo: the question and the answers as
     /// (ID, text) pairs, which the retry re-sends as a new poll.
@@ -633,6 +640,8 @@ pub struct FailedEcho {
 pub enum TimelineError {
     #[error("room {0} is not known to the client")]
     UnknownRoom(String),
+    #[error("invalid event ID: {0}")]
+    InvalidEventId(String),
     #[error(transparent)]
     Sdk(#[from] matrix_sdk::Error),
 }
@@ -720,6 +729,74 @@ impl TimelineWindow {
         } else {
             self.merge_latest(page.events, page.end_token, page.has_more);
         }
+        Ok(())
+    }
+
+    /// Whether the event is already loaded in the window: a jump to a
+    /// loaded event only needs to scroll, as element's does when the
+    /// event is in the sync data.
+    pub fn contains_event(&self, event_id: &str) -> bool {
+        self.events.iter().any(|event| event.event_id == event_id)
+    }
+
+    /// Replace the window with a `/context` page centred on `event_id`:
+    /// the target sits in the middle, with up to [`JUMP_CONTEXT`]
+    /// events on either side. Pagination re-anchors to the page, so
+    /// back-pagination continues from the page's start.
+    pub async fn fetch_around(
+        &mut self,
+        client: &Client,
+        event_id: &str,
+    ) -> Result<(), TimelineError> {
+        let target = EventId::parse(event_id)
+            .map_err(|_| TimelineError::InvalidEventId(event_id.to_string()))?;
+        let room = client
+            .get_room(
+                &RoomId::parse(&self.room_id)
+                    .map_err(|_| TimelineError::UnknownRoom(self.room_id.clone()))?,
+            )
+            .ok_or_else(|| TimelineError::UnknownRoom(self.room_id.clone()))?;
+        let context = room
+            .event_with_context(&target, true, UInt::from(JUMP_CONTEXT), None)
+            .await?;
+
+        // Oldest-first: the server carries `events_before` in reverse
+        // chronological order, the target between the two halves.
+        let mut chunk = context.events_before;
+        chunk.reverse();
+        chunk.extend(context.event);
+        chunk.extend(context.events_after);
+
+        let senders = unique_senders(&chunk);
+        let names = resolve_sender_names(&room, &senders).await;
+        let events: Vec<WindowEvent> = chunk
+            .iter()
+            .filter_map(|event| resolve_event(event, &names))
+            .collect();
+
+        self.events = events;
+        trim_oldest(&mut self.events);
+        self.back_token = context.prev_batch_token;
+        // A start token exists whenever older events do.
+        self.has_more_history = self.back_token.is_some();
+        Ok(())
+    }
+
+    /// Replace the window with the room's latest page: the way back to
+    /// the live edge after a context jump left the window short of the
+    /// newest events.
+    pub async fn fetch_latest(&mut self, client: &Client) -> Result<(), TimelineError> {
+        let room = client
+            .get_room(
+                &RoomId::parse(&self.room_id)
+                    .map_err(|_| TimelineError::UnknownRoom(self.room_id.clone()))?,
+            )
+            .ok_or_else(|| TimelineError::UnknownRoom(self.room_id.clone()))?;
+        let page = fetch_page(&room, TimelineFetch::latest(PAGE_SIZE)).await?;
+        self.events = page.events;
+        trim_oldest(&mut self.events);
+        self.back_token = page.end_token;
+        self.has_more_history = page.has_more;
         Ok(())
     }
 
@@ -2092,16 +2169,23 @@ fn resolve_room_message(
     Some(base.window_event(message_content(&content.msgtype), relation))
 }
 
-/// The window relation of an `m.thread` relation: the thread's root, plus
-/// the `m.in_reply_to` fallback (the thread's latest message for
-/// unthreaded clients, or the event being replied to within the thread).
+/// The window relation of an `m.thread` relation: the thread's root,
+/// plus the event being replied to within the thread — a plain thread
+/// message's `m.in_reply_to` is only element's fallback for unthreaded
+/// clients, and carries no quote.
 fn thread_window_relation(thread: &ruma::events::relation::Thread) -> WindowRelation {
+    // Element's quote rule: a plain thread message's fallback relation
+    // is invisible — it never renders a quote — while a genuine
+    // in-thread reply carries the event it targeted.
     WindowRelation::Thread {
         root: thread.event_id.to_string(),
-        reply_to: thread
-            .in_reply_to
-            .as_ref()
-            .map(|reply| reply.event_id.to_string()),
+        reply_to: match thread.is_falling_back {
+            true => None,
+            false => thread
+                .in_reply_to
+                .as_ref()
+                .map(|reply| reply.event_id.to_string()),
+        },
     }
 }
 
@@ -2790,7 +2874,11 @@ fn build_snapshot(
         );
 
         let reply_to = match &event.relation {
-            Some(WindowRelation::Reply { target, .. }) => {
+            Some(WindowRelation::Reply { target, .. })
+            | Some(WindowRelation::Thread {
+                reply_to: Some(target),
+                ..
+            }) => {
                 let quoted = by_id.get(target.as_str()).and_then(|&target_index| {
                     (!hidden[target_index]).then_some(&window[target_index])
                 });
@@ -3531,6 +3619,8 @@ mod tests {
     fn thread_relations_resolve_from_the_wire() {
         // The first message of a thread: a regular message carrying
         // element's fallback reply for clients without thread support.
+        // The fallback never renders a quote — only genuine in-thread
+        // replies do.
         let event = live_event(
             "$r1",
             "@bob:example.org",
@@ -3548,7 +3638,7 @@ mod tests {
         match resolved.relation {
             Some(WindowRelation::Thread { root, reply_to }) => {
                 assert_eq!(root, "$root");
-                assert_eq!(reply_to.as_deref(), Some("$root"));
+                assert!(reply_to.is_none());
             }
             other => panic!("expected a thread relation, got {other:?}"),
         }
@@ -4882,6 +4972,113 @@ mod tests {
                 url_previews: Vec::new(),
             })
         );
+        assert_eq!(window.back_token(), Some("s0"));
+    }
+
+    #[tokio::test]
+    async fn fetch_around_replaces_the_window_with_a_context_page() {
+        let mock = MockHomeserver::start();
+        mock.route(SYNC_PATH, 200, ROOM_SYNC);
+        // In the past: the SDK clamps future timestamps to "now".
+        let now = now_millis();
+        let context_path = "/_matrix/client/v3/rooms/!general:example.org/context/$target";
+        mock.route(
+            context_path,
+            200,
+            &json!({
+                "start": "ctx_start",
+                "end": "ctx_end",
+                "event": {
+                    "type": "m.room.message",
+                    "content": {"msgtype": "m.text", "body": "the target"},
+                    "event_id": "$target",
+                    "sender": "@bob:example.org",
+                    "origin_server_ts": now - 2000,
+                },
+                "events_before": [
+                    {"type": "m.room.message",
+                     "content": {"msgtype": "m.text", "body": "newer before"},
+                     "event_id": "$before2",
+                     "sender": "@bob:example.org",
+                     "origin_server_ts": now - 1500},
+                    {"type": "m.room.message",
+                     "content": {"msgtype": "m.text", "body": "older before"},
+                     "event_id": "$before1",
+                     "sender": "@alice:example.org",
+                     "origin_server_ts": now - 3000},
+                ],
+                "events_after": [
+                    {"type": "m.room.message",
+                     "content": {"msgtype": "m.text", "body": "after"},
+                     "event_id": "$after1",
+                     "sender": "@alice:example.org",
+                     "origin_server_ts": now - 1000},
+                ],
+            })
+            .to_string(),
+        );
+        let client = signed_in_client(&mock.base_url()).await;
+        client.sync_once(SyncSettings::default()).await.unwrap();
+
+        let mut window = TimelineWindow::new("!general:example.org");
+        // The old window's events go with the replaced page.
+        window.append_live(message_event("$stale", "bob", now, "stale"), None);
+        assert!(window.contains_event("$stale"));
+
+        window.fetch_around(&client, "$target").await.unwrap();
+
+        let snapshot = window.snapshot(None);
+        // `events_before` arrives newest-first; the page lands
+        // oldest-first with the target in the middle.
+        assert_eq!(
+            event_ids(&snapshot),
+            vec!["$before1", "$before2", "$target", "$after1"]
+        );
+        assert!(!window.contains_event("$stale"));
+        // Pagination re-anchors to the page: back continues from its
+        // start, and a start token means older events exist.
+        assert_eq!(window.back_token(), Some("ctx_start"));
+        assert!(snapshot.has_more_history);
+
+        // An unparseable event ID never reaches the server.
+        assert!(matches!(
+            window.fetch_around(&client, "not-an-event-id").await,
+            Err(TimelineError::InvalidEventId(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn fetch_latest_replaces_a_context_jumped_window() {
+        let mock = MockHomeserver::start();
+        mock.route(SYNC_PATH, 200, ROOM_SYNC);
+        // In the past: the SDK clamps future timestamps to "now".
+        let now = now_millis();
+        let page = format!(
+            r#"{{
+                "start": "s1",
+                "end": "s0",
+                "chunk": [
+                    {{"type": "m.room.message",
+                      "content": {{"msgtype": "m.text", "body": "live"}},
+                      "event_id": "$live1", "sender": "@bob:example.org",
+                      "origin_server_ts": {}}}
+                ]
+            }}"#,
+            now - 1000
+        );
+        mock.route(MESSAGES_PATH, 200, &page);
+        let client = signed_in_client(&mock.base_url()).await;
+        client.sync_once(SyncSettings::default()).await.unwrap();
+
+        // The window holds the far end of a context page; the latest
+        // page replaces it wholesale, so the window ends at the live
+        // edge again.
+        let mut window = TimelineWindow::new("!general:example.org");
+        window.append_live(message_event("$old", "bob", now - 60_000, "old"), None);
+
+        window.fetch_latest(&client).await.unwrap();
+        let snapshot = window.snapshot(None);
+        assert_eq!(event_ids(&snapshot), vec!["$live1"]);
         assert_eq!(window.back_token(), Some("s0"));
     }
 

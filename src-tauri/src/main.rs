@@ -81,6 +81,8 @@ fn main() {
             commands::get_sync_status,
             commands::select_room,
             commands::load_older_messages,
+            commands::jump_to_event,
+            commands::jump_to_latest,
             commands::open_thread,
             commands::load_thread_older,
             commands::close_thread,

@@ -1044,9 +1044,9 @@ async fn insert_thread_echo(
         },
         relation: Some(WindowRelation::Thread {
             root: thread.root.to_string(),
-            // The server's copy carries the same fallback, so the echo
-            // renders like the real event.
-            reply_to: Some(thread.fallback.to_string()),
+            // The server's copy carries element's fallback relation,
+            // which never renders a quote, so the echo renders like it.
+            reply_to: None,
         }),
         thread_summary: None,
         echo: Some(EchoState::Sending),

@@ -39,6 +39,8 @@ struct RowContext {
     on_react: Callback<(String, String)>,
     on_retry: Callback<String>,
     on_open_thread: Callback<DisplayEvent>,
+    on_quote: Callback<String>,
+    highlighted: Signal<Option<String>>,
 }
 
 /// The thread panel's mode: the room's thread list, or one open
@@ -68,6 +70,15 @@ pub fn TimelineView(own_user: String) -> Element {
     let mut loading_older = use_signal(|| false);
     // The event whose reaction picker is open, if any.
     let mut picker_open = use_signal(|| None::<String>);
+    // The event a quote click asked to jump to: while it is set, the
+    // timeline waits for the shell's context page, then centres on it.
+    let mut pending_jump = use_signal(|| None::<String>);
+    // The event a jump highlighted; it ends when the reader jumps to
+    // the latest message, as element's highlight does.
+    let mut highlighted = use_signal(|| None::<String>);
+    // Whether a context jump replaced the window: jumping to latest
+    // then refetches the live edge instead of just scrolling.
+    let mut context_jumped = use_signal(|| false);
     // Whether the People panel sits beside the timeline.
     let mut members_open = use_signal(|| false);
     // The open thread panel: the room's thread list, or one thread.
@@ -190,6 +201,45 @@ pub fn TimelineView(own_user: String) -> Element {
         .split_once(':')
         .map(|(_, domain)| domain.to_string())
         .unwrap_or_default();
+    // A quote click: the quoted event is centred and highlighted, as
+    // element's reply-tile jump does. A rendered event needs no fetch;
+    // otherwise the shell fetches a context page around it.
+    let on_quote = Callback::new(move |target: String| {
+        if let Some(element) = scroll_element()
+            && centre_row(&element, &format!("event-{target}"))
+        {
+            highlighted.set(Some(target));
+            return;
+        }
+        pending_jump.set(Some(target.clone()));
+        context_jumped.set(true);
+        let mut pending_jump = pending_jump;
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Err(message) = ipc::jump_to_event(&target).await {
+                tracing::warn!(%message, "event jump failed");
+                pending_jump.set(None);
+            }
+        });
+    });
+    // The thread panel's quote click: a reply the panel has loaded
+    // centres in the panel; anything else falls through to the main
+    // timeline's jump.
+    let panel_quote_data = data;
+    let on_panel_quote = Callback::new(move |target: String| {
+        let loaded = panel_quote_data
+            .thread
+            .peek()
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.events.iter().any(|event| event.event_id == target));
+        if loaded {
+            if let Some(element) = thread_scroll_element() {
+                centre_row(&element, &format!("thread-event-{target}"));
+            }
+            highlighted.set(Some(target));
+        } else {
+            on_quote.call(target);
+        }
+    });
     let row_context = RowContext {
         own_user,
         picker_open,
@@ -198,6 +248,8 @@ pub fn TimelineView(own_user: String) -> Element {
         on_react,
         on_retry,
         on_open_thread,
+        on_quote,
+        highlighted,
     };
 
     // Selecting a room loads its timeline; the store drops replies from
@@ -227,6 +279,9 @@ pub fn TimelineView(own_user: String) -> Element {
             at_bottom.set(true);
             anchor.set(None);
             loading_older.set(false);
+            pending_jump.set(None);
+            highlighted.set(None);
+            context_jumped.set(false);
             return;
         };
         let ids: Vec<String> = snapshot
@@ -234,6 +289,15 @@ pub fn TimelineView(own_user: String) -> Element {
             .iter()
             .map(|event| event.event_id.clone())
             .collect();
+        // A context jump's page replaces the window: the pending-jump
+        // effect centres the reader on the jumped-to event, and the
+        // page is not messages that arrived.
+        if pending_jump.peek().is_some() {
+            anchor.set(None);
+            loading_older.set(false);
+            seen_ids.set(ids);
+            return;
+        }
         let element = scroll_element();
 
         // Bound before the `if let`: the peeked reference would live
@@ -270,6 +334,23 @@ pub fn TimelineView(own_user: String) -> Element {
             }
         }
         seen_ids.set(ids);
+    });
+
+    // A fetched jump's landing: once the snapshot carries the
+    // jumped-to event, centre on it and highlight it, as element's
+    // permalink jump does.
+    let jump_data = data;
+    use_effect(move || {
+        let _snapshot = jump_data.timeline.read().clone();
+        let Some(target) = pending_jump.peek().clone() else {
+            return;
+        };
+        if let Some(element) = scroll_element()
+            && centre_row(&element, &format!("event-{target}"))
+        {
+            highlighted.set(Some(target));
+            pending_jump.set(None);
+        }
     });
 
     // Media messages ask the shell to cache what they render the first
@@ -395,13 +476,25 @@ pub fn TimelineView(own_user: String) -> Element {
         }
     };
 
-    // Landing on the newest message marks the room read.
+    // Landing on the newest message marks the room read. After a
+    // context jump the window no longer ends at the live edge, so the
+    // latest page refetches it; the jump's highlight ends with the
+    // trip.
     let on_jump = move |_| {
         if let Some(element) = scroll_element() {
             element.set_scroll_top(element.scroll_height());
         }
         at_bottom.set(true);
         new_messages.set(0);
+        highlighted.set(None);
+        if *context_jumped.peek() {
+            context_jumped.set(false);
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Err(message) = ipc::jump_to_latest().await {
+                    tracing::warn!(%message, "jump to latest failed");
+                }
+            });
+        }
         wasm_bindgen_futures::spawn_local(async move {
             if let Err(message) = ipc::mark_room_read().await {
                 tracing::warn!(%message, "read marker could not be sent");
@@ -618,6 +711,8 @@ pub fn TimelineView(own_user: String) -> Element {
                             on_back: on_back_to_list,
                             on_close: close_thread_panel,
                             on_retry,
+                            on_quote: on_panel_quote,
+                            highlighted,
                         }
                     },
                 }
@@ -726,9 +821,22 @@ fn MessageRow(event: &DisplayEvent, ctx: &RowContext) -> Element {
     let is_echo = event.event_id.starts_with("txn:");
     // Read, not peek: opening the picker re-renders the rows.
     let picker_open = ctx.picker_open.read().as_deref() == Some(event.event_id.as_str());
+    // A jump's highlight stays until the reader jumps to latest.
+    let highlighted = ctx.highlighted.read().as_deref() == Some(event.event_id.as_str());
+    let base_class = if event.show_sender {
+        "event-row"
+    } else {
+        "event-row grouped"
+    };
+    let row_class = if highlighted {
+        format!("{base_class} highlighted")
+    } else {
+        base_class.to_string()
+    };
     rsx! {
         div {
-            class: if event.show_sender { "event-row" } else { "event-row grouped" },
+            id: "event-{event.event_id}",
+            class: "{row_class}",
             div { class: "event-avatar",
                 if event.show_sender {
                     div { class: "avatar", "{initials(&event.sender_name)}" }
@@ -743,7 +851,14 @@ fn MessageRow(event: &DisplayEvent, ctx: &RowContext) -> Element {
                     }
                 }
                 if let Some(reply) = &event.reply_to {
-                    div { class: "reply-quote",
+                    div {
+                        class: "reply-quote",
+                        title: "Jump to the quoted message",
+                        onclick: {
+                            let target = reply.event_id.clone();
+                            let on_quote = ctx.on_quote;
+                            move |_| on_quote.call(target.clone())
+                        },
                         span { class: "reply-sender", "{reply_sender_name(reply)}" }
                         if let Some(body) = &reply.body {
                             span { class: "reply-body", "{quote_snippet(body)}" }
@@ -881,6 +996,8 @@ fn ThreadPanelView(
     on_back: Callback,
     on_close: Callback,
     on_retry: Callback<String>,
+    on_quote: Callback<String>,
+    highlighted: Signal<Option<String>>,
 ) -> Element {
     let data = use_context::<AppData>();
 
@@ -971,7 +1088,7 @@ fn ThreadPanelView(
                     p { class: "empty-note muted", "No replies yet" }
                 }
                 for event in snapshot.events.iter() {
-                    {ThreadRow(event, &on_retry)}
+                    {ThreadRow(event, &on_retry, &on_quote, &highlighted)}
                 }
             }
         },
@@ -1158,14 +1275,33 @@ fn ThreadListRow(event: &DisplayEvent, on_open: &Callback<String>) -> Element {
     }
 }
 
-/// One thread row: the sender header, the message body, and its
-/// reactions. Element's thread view renders replies like timeline rows;
-/// the row action bar waits on reply-within-thread. A local echo shows
-/// its delivery state, as a timeline row does.
-fn ThreadRow(event: &DisplayEvent, on_retry: &Callback<String>) -> Element {
+/// One thread row: the sender header, the message body, its reactions,
+/// and its quote tile. Element's thread view renders replies like
+/// timeline rows; the row action bar waits on reply-within-thread. A
+/// local echo shows its delivery state, as a timeline row does.
+fn ThreadRow(
+    event: &DisplayEvent,
+    on_retry: &Callback<String>,
+    on_quote: &Callback<String>,
+    highlighted: &Signal<Option<String>>,
+) -> Element {
+    let highlighted = highlighted.read().as_deref() == Some(event.event_id.as_str());
+    let base_class = if event.show_sender {
+        "event-row"
+    } else {
+        "event-row grouped"
+    };
+    let row_class = if highlighted {
+        format!("{base_class} highlighted")
+    } else {
+        base_class.to_string()
+    };
     rsx! {
         div {
-            class: if event.show_sender { "event-row" } else { "event-row grouped" },
+            // The panel's own anchor: the same event renders in the
+            // main timeline beside it, and IDs must not collide.
+            id: "thread-event-{event.event_id}",
+            class: "{row_class}",
             div { class: "event-avatar",
                 if event.show_sender {
                     div { class: "avatar", "{initials(&event.sender_name)}" }
@@ -1180,7 +1316,14 @@ fn ThreadRow(event: &DisplayEvent, on_retry: &Callback<String>) -> Element {
                     }
                 }
                 if let Some(reply) = &event.reply_to {
-                    div { class: "reply-quote",
+                    div {
+                        class: "reply-quote",
+                        title: "Jump to the quoted message",
+                        onclick: {
+                            let target = reply.event_id.clone();
+                            let on_quote = *on_quote;
+                            move |_| on_quote.call(target.clone())
+                        },
                         span { class: "reply-sender", "{reply_sender_name(reply)}" }
                         if let Some(body) = &reply.body {
                             span { class: "reply-body", "{quote_snippet(body)}" }
@@ -2443,6 +2586,21 @@ fn thread_list_scroll_element() -> Option<web_sys::Element> {
 
 fn scroll_element_by_id(id: &str) -> Option<web_sys::Element> {
     web_sys::window()?.document()?.get_element_by_id(id)
+}
+
+/// Centre a row in its scroll container — element's permalink jump
+/// lands the reader mid-window — when the row exists.
+fn centre_row(element: &web_sys::Element, row_id: &str) -> bool {
+    let Some(row) = scroll_element_by_id(row_id) else {
+        return false;
+    };
+    let row_rect = row.get_bounding_client_rect();
+    let element_rect = element.get_bounding_client_rect();
+    let view_centre = element_rect.top() + element.client_height() as f64 / 2.0;
+    let row_centre = row_rect.top() + row_rect.height() / 2.0;
+    let next = element.scroll_top() as f64 + (row_centre - view_centre);
+    element.set_scroll_top(next.max(0.0) as i32);
+    true
 }
 
 /// A message's timestamp as the local HH:MM element shows next to the

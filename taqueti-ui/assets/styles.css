@@ -1014,6 +1014,13 @@ button.danger {
   padding-top: 0.05rem;
 }
 
+/* The event a jump landed on: element's permalink highlight — a soft
+   tint that stays until the reader jumps to the latest message. */
+.event-row.highlighted {
+  background: rgba(79, 110, 247, 0.1);
+  border-radius: 4px;
+}
+
 .event-avatar {
   flex-shrink: 0;
   width: 2.2rem;
@@ -1142,10 +1149,15 @@ button.danger {
   background: #1e2028;
   border-left: 3px solid #34363f;
   border-radius: 4px;
+  cursor: pointer;
   display: flex;
   flex-direction: column;
   margin: 0.1rem 0 0.2rem;
   padding: 0.25rem 0.6rem;
+}
+
+.reply-quote:hover {
+  background: #262833;
 }
 
 .reply-sender {

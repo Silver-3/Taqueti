@@ -427,6 +427,48 @@ impl TimelineHub {
         Ok(Self::emit(app, &selection, &room).await)
     }
 
+    /// Jump the timeline to an event: an event already loaded needs no
+    /// fetch — the UI scrolls to it — otherwise a `/context` page
+    /// centred on it replaces the window, as element's permalink jump
+    /// does.
+    async fn jump_to_event(
+        &self,
+        app: &tauri::AppHandle,
+        client: &Client,
+        event_id: &str,
+    ) -> Result<(), String> {
+        let selection = self.selected().ok_or("no room is selected")?;
+        let room = Self::room(client, &selection.room_id)?;
+        {
+            let mut window = selection.window.lock().await;
+            if !window.contains_event(event_id) {
+                window
+                    .fetch_around(client, event_id)
+                    .await
+                    .map_err(|source| source.to_string())?;
+            }
+        }
+        Self::emit(app, &selection, &room).await;
+        Ok(())
+    }
+
+    /// Jump back to the room's live edge: after a context jump the
+    /// window no longer ends at the newest event, so the latest page
+    /// replaces it.
+    async fn jump_to_latest(&self, app: &tauri::AppHandle, client: &Client) -> Result<(), String> {
+        let selection = self.selected().ok_or("no room is selected")?;
+        let room = Self::room(client, &selection.room_id)?;
+        {
+            let mut window = selection.window.lock().await;
+            window
+                .fetch_latest(client)
+                .await
+                .map_err(|source| source.to_string())?;
+        }
+        Self::emit(app, &selection, &room).await;
+        Ok(())
+    }
+
     /// Send a message in the selected room, optionally as a reply.
     async fn send_message(
         &self,
@@ -1645,6 +1687,33 @@ pub async fn load_older_messages(
 ) -> Result<TimelineSnapshot, String> {
     let client = state.client().ok_or("not signed in")?;
     state.timelines.load_older(&app, &client).await
+}
+
+/// Jump the main timeline to an event: a context page centred on it
+/// replaces the window when the event is not loaded, so the UI can
+/// centre on it and highlight it.
+#[tauri::command]
+pub async fn jump_to_event(
+    state: State<'_, ShellState>,
+    app: tauri::AppHandle,
+    event_id: String,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    state
+        .timelines
+        .jump_to_event(&app, &client, &event_id)
+        .await
+}
+
+/// Jump back to the room's live edge after a context jump: the latest
+/// page replaces the window, which no longer ends at the newest event.
+#[tauri::command]
+pub async fn jump_to_latest(
+    state: State<'_, ShellState>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    state.timelines.jump_to_latest(&app, &client).await
 }
 
 /// Open a thread beside the timeline: its root event and replies, with a

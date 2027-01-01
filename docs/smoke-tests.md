@@ -395,4 +395,14 @@ the Phase 4 section above.
   the retry re-sends into the thread under the same transaction ID. A
   reply target (💬 on a row) takes precedence: that send composes
   against the room timeline, not the thread.
+- Jump to event: click a reply quote — the quoted message centres in
+  view and carries a highlight; when it is not loaded, the GET lands on
+  `/rooms/{roomId}/context/{eventId}` (v3, `limit` in the query) and the
+  context page replaces the timeline, back-pagination continuing from
+  the page. The highlight stays until "Jump to latest", which then
+  refetches the latest page (`/messages`) and returns to the live edge.
+  In the thread panel, a quote whose target is a loaded reply centres
+  it in the panel; anything else jumps in the main timeline. A plain
+  thread message (`is_falling_back: true`) shows no quote — only
+  genuine in-thread replies quote.
 

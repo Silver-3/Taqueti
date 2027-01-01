@@ -489,6 +489,18 @@ pub async fn load_older_messages() -> Result<TimelineSnapshot, String> {
     call_no_args("load_older_messages").await
 }
 
+/// Jump the main timeline to an event: the shell fetches a context
+/// page centred on it when the event is not loaded.
+pub async fn jump_to_event(event_id: &str) -> Result<(), String> {
+    call("jump_to_event", &json!({ "eventId": event_id })).await
+}
+
+/// Jump back to the room's live edge after a context jump: the shell
+/// replaces the window with the latest page.
+pub async fn jump_to_latest() -> Result<(), String> {
+    call_no_args("jump_to_latest").await
+}
+
 /// Open a thread beside the timeline: its root event and replies.
 pub async fn open_thread(room_id: &str, root_event_id: &str) -> Result<ThreadSnapshot, String> {
     call(
