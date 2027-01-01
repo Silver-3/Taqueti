@@ -14,13 +14,15 @@ use std::collections::HashMap;
 use chrono::{Local, NaiveDate, TimeZone};
 use matrix_sdk::{Client, Room, deserialized_responses::TimelineEvent};
 use ruma::{
-    OwnedUserId, RoomId,
+    OwnedUserId, RoomId, UInt,
     events::{
         AnyMessageLikeEvent, AnySyncMessageLikeEvent, AnySyncStateEvent, AnySyncTimelineEvent,
         AnyTimelineEvent, MessageLikeEvent, StateEvent, SyncMessageLikeEvent, SyncStateEvent,
+        room::MediaSource,
         room::member::{MembershipState, RoomMemberEventContent},
         room::message::{MessageType, Relation, RoomMessageEventContent},
         room::redaction::SyncRoomRedactionEvent,
+        sticker::StickerEventContent,
     },
 };
 use serde::Serialize;
@@ -100,11 +102,45 @@ pub enum DisplayContent {
         /// HTML rendering when the sender provided one.
         formatted_body: Option<String>,
         format: Option<String>,
+        /// The message's media attachment, for media msgtypes.
+        media: Option<Box<DisplayMedia>>,
     },
     /// A pre-formatted system line ("Alice joined the room").
     System { summary: String },
     /// An event type this client does not know.
     Unknown { event_type: String },
+}
+
+/// A message's media attachment as the UI sees it: what to render and
+/// what to ask the shell to download. Encrypted files carry no URI —
+/// the UI requests them by event ID and the shell resolves the source
+/// (keeping crypto material out of IPC).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DisplayMedia {
+    /// The file's `mxc://` URI, when unencrypted.
+    pub url: Option<String>,
+    /// True when the file is end-to-end encrypted.
+    pub encrypted: bool,
+    /// The thumbnail's `mxc://` URI, when unencrypted and present.
+    pub thumbnail_url: Option<String>,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+    pub mimetype: Option<String>,
+    pub size: Option<u64>,
+    /// Playback duration in milliseconds (audio, video).
+    pub duration_ms: Option<u64>,
+    /// Blurhash placeholder (MSC2448).
+    pub blurhash: Option<String>,
+    /// The file is an animation (GIF).
+    pub animated: bool,
+    /// The audio message is a voice message (the MSC3245 marker key).
+    pub voice: bool,
+    /// Voice-message waveform peaks, each 0–1024 (MSC3245).
+    pub waveform: Option<Vec<u16>>,
+    /// The uploaded file's name.
+    pub filename: Option<String>,
+    /// A location message's `geo:` URI.
+    pub geo_uri: Option<String>,
 }
 
 /// A quote of the event being replied to. The snippet is resolved when
@@ -171,6 +207,8 @@ pub enum WindowContent {
         body: String,
         formatted_body: Option<String>,
         format: Option<String>,
+        /// The message's media attachment, for media msgtypes.
+        media: Option<Box<WindowMedia>>,
     },
     System {
         summary: String,
@@ -180,6 +218,76 @@ pub enum WindowContent {
     },
     /// The event's content was redacted; element-web hides such events.
     Redacted,
+}
+
+/// A message's media attachment: the file sources the shell downloads
+/// and the metadata the UI renders from. The window side keeps the full
+/// [`MediaSource`] — including encrypted-file key material — so the
+/// shell can fetch (and later decrypt) media on the UI's behalf.
+#[derive(Debug, Clone)]
+pub struct WindowMedia {
+    /// The file's source. Location messages carry no file — only
+    /// `geo_uri`.
+    pub source: Option<MediaSource>,
+    /// The thumbnail's source, when the event carries one.
+    pub thumbnail: Option<MediaSource>,
+    /// Metadata from whichever info type the event carries.
+    pub info: MediaInfo,
+    /// A location message's `geo:` URI.
+    pub geo_uri: Option<String>,
+}
+
+impl WindowMedia {
+    /// The display form: URIs and flags, no crypto material.
+    fn display(&self) -> DisplayMedia {
+        let (url, encrypted) = match &self.source {
+            Some(MediaSource::Plain(url)) => (Some(url.to_string()), false),
+            Some(MediaSource::Encrypted(_)) => (None, true),
+            None => (None, false),
+        };
+        let thumbnail_url = match &self.thumbnail {
+            Some(MediaSource::Plain(url)) => Some(url.to_string()),
+            _ => None,
+        };
+        DisplayMedia {
+            url,
+            encrypted,
+            thumbnail_url,
+            width: self.info.width,
+            height: self.info.height,
+            mimetype: self.info.mimetype.clone(),
+            size: self.info.size,
+            duration_ms: self.info.duration_ms,
+            blurhash: self.info.blurhash.clone(),
+            animated: self.info.animated,
+            voice: self.info.voice,
+            waveform: self.info.waveform.clone(),
+            filename: self.info.filename.clone(),
+            geo_uri: self.geo_uri.clone(),
+        }
+    }
+}
+
+/// Media metadata, flattened from whichever info type the event
+/// carries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaInfo {
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+    pub mimetype: Option<String>,
+    pub size: Option<u64>,
+    /// Playback duration in milliseconds (audio, video).
+    pub duration_ms: Option<u64>,
+    /// Blurhash placeholder (MSC2448).
+    pub blurhash: Option<String>,
+    /// The file is an animation (GIF).
+    pub animated: bool,
+    /// The audio message is a voice message (the MSC3245 marker key).
+    pub voice: bool,
+    /// Voice-message waveform peaks, each 0–1024 (MSC3245).
+    pub waveform: Option<Vec<u16>>,
+    /// The uploaded file's name.
+    pub filename: Option<String>,
 }
 
 /// A relation between this event and another: what it quotes, replaces,
@@ -722,7 +830,13 @@ fn resolve_sync_timeline(
                 AnySyncMessageLikeEvent::RoomRedaction(SyncRoomRedactionEvent::Redacted(_)) => {
                     Some(base.window_event(WindowContent::Redacted, None))
                 }
-                // Stickers, calls, polls, verification, MSC types: phase 6+.
+                AnySyncMessageLikeEvent::Sticker(SyncMessageLikeEvent::Original(original)) => {
+                    Some(sticker_window_event(&base, &original.content))
+                }
+                AnySyncMessageLikeEvent::Sticker(SyncMessageLikeEvent::Redacted(_)) => {
+                    Some(base.window_event(WindowContent::Redacted, None))
+                }
+                // Calls, polls, verification, MSC types: phase 6+.
                 other => Some(base.window_event(
                     WindowContent::Unknown {
                         event_type: other.event_type().to_string(),
@@ -796,6 +910,12 @@ fn resolve_plain_timeline(
                 AnyMessageLikeEvent::RoomRedaction(
                     ruma::events::room::redaction::RoomRedactionEvent::Redacted(_),
                 ) => Some(base.window_event(WindowContent::Redacted, None)),
+                AnyMessageLikeEvent::Sticker(MessageLikeEvent::Original(original)) => {
+                    Some(sticker_window_event(&base, &original.content))
+                }
+                AnyMessageLikeEvent::Sticker(MessageLikeEvent::Redacted(_)) => {
+                    Some(base.window_event(WindowContent::Redacted, None))
+                }
                 other => Some(base.window_event(
                     WindowContent::Unknown {
                         event_type: other.event_type().to_string(),
@@ -842,7 +962,8 @@ fn resolve_room_message(
 }
 
 /// The display fields of a message: the msgtype string, the plain body,
-/// and the HTML rendering when the msgtype carries one.
+/// the HTML rendering when the msgtype carries one, and the media
+/// attachment for media msgtypes.
 fn message_content(msgtype: &MessageType) -> WindowContent {
     let formatted = match msgtype {
         MessageType::Text(text) => text.formatted.as_ref(),
@@ -856,7 +977,156 @@ fn message_content(msgtype: &MessageType) -> WindowContent {
         body: msgtype.body().to_string(),
         formatted_body: formatted.map(|formatted| formatted.body.clone()),
         format: formatted.map(|_| "org.matrix.custom.html".to_string()),
+        media: message_media(msgtype).map(Box::new),
     }
+}
+
+/// The media a message's msgtype carries, if any: the file source, the
+/// thumbnail source, and the info block flattened into [`MediaInfo`].
+fn message_media(msgtype: &MessageType) -> Option<WindowMedia> {
+    match msgtype {
+        MessageType::Image(image) => {
+            let mut info = MediaInfo::default();
+            if let Some(image_info) = image.info.as_deref() {
+                info.width = widen(image_info.width.as_ref());
+                info.height = widen(image_info.height.as_ref());
+                info.mimetype = image_info.mimetype.clone();
+                info.size = widen(image_info.size.as_ref());
+                info.blurhash = image_info.blurhash.clone();
+                info.animated = image_info.is_animated.unwrap_or(false);
+            }
+            info.filename = image.filename.clone();
+            Some(WindowMedia {
+                source: Some(image.source.clone()),
+                thumbnail: image
+                    .info
+                    .as_deref()
+                    .and_then(|info| info.thumbnail_source.clone()),
+                info,
+                geo_uri: None,
+            })
+        }
+        MessageType::Video(video) => {
+            let mut info = MediaInfo::default();
+            if let Some(video_info) = video.info.as_deref() {
+                info.width = widen(video_info.width.as_ref());
+                info.height = widen(video_info.height.as_ref());
+                info.mimetype = video_info.mimetype.clone();
+                info.size = widen(video_info.size.as_ref());
+                info.blurhash = video_info.blurhash.clone();
+                info.duration_ms = video_info.duration.map(duration_ms);
+            }
+            info.filename = video.filename.clone();
+            Some(WindowMedia {
+                source: Some(video.source.clone()),
+                thumbnail: video
+                    .info
+                    .as_deref()
+                    .and_then(|info| info.thumbnail_source.clone()),
+                info,
+                geo_uri: None,
+            })
+        }
+        MessageType::Audio(audio) => {
+            let mut info = MediaInfo::default();
+            if let Some(audio_info) = audio.info.as_deref() {
+                info.mimetype = audio_info.mimetype.clone();
+                info.size = widen(audio_info.size.as_ref());
+                info.duration_ms = audio_info.duration.map(duration_ms);
+            }
+            info.filename = audio.filename.clone();
+            // Voice messages: the MSC3245 marker key selects the
+            // waveform player; the peaks ride in the MSC1767 audio
+            // block. (The legacy MSC2516 marker is not modeled.)
+            info.voice = audio.voice.is_some();
+            if let Some(block) = audio.audio.as_ref() {
+                if info.duration_ms.is_none() {
+                    info.duration_ms = Some(duration_ms(block.duration));
+                }
+                info.waveform = Some(
+                    block
+                        .waveform
+                        .iter()
+                        .map(|peak| u16::try_from(i128::from(peak.get())).unwrap_or(u16::MAX))
+                        .collect(),
+                );
+            }
+            Some(WindowMedia {
+                source: Some(audio.source.clone()),
+                thumbnail: None,
+                info,
+                geo_uri: None,
+            })
+        }
+        MessageType::File(file) => {
+            let mut info = MediaInfo::default();
+            if let Some(file_info) = file.info.as_deref() {
+                info.mimetype = file_info.mimetype.clone();
+                info.size = widen(file_info.size.as_ref());
+            }
+            info.filename = file.filename.clone();
+            Some(WindowMedia {
+                source: Some(file.source.clone()),
+                thumbnail: None,
+                info,
+                geo_uri: None,
+            })
+        }
+        MessageType::Location(location) => Some(WindowMedia {
+            // A location message carries no file — only the geo URI
+            // (and a static-map thumbnail, when present).
+            source: None,
+            thumbnail: location
+                .info
+                .as_deref()
+                .and_then(|info| info.thumbnail_source.clone()),
+            info: MediaInfo::default(),
+            geo_uri: Some(location.geo_uri.clone()),
+        }),
+        // Text, notice, emote and everything else carry no media.
+        _ => None,
+    }
+}
+
+/// JSON integers arrive as `js_int::UInt`; media metadata carries them
+/// as plain integers, widening through `i128` — the only lossless
+/// conversion `UInt` offers — and saturating beyond `u64::MAX`, a
+/// magnitude no real media reaches.
+fn widen(value: Option<&UInt>) -> Option<u64> {
+    value.map(|value| u64::try_from(i128::from(*value)).unwrap_or(u64::MAX))
+}
+
+/// A duration in milliseconds, saturating beyond `u64::MAX`.
+fn duration_ms(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// A sticker renders as a message bubble: its image plus its alt text
+/// as the body. Element shows no lightbox for stickers.
+fn sticker_window_event(base: &EventBase, content: &StickerEventContent) -> WindowEvent {
+    let source: MediaSource = content.source.clone().into();
+    let mut info = MediaInfo::default();
+    info.width = widen(content.info.width.as_ref());
+    info.height = widen(content.info.height.as_ref());
+    info.mimetype = content.info.mimetype.clone();
+    info.size = widen(content.info.size.as_ref());
+    info.blurhash = content.info.blurhash.clone();
+    info.animated = content.info.is_animated.unwrap_or(false);
+    base.window_event(
+        WindowContent::Message {
+            msgtype: "m.sticker".to_string(),
+            body: content.body.clone(),
+            formatted_body: None,
+            format: None,
+            media: Some(Box::new(WindowMedia {
+                source: Some(source),
+                thumbnail: None,
+                info,
+                geo_uri: None,
+            })),
+        },
+        None,
+    )
 }
 
 fn resolve_sync_state(state: &AnySyncStateEvent, base: EventBase) -> WindowEvent {
@@ -1078,11 +1348,13 @@ fn display_content(content: &WindowContent) -> DisplayContent {
             body,
             formatted_body,
             format,
+            media,
         } => DisplayContent::Message {
             msgtype: msgtype.clone(),
             body: body.clone(),
             formatted_body: formatted_body.clone(),
             format: format.clone(),
+            media: media.as_ref().map(|media| Box::new(media.display())),
         },
         WindowContent::System { summary } => DisplayContent::System {
             summary: summary.clone(),
@@ -1169,6 +1441,7 @@ mod tests {
     use crate::mock_hs::{MockHomeserver, signed_in_client};
     use chrono::Days;
     use matrix_sdk::config::SyncSettings;
+    use ruma::events::room::message::ImageMessageEventContent;
 
     const SYNC_PATH: &str = "/_matrix/client/v3/sync";
     const MESSAGES_PATH: &str = "/_matrix/client/v3/rooms/!general:example.org/messages";
@@ -1211,6 +1484,7 @@ mod tests {
                 body: body.to_string(),
                 formatted_body: None,
                 format: None,
+                media: None,
             },
             relation: None,
             echo: None,
@@ -1314,6 +1588,7 @@ mod tests {
                         body: "hello edited".to_string(),
                         formatted_body: None,
                         format: None,
+                        media: None,
                     },
                 },
             ),
@@ -1330,6 +1605,7 @@ mod tests {
                 body: "hello edited".to_string(),
                 formatted_body: None,
                 format: None,
+                media: None,
             })
         );
     }
@@ -1661,6 +1937,241 @@ mod tests {
         assert_eq!(snapshot.read_marker_event_id.as_deref(), Some("$1"));
     }
 
+    // -- Media metadata ----------------------------------------------------------------
+
+    #[test]
+    fn image_messages_carry_media_metadata() {
+        let content: RoomMessageEventContent = serde_json::from_str(
+            r#"{
+            "msgtype": "m.image",
+            "body": "sunset.jpg",
+            "filename": "sunset.jpg",
+            "url": "mxc://example.org/image123",
+            "info": {
+                "w": 1920,
+                "h": 1080,
+                "mimetype": "image/jpeg",
+                "size": 12345,
+                "xyz.amorgan.blurhash": "LEHV6nWB2yk8pyo0adR*.7kCMdnj",
+                "thumbnail_url": "mxc://example.org/thumb123"
+            }
+        }"#,
+        )
+        .unwrap();
+        let WindowContent::Message { body, media, .. } = message_content(&content.msgtype) else {
+            panic!("expected a message");
+        };
+        assert_eq!(body, "sunset.jpg");
+        let display = media.expect("image media").display();
+        assert_eq!(display.url.as_deref(), Some("mxc://example.org/image123"));
+        assert!(!display.encrypted);
+        assert_eq!(
+            display.thumbnail_url.as_deref(),
+            Some("mxc://example.org/thumb123")
+        );
+        assert_eq!(display.width, Some(1920));
+        assert_eq!(display.height, Some(1080));
+        assert_eq!(display.mimetype.as_deref(), Some("image/jpeg"));
+        assert_eq!(display.size, Some(12345));
+        assert_eq!(
+            display.blurhash.as_deref(),
+            Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj")
+        );
+        assert!(!display.animated);
+        assert_eq!(display.filename.as_deref(), Some("sunset.jpg"));
+    }
+
+    #[test]
+    fn encrypted_media_carries_no_uri() {
+        use ruma::{
+            OwnedMxcUri,
+            events::room::{
+                EncryptedFile, EncryptedFileHashes, EncryptedFileInfo, V2EncryptedFileInfo,
+            },
+        };
+
+        let file = EncryptedFile::new(
+            OwnedMxcUri::from("mxc://example.org/enc123"),
+            EncryptedFileInfo::V2(V2EncryptedFileInfo::encode([7u8; 32], [3u8; 16])),
+            EncryptedFileHashes::with_sha256([9u8; 32]),
+        );
+        let msgtype = MessageType::Image(ImageMessageEventContent::new(
+            "secret.jpg".to_string(),
+            MediaSource::Encrypted(Box::new(file)),
+        ));
+        let WindowContent::Message { media, .. } = message_content(&msgtype) else {
+            panic!("expected a message");
+        };
+        let display = media.expect("image media").display();
+        // Encrypted files expose no URI — the shell holds the key
+        // material and downloads on the UI's behalf.
+        assert!(display.encrypted);
+        assert_eq!(display.url, None);
+    }
+
+    #[test]
+    fn video_messages_carry_duration_and_thumbnail() {
+        let content: RoomMessageEventContent = serde_json::from_str(
+            r#"{
+            "msgtype": "m.video",
+            "body": "clip.mp4",
+            "filename": "clip.mp4",
+            "url": "mxc://example.org/video123",
+            "info": {
+                "duration": 5000,
+                "w": 640,
+                "h": 360,
+                "mimetype": "video/mp4",
+                "size": 987654,
+                "thumbnail_url": "mxc://example.org/poster123"
+            }
+        }"#,
+        )
+        .unwrap();
+        let WindowContent::Message { media, .. } = message_content(&content.msgtype) else {
+            panic!("expected a message");
+        };
+        let display = media.expect("video media").display();
+        assert_eq!(display.url.as_deref(), Some("mxc://example.org/video123"));
+        assert_eq!(display.duration_ms, Some(5000));
+        assert_eq!(display.width, Some(640));
+        assert_eq!(display.height, Some(360));
+        assert_eq!(display.mimetype.as_deref(), Some("video/mp4"));
+        assert_eq!(display.size, Some(987654));
+        assert_eq!(
+            display.thumbnail_url.as_deref(),
+            Some("mxc://example.org/poster123")
+        );
+    }
+
+    #[test]
+    fn voice_messages_carry_the_waveform() {
+        let content: RoomMessageEventContent = serde_json::from_str(
+            r#"{
+            "msgtype": "m.audio",
+            "body": "voice message",
+            "url": "mxc://example.org/audio123",
+            "info": { "duration": 12000, "mimetype": "audio/ogg", "size": 4321 },
+            "org.matrix.msc3245.voice": {},
+            "org.matrix.msc1767.audio": {
+                "duration": 12000,
+                "waveform": [0, 512, 1024, 256]
+            }
+        }"#,
+        )
+        .unwrap();
+        let WindowContent::Message { media, .. } = message_content(&content.msgtype) else {
+            panic!("expected a message");
+        };
+        let display = media.expect("audio media").display();
+        assert!(display.voice);
+        assert_eq!(display.duration_ms, Some(12000));
+        assert_eq!(
+            display.waveform.as_deref(),
+            Some(&[0u16, 512, 1024, 256][..])
+        );
+        assert_eq!(display.mimetype.as_deref(), Some("audio/ogg"));
+        assert_eq!(display.size, Some(4321));
+    }
+
+    #[test]
+    fn plain_audio_without_the_marker_is_not_voice() {
+        let content: RoomMessageEventContent = serde_json::from_str(
+            r#"{
+            "msgtype": "m.audio",
+            "body": "song.mp3",
+            "filename": "song.mp3",
+            "url": "mxc://example.org/audio456",
+            "info": { "duration": 30000, "mimetype": "audio/mpeg" }
+        }"#,
+        )
+        .unwrap();
+        let WindowContent::Message { media, .. } = message_content(&content.msgtype) else {
+            panic!("expected a message");
+        };
+        let display = media.expect("audio media").display();
+        assert!(!display.voice);
+        assert_eq!(display.waveform, None);
+        assert_eq!(display.duration_ms, Some(30000));
+        assert_eq!(display.filename.as_deref(), Some("song.mp3"));
+    }
+
+    #[test]
+    fn file_and_location_messages_resolve_their_metadata() {
+        let file: RoomMessageEventContent = serde_json::from_str(
+            r#"{
+            "msgtype": "m.file",
+            "body": "report.pdf",
+            "filename": "report.pdf",
+            "url": "mxc://example.org/file123",
+            "info": { "mimetype": "application/pdf", "size": 555 }
+        }"#,
+        )
+        .unwrap();
+        let WindowContent::Message { media, .. } = message_content(&file.msgtype) else {
+            panic!("expected a message");
+        };
+        let display = media.expect("file media").display();
+        assert_eq!(display.url.as_deref(), Some("mxc://example.org/file123"));
+        assert_eq!(display.filename.as_deref(), Some("report.pdf"));
+        assert_eq!(display.mimetype.as_deref(), Some("application/pdf"));
+        assert_eq!(display.size, Some(555));
+
+        let location: RoomMessageEventContent = serde_json::from_str(
+            r#"{
+            "msgtype": "m.location",
+            "body": "geo:52.52,13.405?z=14",
+            "geo_uri": "geo:52.52,13.405?z=14"
+        }"#,
+        )
+        .unwrap();
+        let WindowContent::Message { body, media, .. } = message_content(&location.msgtype) else {
+            panic!("expected a message");
+        };
+        assert_eq!(body, "geo:52.52,13.405?z=14");
+        let media = media.expect("location media");
+        assert_eq!(media.geo_uri.as_deref(), Some("geo:52.52,13.405?z=14"));
+        // A location carries no file to download.
+        assert!(media.source.is_none());
+    }
+
+    #[test]
+    fn stickers_resolve_as_message_bubbles() {
+        let content: StickerEventContent = serde_json::from_str(
+            r#"{
+            "body": "a waving cat",
+            "url": "mxc://example.org/sticker123",
+            "info": { "w": 256, "h": 256, "mimetype": "image/png" }
+        }"#,
+        )
+        .unwrap();
+        let base = EventBase {
+            event_id: "$1".to_string(),
+            sender: "@alice:example.org".to_string(),
+            sender_name: "alice".to_string(),
+            sender_avatar_url: None,
+            ts: 0,
+        };
+        let event = sticker_window_event(&base, &content);
+        let WindowContent::Message {
+            msgtype,
+            body,
+            media,
+            ..
+        } = event.content
+        else {
+            panic!("expected a message");
+        };
+        assert_eq!(msgtype, "m.sticker");
+        // The sticker's alt text is its body — element shows no caption.
+        assert_eq!(body, "a waving cat");
+        let display = media.expect("sticker media").display();
+        assert_eq!(display.url.as_deref(), Some("mxc://example.org/sticker123"));
+        assert_eq!(display.width, Some(256));
+        assert_eq!(display.height, Some(256));
+        assert_eq!(display.mimetype.as_deref(), Some("image/png"));
+    }
+
     // -- Date labels --------------------------------------------------------------------
 
     #[test]
@@ -1785,6 +2296,7 @@ mod tests {
                 body: "waves".to_string(),
                 formatted_body: Some("<em>waves</em>".to_string()),
                 format: Some("org.matrix.custom.html".to_string()),
+                media: None,
             })
         );
         assert_eq!(window.back_token(), Some("s0"));
@@ -1902,6 +2414,7 @@ mod tests {
                     body: "hello".to_string(),
                     formatted_body: None,
                     format: None,
+                    media: None,
                 },
                 relation: None,
                 echo: Some(EchoState::Sending),

@@ -193,6 +193,7 @@ async fn insert_echo(
                 body: markdown.body.clone(),
                 formatted_body: markdown.formatted_body.clone(),
                 format: markdown.format.map(str::to_string),
+                media: None,
             },
             relation,
             echo: Some(EchoState::Sending),
@@ -393,6 +394,7 @@ mod tests {
                 body: "hello".to_string(),
                 formatted_body: None,
                 format: None,
+                media: None,
             })
         );
     }
