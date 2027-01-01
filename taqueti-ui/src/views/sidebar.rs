@@ -26,6 +26,10 @@ pub fn Sidebar(
     let mut creating_space = use_signal(|| false);
     // The space whose rooms are being managed: its ID and display name.
     let mut managing_space = use_signal(|| None::<(String, String)>);
+    // The room whose ⋯ menu is open, and the room the leave dialog
+    // targets: ID, display name, member count.
+    let mut room_menu = use_signal(|| None::<String>);
+    let mut leaving_room = use_signal(|| None::<(String, String, u64)>);
     let expanded_spaces = use_signal(Vec::<String>::new);
 
     // AppData is a bag of Copy signals, so the closures below get their
@@ -36,6 +40,8 @@ pub fn Sidebar(
     let logout_data = data;
     let space_data = data;
     let manage_data = data;
+    let read_data = data;
+    let left_data = data;
     let mut filter = data.filter;
     let mut selected_room = data.selected_room;
 
@@ -63,6 +69,8 @@ pub fn Sidebar(
     let error_now = error.read().clone();
     let creating_space_now = *creating_space.read();
     let managing_now = managing_space.read().clone();
+    let room_menu_now = room_menu.read().clone();
+    let leaving_now = leaving_room.read().clone();
 
     // The visible slice of the room list: the selected space's rooms,
     // then the name filter.
@@ -84,6 +92,66 @@ pub fn Sidebar(
     });
     let on_manage_space = Callback::new(move |space: (String, String)| {
         managing_space.set(Some(space));
+    });
+
+    // The room menus: the ⋯ button toggles one row's popover (and closes
+    // the account menu, so only one floats at a time). A successful action
+    // closes the menu; an error keeps it open so the message shows beside
+    // the retry.
+    let on_room_menu = Callback::new(move |room_id: String| {
+        menu_open.set(false);
+        error.set(None);
+        let open = room_menu.read().clone();
+        if open.as_deref() == Some(room_id.as_str()) {
+            room_menu.set(None);
+        } else {
+            room_menu.set(Some(room_id));
+        }
+    });
+
+    let on_read_action = Callback::new(move |(room_id, mark_read): (String, bool)| {
+        if *busy.read() {
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = if mark_read {
+                ipc::clear_room_unread(&room_id).await
+            } else {
+                ipc::set_marked_unread(&room_id, true).await
+            };
+            busy.set(false);
+            match result {
+                Ok(()) => {
+                    room_menu.set(None);
+                    let mut data = read_data;
+                    data.reload().await;
+                }
+                Err(message) => error.set(Some(message)),
+            }
+        });
+    });
+
+    let on_leave = Callback::new(
+        move |(room_id, name, member_count): (String, String, u64)| {
+            room_menu.set(None);
+            leaving_room.set(Some((room_id, name, member_count)));
+        },
+    );
+
+    let on_left = Callback::new(move |room_id: String| {
+        leaving_room.set(None);
+        let mut data = left_data;
+        wasm_bindgen_futures::spawn_local(async move {
+            // Leaving the room on screen lands on the empty view; the
+            // list drops the room on the rebuild.
+            let selected = data.selected_room.read().clone();
+            if selected.as_deref() == Some(room_id.as_str()) {
+                data.selected_room.set(None);
+            }
+            data.reload().await;
+        });
     });
 
     // Rows with their selection flag precomputed: rsx bodies don't allow
@@ -115,6 +183,7 @@ pub fn Sidebar(
                     onclick: move |_| {
                         menu_open.toggle();
                         confirm_logout.set(false);
+                        room_menu.set(None);
                     },
                     div { class: "avatar", "{initials(&session.user_id)}" }
                     div { class: "account-text",
@@ -246,7 +315,16 @@ pub fn Sidebar(
                         key: "{room_id}",
                         room,
                         is_selected,
+                        menu_open: room_menu_now.as_deref() == Some(room_id.as_str()),
+                        menu_error: if room_menu_now.as_deref() == Some(room_id.as_str()) {
+                            error_now.clone()
+                        } else {
+                            None
+                        },
                         on_select: on_select_room,
+                        on_menu: on_room_menu,
+                        on_read_action: on_read_action,
+                        on_leave: on_leave,
                     }
                 }
             }
@@ -302,6 +380,87 @@ pub fn Sidebar(
                         data.reload_spaces().await;
                     });
                 }),
+            }
+        }
+        if let Some((room_id, room_name, member_count)) = leaving_now {
+            LeaveRoomDialog {
+                key: "{room_id}",
+                room_id,
+                room_name,
+                member_count,
+                on_close: Callback::new(move |_| leaving_room.set(None)),
+                on_left: on_left,
+            }
+        }
+    }
+}
+
+/// Element's leave confirmation — "Leave 'X'?" — with its only-person
+/// warning when the leaver is the room's last member. The server has the
+/// final say: a Forbidden leave counts as already left.
+#[component]
+fn LeaveRoomDialog(
+    room_id: String,
+    room_name: String,
+    member_count: u64,
+    on_close: Callback,
+    on_left: Callback<String>,
+) -> Element {
+    let mut busy = use_signal(|| false);
+    let mut error = use_signal(|| None::<String>);
+
+    let busy_now = *busy.read();
+    let alone = member_count <= 1;
+
+    let on_confirm = Callback::new(move |_| {
+        if *busy.read() {
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        // The outer closure is FnMut, so the async block gets its own
+        // copy of the room ID rather than moving the prop out.
+        let room = room_id.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            match ipc::leave_room(&room).await {
+                Ok(()) => on_left.call(room),
+                Err(message) => {
+                    error.set(Some(message));
+                    busy.set(false);
+                }
+            }
+        });
+    });
+
+    rsx! {
+        div {
+            class: "overlay",
+            onclick: move |_| on_close.call(()),
+            div {
+                class: "dialog",
+                onclick: move |evt| evt.stop_propagation(),
+                h2 { "Leave '{room_name}'?" }
+                if alone {
+                    p { class: "menu-note",
+                        "You are the only person here. If you leave, no one will be able to join in the future, including you."
+                    }
+                }
+                if let Some(message) = &*error.read() {
+                    p { class: "error", "{message}" }
+                }
+                div { class: "dialog-actions",
+                    button {
+                        class: if alone { "danger" } else { "" },
+                        disabled: busy_now,
+                        onclick: on_confirm,
+                        if busy_now { "Leaving…" } else { "Leave room" }
+                    }
+                    button {
+                        class: "link",
+                        onclick: move |_| on_close.call(()),
+                        "Cancel"
+                    }
+                }
             }
         }
     }
@@ -992,29 +1151,97 @@ async fn reload_space_children(
     }
 }
 
-/// One room row in the list.
+/// One room row in the list: the select button, the hover ⋯ button with
+/// its menu popover (joined rooms only — invites are handled by the
+/// timeline's banner), and the marked-unread dot.
 #[component]
-fn RoomRow(room: RoomListItem, is_selected: bool, on_select: Callback<String>) -> Element {
+fn RoomRow(
+    room: RoomListItem,
+    is_selected: bool,
+    menu_open: bool,
+    menu_error: Option<String>,
+    on_select: Callback<String>,
+    on_menu: Callback<String>,
+    on_read_action: Callback<(String, bool)>,
+    on_leave: Callback<(String, String, u64)>,
+) -> Element {
+    // Each closure gets its own owned copy of the row's data.
     let room_id = room.room_id.clone();
+    let menu_id = room.room_id.clone();
+    let read_id = room.room_id.clone();
+    let leave_id = room.room_id.clone();
+    let leave_name = room.name.clone();
+    let leave_members = room.member_count;
+    // Element offers "mark as read" while the room holds unread state —
+    // notifications, mentions, or the unread flag — and "mark as unread"
+    // otherwise.
+    let has_unread = room.is_marked_unread || room.mention_count > 0 || room.notification_count > 0;
+    let read_label = if has_unread {
+        "Mark as read"
+    } else {
+        "Mark as unread"
+    };
+    let mark_read = has_unread;
+    let row_class = if is_selected && menu_open {
+        "room-row selected menu-open"
+    } else if is_selected {
+        "room-row selected"
+    } else if menu_open {
+        "room-row menu-open"
+    } else {
+        "room-row"
+    };
+
     rsx! {
-        button {
-            class: if is_selected { "room-row selected" } else { "room-row" },
-            onclick: move |_| on_select.call(room_id.clone()),
-            div { class: "avatar small", "{initials(&room.name)}" }
-            div { class: "room-main",
-                span { class: "room-name", "{room.name}" }
-                if room.is_invite {
-                    span { class: "badge", "invite" }
+        div { class: row_class,
+            button {
+                class: "room-select",
+                onclick: move |_| on_select.call(room_id.clone()),
+                div { class: "avatar small", "{initials(&room.name)}" }
+                div { class: "room-main",
+                    span { class: "room-name", "{room.name}" }
+                    if room.is_invite {
+                        span { class: "badge", "invite" }
+                    }
+                }
+                div { class: "room-badges",
+                    if room.is_encrypted {
+                        span { class: "badge enc", title: "Encrypted", "🔒" }
+                    }
+                    if room.mention_count > 0 {
+                        span { class: "badge mention", "{room.mention_count}" }
+                    } else if room.notification_count > 0 {
+                        span { class: "badge", "{room.notification_count}" }
+                    } else if room.is_marked_unread {
+                        span { class: "badge dot", title: "Marked as unread" }
+                    }
                 }
             }
-            div { class: "room-badges",
-                if room.is_encrypted {
-                    span { class: "badge enc", title: "Encrypted", "🔒" }
+            if !room.is_invite {
+                button {
+                    class: "room-menu-btn",
+                    title: "Room options",
+                    onclick: move |_| on_menu.call(menu_id.clone()),
+                    "⋯"
                 }
-                if room.mention_count > 0 {
-                    span { class: "badge mention", "{room.mention_count}" }
-                } else if room.notification_count > 0 {
-                    span { class: "badge", "{room.notification_count}" }
+                if menu_open {
+                    div { class: "menu room-menu",
+                        button {
+                            class: "menu-item",
+                            onclick: move |_| on_read_action.call((read_id.clone(), mark_read)),
+                            "{read_label}"
+                        }
+                        button {
+                            class: "menu-item danger",
+                            onclick: move |_| {
+                                on_leave.call((leave_id.clone(), leave_name.clone(), leave_members))
+                            },
+                            "Leave room"
+                        }
+                        if let Some(message) = &menu_error {
+                            p { class: "error menu-note", "{message}" }
+                        }
+                    }
                 }
             }
         }

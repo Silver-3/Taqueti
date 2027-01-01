@@ -451,16 +451,41 @@ button.danger {
 
 .room-row {
   align-items: center;
-  background: none;
-  border: none;
   display: flex;
   gap: 0.5rem;
   padding: 0.4rem 0.6rem;
-  text-align: left;
+  position: relative;
 }
 
 .room-row:hover {
   background: #22242e;
+}
+
+.room-select {
+  align-items: center;
+  background: none;
+  border: none;
+  cursor: pointer;
+  display: flex;
+  flex: 1;
+  gap: 0.5rem;
+  min-width: 0;
+  padding: 0;
+  text-align: left;
+}
+
+.room-menu-btn {
+  background: none;
+  border: none;
+  color: #8a8a94;
+  flex-shrink: 0;
+  opacity: 0;
+  padding: 0.2rem 0.4rem;
+}
+
+.room-row:hover .room-menu-btn,
+.room-row.menu-open .room-menu-btn {
+  opacity: 1;
 }
 
 .room-row.selected {
@@ -516,6 +541,13 @@ button.danger {
 .badge.mention {
   background: #e5484d;
   color: #fff;
+}
+
+.badge.dot {
+  background: #8a8a94;
+  height: 0.45rem;
+  padding: 0;
+  width: 0.45rem;
 }
 
 /* -- overlay dialog */

@@ -869,6 +869,49 @@ pub async fn decline_invite(state: State<'_, ShellState>, room: String) -> Resul
         .map_err(|source| source.to_string())
 }
 
+/// Leave a room — the room list drops it on the next rebuild.
+#[tauri::command]
+pub async fn leave_room(state: State<'_, ShellState>, room: String) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    rooms::leave_room(&client, &room)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Forget a room you have left — it drops out of the store entirely.
+#[tauri::command]
+pub async fn forget_room(state: State<'_, ShellState>, room: String) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    rooms::forget_room(&client, &room)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Mark the room unread or read — the `m.marked_unread` room account
+/// data, as element's room-menu actions write it.
+#[tauri::command]
+pub async fn set_marked_unread(
+    state: State<'_, ShellState>,
+    room: String,
+    unread: bool,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    rooms::set_marked_unread(&client, &room, unread)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Clear the room's unread state: the flag goes, and — when the store
+/// knows the latest event — a read receipt and the fully-read marker
+/// acknowledge it.
+#[tauri::command]
+pub async fn clear_room_unread(state: State<'_, ShellState>, room: String) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    rooms::clear_room_unread(&client, &room)
+        .await
+        .map_err(|source| source.to_string())
+}
+
 /// The room's member list for the People panel.
 #[tauri::command]
 pub async fn list_members(

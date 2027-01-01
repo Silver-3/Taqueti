@@ -46,7 +46,8 @@ history and whether guests may join, and manage the room's addresses.
 Spaces organize the room list into folders: the + in the Spaces section
 creates a public or private space, and a space row's ⋯ button manages
 which rooms it lists. A member's Message button starts — or reuses — a
-direct message with them.
+direct message with them. A joined room's ⋯ button marks it unread or
+read, or leaves it after a confirming question.
 
 Chatting works: open a room and the timeline loads with message grouping,
 day separators, an unread divider, and reply quotes. Send messages with

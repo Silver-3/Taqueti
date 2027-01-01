@@ -349,4 +349,15 @@ the Phase 4 section above.
   account. Pressing "Message" again reuses the same room instead of
   creating a second one. An invalid address or a server failure
   surfaces its message at the top of the panel.
+- Room lifecycle: a joined room's ⋯ button opens its menu. "Mark as
+  unread" writes the `m.marked_unread` flag — the row's dot appears on
+  the next sync tick, since the flag rides the server's account data —
+  and the menu then offers "Mark as read", which clears the flag (the
+  receipt and read-marker half of the action waits on the event cache's
+  latest-event feed). "Leave room" asks "Leave 'X'?" first — with the
+  only-person warning when the room holds just you — and confirming
+  drops the room from the list; leaving the room on screen lands on the
+  empty view. Server-side checks: the leave POST, the flag's account-data
+  PUT, and — on a second account — that a declined invite vanishes from
+  both lists.
 

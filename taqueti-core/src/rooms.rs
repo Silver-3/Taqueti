@@ -1,6 +1,7 @@
-//! Room lifecycle — creation and joining (the flows element's create-room
-//! dialog and spotlight drive), the public-directory search, and the
-//! invite preview's accept/decline.
+//! Room lifecycle — creation, joining and the directory search (the flows
+//! element's create-room dialog and spotlight drive), the invite preview's
+//! accept/decline, leaving and forgetting, and the unread flag with the
+//! read-marking that clears it.
 
 use matrix_sdk::{Client, Room, RoomState};
 use ruma::{
@@ -273,6 +274,110 @@ async fn invited_room(client: &Client, room_id: &str) -> Result<Room, InviteErro
     let room = client.get_room(&id).ok_or(InviteError::NotInvited)?;
     if room.state() != RoomState::Invited {
         return Err(InviteError::NotInvited);
+    }
+    Ok(room)
+}
+
+/// Why leaving a room failed.
+#[derive(Debug, Error)]
+pub enum LeaveRoomError {
+    #[error("that room is not one you are in")]
+    NotInRoom,
+    #[error("the server could not leave the room: {0}")]
+    Server(String),
+}
+
+/// Leave a room. Element's leave dialog confirms first, and the SDK
+/// treats a Forbidden answer as already left; a room declined from the
+/// invite state is forgotten on the way out, so the list drops it.
+pub async fn leave_room(client: &Client, room_id: &str) -> Result<(), LeaveRoomError> {
+    let id = RoomId::parse(room_id).map_err(|_| LeaveRoomError::NotInRoom)?;
+    let room = client.get_room(&id).ok_or(LeaveRoomError::NotInRoom)?;
+    if !matches!(
+        room.state(),
+        RoomState::Joined | RoomState::Invited | RoomState::Knocked
+    ) {
+        return Err(LeaveRoomError::NotInRoom);
+    }
+    room.leave()
+        .await
+        .map_err(|source| LeaveRoomError::Server(source.to_string()))?;
+    Ok(())
+}
+
+/// Why forgetting a room failed.
+#[derive(Debug, Error)]
+pub enum ForgetRoomError {
+    #[error("you can only forget a room you have left")]
+    NotLeft,
+    #[error("the server could not forget the room: {0}")]
+    Server(String),
+}
+
+/// Forget a room you have left or been banned from — it drops out of the
+/// store, and a DM room leaves the `m.direct` account data with it.
+pub async fn forget_room(client: &Client, room_id: &str) -> Result<(), ForgetRoomError> {
+    let id = RoomId::parse(room_id).map_err(|_| ForgetRoomError::NotLeft)?;
+    let room = client.get_room(&id).ok_or(ForgetRoomError::NotLeft)?;
+    if !matches!(room.state(), RoomState::Left | RoomState::Banned) {
+        return Err(ForgetRoomError::NotLeft);
+    }
+    room.forget()
+        .await
+        .map_err(|source| ForgetRoomError::Server(source.to_string()))?;
+    Ok(())
+}
+
+/// Why updating a room's unread state failed.
+#[derive(Debug, Error)]
+pub enum UnreadError {
+    #[error("that room is not one you have joined")]
+    NotJoined,
+    #[error("the server could not update the room's unread state: {0}")]
+    Server(String),
+}
+
+/// Mark the room unread or read — element's `setMarkedUnreadState` writes
+/// the `m.marked_unread` room account data, and the SDK skips the write
+/// when the flag already holds the asked value.
+pub async fn set_marked_unread(
+    client: &Client,
+    room_id: &str,
+    unread: bool,
+) -> Result<(), UnreadError> {
+    let room = joined_room(client, room_id)?;
+    room.set_unread_flag(unread)
+        .await
+        .map_err(|source| UnreadError::Server(source.to_string()))?;
+    Ok(())
+}
+
+/// Clear the room's unread state — element's `clearRoomNotification`:
+/// the unread flag goes first, then the latest event is acknowledged
+/// with a read receipt and the fully-read marker moves onto it, so
+/// "jump to first unread" lands past the conversation.
+pub async fn clear_room_unread(client: &Client, room_id: &str) -> Result<(), UnreadError> {
+    let room = joined_room(client, room_id)?;
+    room.set_unread_flag(false)
+        .await
+        .map_err(|source| UnreadError::Server(source.to_string()))?;
+    if let Some(latest) = room.latest_event().event_id() {
+        let latest = latest.as_str();
+        crate::sending::send_read_receipt(&room, latest)
+            .await
+            .map_err(|source| UnreadError::Server(source.to_string()))?;
+        crate::sending::send_fully_read(&room, latest)
+            .await
+            .map_err(|source| UnreadError::Server(source.to_string()))?;
+    }
+    Ok(())
+}
+
+fn joined_room(client: &Client, room_id: &str) -> Result<Room, UnreadError> {
+    let id = RoomId::parse(room_id).map_err(|_| UnreadError::NotJoined)?;
+    let room = client.get_room(&id).ok_or(UnreadError::NotJoined)?;
+    if room.state() != RoomState::Joined {
+        return Err(UnreadError::NotJoined);
     }
     Ok(room)
 }
@@ -643,5 +748,225 @@ mod tests {
             "{}",
             requests[1].path
         );
+    }
+
+    /// A joined room, optionally carrying room account data (the unread
+    /// flag rides the sync's per-room account data).
+    const JOINED_SYNC: &str = r##"{
+        "next_batch": "s1",
+        "rooms": {
+            "join": {
+                "!leave:example.org": {
+                    "state": {"events": [
+                        {"type": "m.room.create", "state_key": "", "sender": "@alice:example.org",
+                         "content": {"creator": "@alice:example.org", "room_version": "10"},
+                         "event_id": "$lc", "origin_server_ts": 1000},
+                        {"type": "m.room.member", "state_key": "@alice:example.org",
+                         "sender": "@alice:example.org",
+                         "content": {"membership": "join"},
+                         "event_id": "$lm1", "origin_server_ts": 1001}
+                    ]},
+                    "timeline": {"events": [], "limited": false}
+                }
+            }
+        }
+    }"##;
+
+    async fn joined_synced_client(mock: &MockHomeserver, room_id: &str) -> matrix_sdk::Client {
+        let sync = JOINED_SYNC.replace("!leave:example.org", room_id);
+        mock.route(SYNC_PATH, 200, &sync);
+        let client = mock_hs::signed_in_client(&mock.base_url()).await;
+        client
+            .sync_once(matrix_sdk::config::SyncSettings::default())
+            .await
+            .unwrap();
+        client
+    }
+
+    #[tokio::test]
+    async fn leave_room_leaves_a_joined_room() {
+        let mock = MockHomeserver::start();
+        let client = joined_synced_client(&mock, "!leave:example.org").await;
+        mock.route(
+            "/_matrix/client/v3/rooms/!leave:example.org/leave",
+            200,
+            "{}",
+        );
+
+        leave_room(&client, "!leave:example.org").await.unwrap();
+
+        let requests = mock.requests_for("/_matrix/client/v3/rooms/!leave:example.org/leave");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+    }
+
+    #[tokio::test]
+    async fn leave_room_rejects_rooms_you_are_not_in() {
+        let mock = MockHomeserver::start();
+        let client = joined_synced_client(&mock, "!leave:example.org").await;
+        mock.route(
+            "/_matrix/client/v3/rooms/!leave:example.org/leave",
+            200,
+            "{}",
+        );
+
+        // Unknown room and a malformed ID never reach the server.
+        assert!(matches!(
+            leave_room(&client, "!unknown:example.org")
+                .await
+                .unwrap_err(),
+            LeaveRoomError::NotInRoom
+        ));
+        assert!(matches!(
+            leave_room(&client, "not-a-room-id").await.unwrap_err(),
+            LeaveRoomError::NotInRoom
+        ));
+
+        leave_room(&client, "!leave:example.org").await.unwrap();
+        // The store now holds the room as left; leaving again is refused.
+        assert!(matches!(
+            leave_room(&client, "!leave:example.org").await.unwrap_err(),
+            LeaveRoomError::NotInRoom
+        ));
+        assert_eq!(
+            mock.requests_for("/_matrix/client/v3/rooms/!leave:example.org/leave")
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn forget_room_needs_a_room_you_have_left() {
+        let mock = MockHomeserver::start();
+        let client = joined_synced_client(&mock, "!leave:example.org").await;
+        mock.route_prefix("/_matrix/client/v3/rooms/", 200, "{}");
+
+        // Still joined: forgetting is refused without a request.
+        assert!(matches!(
+            forget_room(&client, "!leave:example.org")
+                .await
+                .unwrap_err(),
+            ForgetRoomError::NotLeft
+        ));
+        assert!(
+            mock.requests_for("/_matrix/client/v3/rooms/!leave:example.org/forget")
+                .is_empty()
+        );
+
+        leave_room(&client, "!leave:example.org").await.unwrap();
+        forget_room(&client, "!leave:example.org").await.unwrap();
+
+        let requests = mock.requests_for("/_matrix/client/v3/rooms/!leave:example.org/forget");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+    }
+
+    #[tokio::test]
+    async fn set_marked_unread_writes_the_account_data_flag() {
+        let mock = MockHomeserver::start();
+        let client = joined_synced_client(&mock, "!unread:example.org").await;
+        let flag_path = "/_matrix/client/v3/user/@alice:example.org/rooms/!unread:example.org/account_data/m.marked_unread";
+        mock.route(flag_path, 200, "{}");
+
+        // The room carries no flag, so asking for "read" is a no-op.
+        set_marked_unread(&client, "!unread:example.org", false)
+            .await
+            .unwrap();
+        assert!(mock.requests_for(flag_path).is_empty());
+
+        set_marked_unread(&client, "!unread:example.org", true)
+            .await
+            .unwrap();
+        let requests = mock.requests_for(flag_path);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "PUT");
+        let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+        assert_eq!(body, json!({"unread": true}));
+    }
+
+    #[tokio::test]
+    async fn unread_operations_reject_rooms_you_have_not_joined() {
+        let mock = MockHomeserver::start();
+        let client = joined_synced_client(&mock, "!unread:example.org").await;
+
+        assert!(matches!(
+            set_marked_unread(&client, "!unknown:example.org", true)
+                .await
+                .unwrap_err(),
+            UnreadError::NotJoined
+        ));
+    }
+
+    /// A joined room whose account data already marks it unread, with no
+    /// timeline events — the store holds no latest event to acknowledge.
+    const MARKED_SYNC: &str = r##"{
+        "next_batch": "s1",
+        "rooms": {
+            "join": {
+                "!read:example.org": {
+                    "state": {"events": [
+                        {"type": "m.room.create", "state_key": "", "sender": "@alice:example.org",
+                         "content": {"creator": "@alice:example.org", "room_version": "10"},
+                         "event_id": "$rc", "origin_server_ts": 1000},
+                        {"type": "m.room.member", "state_key": "@alice:example.org",
+                         "sender": "@alice:example.org",
+                         "content": {"membership": "join"},
+                         "event_id": "$rm1", "origin_server_ts": 1001}
+                    ]},
+                    "timeline": {"events": [], "limited": false},
+                    "account_data": {"events": [
+                        {"type": "m.marked_unread", "content": {"unread": true}}
+                    ]}
+                }
+            }
+        }
+    }"##;
+
+    #[tokio::test]
+    async fn clear_room_unread_clears_the_flag_and_stops_at_the_flag() {
+        let mock = MockHomeserver::start();
+        mock.route(SYNC_PATH, 200, MARKED_SYNC);
+        let flag_path = "/_matrix/client/v3/user/@alice:example.org/rooms/!read:example.org/account_data/m.marked_unread";
+        mock.route(flag_path, 200, "{}");
+        mock.route_prefix(
+            "/_matrix/client/v3/rooms/!read:example.org/receipt/",
+            200,
+            "{}",
+        );
+        let client = mock_hs::signed_in_client(&mock.base_url()).await;
+        client
+            .sync_once(matrix_sdk::config::SyncSettings::default())
+            .await
+            .unwrap();
+
+        clear_room_unread(&client, "!read:example.org")
+            .await
+            .unwrap();
+
+        let requests = mock.requests_for(flag_path);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "PUT");
+        let body: Value = serde_json::from_str(&requests[0].body).unwrap();
+        assert_eq!(body, json!({"unread": false}));
+        // No timeline event means nothing to acknowledge with a receipt.
+        assert!(
+            mock.requests_for("/_matrix/client/v3/rooms/!read:example.org/receipt/")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_room_unread_is_a_noop_when_the_flag_is_absent() {
+        let mock = MockHomeserver::start();
+        let client = joined_synced_client(&mock, "!quiet:example.org").await;
+        mock.route_prefix("/_matrix/client/v3/rooms/", 200, "{}");
+
+        clear_room_unread(&client, "!quiet:example.org")
+            .await
+            .unwrap();
+
+        // The flag already reads "read" and the store holds no latest
+        // event, so no request leaves the client.
+        assert!(mock.requests_for("/_matrix/client/v3/rooms/").is_empty());
     }
 }

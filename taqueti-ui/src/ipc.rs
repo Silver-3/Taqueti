@@ -191,6 +191,25 @@ pub async fn decline_invite(room: &str) -> Result<(), String> {
     call("decline_invite", &json!({ "room": room })).await
 }
 
+/// Leave a room — the list drops it on the next rebuild.
+pub async fn leave_room(room: &str) -> Result<(), String> {
+    call("leave_room", &json!({ "room": room })).await
+}
+
+/// Mark the room unread or read — the `m.marked_unread` room account data.
+pub async fn set_marked_unread(room: &str, unread: bool) -> Result<(), String> {
+    call(
+        "set_marked_unread",
+        &json!({ "room": room, "unread": unread }),
+    )
+    .await
+}
+
+/// Clear the room's unread state — flag, read receipt, and read marker.
+pub async fn clear_room_unread(room: &str) -> Result<(), String> {
+    call("clear_room_unread", &json!({ "room": room })).await
+}
+
 /// One member-panel row, gates precomputed by the shell.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct MemberInfo {
