@@ -84,6 +84,8 @@ fn main() {
             commands::open_thread,
             commands::load_thread_older,
             commands::close_thread,
+            commands::open_thread_list,
+            commands::load_more_thread_list,
             commands::send_message,
             commands::upload_media,
             commands::list_stickers,

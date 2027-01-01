@@ -508,6 +508,24 @@ pub async fn close_thread() -> Result<(), String> {
     call_no_args("close_thread").await
 }
 
+/// Open the room's thread list beside the timeline: its most recent
+/// threads, with the filter the list shows.
+pub async fn open_thread_list(
+    room_id: &str,
+    filter: ThreadFilter,
+) -> Result<ThreadListSnapshot, String> {
+    call(
+        "open_thread_list",
+        &json!({ "roomId": room_id, "filter": filter }),
+    )
+    .await
+}
+
+/// The next page of older-activity threads for the open thread list.
+pub async fn load_more_thread_list() -> Result<ThreadListSnapshot, String> {
+    call_no_args("load_more_thread_list").await
+}
+
 /// Move the selected room's read marker to its newest event.
 pub async fn mark_room_read() -> Result<(), String> {
     call_no_args("mark_room_read").await
@@ -868,6 +886,26 @@ pub struct TimelineSnapshot {
 pub struct ThreadSnapshot {
     pub room_id: String,
     pub root_event_id: String,
+    pub events: Vec<DisplayEvent>,
+    pub has_more_history: bool,
+}
+
+/// Which threads a list fetch includes — element's "Show" filter over a
+/// room's threads. Mirrors `taqueti_core::timeline::ThreadFilter`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThreadFilter {
+    /// Every thread in the room.
+    All,
+    /// Only threads the signed-in user participated in.
+    Participated,
+}
+
+/// A room's thread list ready to render: its thread roots, ordered by
+/// most recent activity. Mirrors `taqueti_core::timeline::ThreadListSnapshot`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ThreadListSnapshot {
+    pub room_id: String,
     pub events: Vec<DisplayEvent>,
     pub has_more_history: bool,
 }

@@ -64,6 +64,9 @@ pub struct AppData {
     /// The thread panel beside the timeline: its root and replies, or
     /// `None` when no thread is open.
     pub thread: Signal<Option<ipc::ThreadSnapshot>>,
+    /// The room's thread list beside the timeline: its roots, or `None`
+    /// when no list is open.
+    pub thread_list: Signal<Option<ipc::ThreadListSnapshot>>,
     /// Display names of everyone typing in the selected room.
     pub typing_names: Signal<Vec<String>>,
     /// Why the timeline could not load, if it could not.
@@ -113,6 +116,7 @@ impl Default for AppData {
             sync_status: Signal::new(SyncStatus::default()),
             timeline: Signal::new(None),
             thread: Signal::new(None),
+            thread_list: Signal::new(None),
             typing_names: Signal::new(Vec::new()),
             timeline_error: Signal::new(None),
             draft: Signal::new(String::new()),
@@ -172,9 +176,11 @@ impl AppData {
         self.timeline.set(None);
         self.typing_names.set(Vec::new());
         self.timeline_error.set(None);
-        // Switching rooms closes the thread panel: its observer belongs
-        // to the room being left.
+        // Switching rooms closes the thread panel and its list: they
+        // belong to the room being left. The shell's thread teardown
+        // ends the thread's observer and the list with it.
         self.thread.set(None);
+        self.thread_list.set(None);
         if let Err(message) = ipc::close_thread().await {
             tracing::warn!(%message, "thread close failed");
         }
@@ -213,6 +219,28 @@ impl AppData {
             }
             Err(message) => {
                 tracing::warn!(%message, "thread open failed");
+                false
+            }
+        }
+    }
+
+    /// Open the room's thread list beside the timeline. A reply that
+    /// lands after the user already moved to another room is dropped,
+    /// like the timeline's. Returns whether the list opened and still
+    /// belongs on screen.
+    pub async fn open_thread_list(&mut self, room_id: &str, filter: ipc::ThreadFilter) -> bool {
+        match ipc::open_thread_list(room_id, filter).await {
+            Ok(snapshot) => {
+                let selected = self.selected_room.read().clone();
+                if selected.as_deref() == Some(room_id) {
+                    self.thread_list.set(Some(snapshot));
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(message) => {
+                tracing::warn!(%message, "thread list open failed");
                 false
             }
         }
@@ -326,6 +354,7 @@ impl AppData {
         self.sync_status.set(SyncStatus::default());
         self.timeline.set(None);
         self.thread.set(None);
+        self.thread_list.set(None);
         self.typing_names.set(Vec::new());
         self.timeline_error.set(None);
         self.draft.set(String::new());

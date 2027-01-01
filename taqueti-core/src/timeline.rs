@@ -34,7 +34,7 @@ use ruma::{
         sticker::StickerEventContent,
     },
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Events fetched per timeline page, mirroring element-web's legacy
 /// `PAGINATE_SIZE`.
@@ -1158,6 +1158,146 @@ async fn fetch_thread_page(
         events,
         end_token: relations.next_batch_token.clone(),
         has_more: relations.next_batch_token.is_some(),
+    })
+}
+
+// -- Thread list (shell-side state) -------------------------------------------
+
+/// Which threads a list fetch includes — element's "Show" filter over a
+/// room's threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThreadFilter {
+    /// Every thread in the room.
+    All,
+    /// Only threads the signed-in user participated in.
+    Participated,
+}
+
+/// A room's thread list ready to render: its thread roots, ordered by
+/// most recent activity — the server's order, which the list keeps —
+/// with the pagination state loading more needs.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ThreadListSnapshot {
+    pub room_id: String,
+    /// Renderable root events; each carries its bundled thread summary,
+    /// so a row shows its reply count like a timeline root does.
+    pub events: Vec<DisplayEvent>,
+    /// Older-activity threads exist: loading more can fetch them.
+    pub has_more_history: bool,
+}
+
+/// A room's thread list: the thread roots fetched page by page, the way
+/// element's thread panel lists them. Roots only — the replies load with
+/// the thread itself — and no live observer: the list refreshes when it
+/// opens or loads more.
+pub struct ThreadListWindow {
+    room_id: String,
+    filter: ThreadFilter,
+    /// The thread roots, in the server's order: most recent activity
+    /// first.
+    events: Vec<WindowEvent>,
+    /// Token for the next page (`None`: at the end of the history).
+    from_token: Option<String>,
+    has_more_history: bool,
+}
+
+impl ThreadListWindow {
+    pub fn new(room_id: impl Into<String>, filter: ThreadFilter) -> Self {
+        Self {
+            room_id: room_id.into(),
+            filter,
+            events: Vec::new(),
+            from_token: None,
+            has_more_history: false,
+        }
+    }
+
+    pub fn has_more_history(&self) -> bool {
+        self.has_more_history
+    }
+
+    /// Fetch the list's first page: the room's most recent threads.
+    pub async fn fetch_initial(&mut self, client: &Client) -> Result<(), TimelineError> {
+        let room = room_of(client, &self.room_id)?;
+        let page = fetch_thread_list_page(&room, self.filter, None, PAGE_SIZE).await?;
+        self.events = page.events;
+        self.from_token = page.end_token;
+        self.has_more_history = page.has_more;
+        Ok(())
+    }
+
+    /// The next page of older-activity threads, appended after the
+    /// loaded ones — the list's order is the server's, newest activity
+    /// first.
+    pub async fn fetch_older(&mut self, client: &Client) -> Result<(), TimelineError> {
+        let room = room_of(client, &self.room_id)?;
+        let token = self
+            .from_token
+            .clone()
+            .ok_or_else(|| TimelineError::UnknownRoom(self.room_id.clone()))?;
+        let page = fetch_thread_list_page(&room, self.filter, Some(&token), PAGE_SIZE).await?;
+        self.events.extend(page.events);
+        self.from_token = page.end_token;
+        self.has_more_history = page.has_more;
+        Ok(())
+    }
+
+    /// The renderable snapshot: the room's thread roots with the same
+    /// decorations a room timeline computes.
+    pub fn snapshot(&self) -> ThreadListSnapshot {
+        let snapshot = build_snapshot(
+            &self.room_id,
+            &self.events,
+            self.has_more_history,
+            None,
+            None,
+        );
+        ThreadListSnapshot {
+            room_id: self.room_id.clone(),
+            events: snapshot.events,
+            has_more_history: self.has_more_history,
+        }
+    }
+}
+
+/// Fetch one page of a room's thread list: the thread roots ordered by
+/// most recent activity — the server's order, which the window keeps —
+/// each carrying its bundled thread summary. Pagination continues from
+/// the response's `next_batch` token, which the SDK surfaces as the
+/// roots' `prev_batch_token`; reaching the end of the history clears it.
+async fn fetch_thread_list_page(
+    room: &Room,
+    filter: ThreadFilter,
+    from: Option<&str>,
+    limit: u16,
+) -> Result<Page, TimelineError> {
+    let options = matrix_sdk::room::ListThreadsOptions {
+        include_threads: match filter {
+            ThreadFilter::All => ruma::api::client::threads::get_threads::v1::IncludeThreads::All,
+            ThreadFilter::Participated => {
+                ruma::api::client::threads::get_threads::v1::IncludeThreads::Participated
+            }
+        },
+        from: from.map(str::to_string),
+        limit: Some(limit.into()),
+    };
+    let roots = room.list_threads(options).await?;
+
+    let senders = unique_senders(&roots.chunk);
+    let names = resolve_sender_names(room, &senders).await;
+
+    let events = roots
+        .chunk
+        .iter()
+        .filter_map(|event| resolve_event(event, &names))
+        .collect();
+
+    // A response without a token reached the end of the room's history.
+    Ok(Page {
+        events,
+        end_token: roots.prev_batch_token.clone(),
+        has_more: roots.prev_batch_token.is_some(),
     })
 }
 
@@ -5203,5 +5343,126 @@ mod tests {
         // The thread renders its replies alone.
         let snapshot = window.snapshot();
         assert_eq!(thread_ids(&snapshot), vec!["$reply1"]);
+    }
+
+    // -- Threads: the thread list --------------------------------------------------
+
+    /// A thread root with its bundled summary, as `/threads` carries it.
+    fn thread_root_json(
+        id: &str,
+        sender: &str,
+        body: &str,
+        ts: u64,
+        count: u64,
+        latest_body: &str,
+    ) -> serde_json::Value {
+        json!({
+            "type": "m.room.message",
+            "content": {"msgtype": "m.text", "body": body},
+            "event_id": id,
+            "sender": sender,
+            "origin_server_ts": ts,
+            "unsigned": {"m.relations": {"m.thread": {
+                "count": count,
+                "current_user_participated": false,
+                "latest_event": {
+                    "type": "m.room.message",
+                    "event_id": "$latest",
+                    "sender": sender,
+                    "origin_server_ts": ts,
+                    "content": {"msgtype": "m.text", "body": latest_body},
+                },
+            }}},
+        })
+    }
+
+    fn list_root_ids(snapshot: &ThreadListSnapshot) -> Vec<String> {
+        snapshot
+            .events
+            .iter()
+            .map(|event| event.event_id.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn thread_list_fetches_roots_with_their_summaries() {
+        let mock = MockHomeserver::start();
+        mock.route(SYNC_PATH, 200, ROOM_SYNC);
+        let client = signed_in_client(&mock.base_url()).await;
+        client.sync_once(SyncSettings::default()).await.unwrap();
+
+        let now = now_millis();
+        let threads_path = "/_matrix/client/v1/rooms/!general:example.org/threads";
+        // The server orders by most recent activity; the list keeps it.
+        mock.route(
+            threads_path,
+            200,
+            &json!({"chunk": [
+                thread_root_json("$root2", "@bob:example.org", "second root", now - 1000, 3, "latest reply"),
+                thread_root_json("$root1", "@alice:example.org", "first root", now - 5000, 1, "a reply"),
+            ]})
+            .to_string(),
+        );
+
+        let mut window = ThreadListWindow::new("!general:example.org", ThreadFilter::All);
+        window.fetch_initial(&client).await.expect("list loads");
+
+        let snapshot = window.snapshot();
+        assert_eq!(snapshot.room_id, "!general:example.org");
+        assert!(!snapshot.has_more_history);
+        assert_eq!(list_root_ids(&snapshot), vec!["$root2", "$root1"]);
+        let summary = snapshot.events[0]
+            .thread_summary
+            .as_ref()
+            .expect("root summary");
+        assert_eq!(summary.reply_count, 3);
+        assert_eq!(summary.latest_body.as_deref(), Some("latest reply"));
+    }
+
+    #[tokio::test]
+    async fn thread_list_paginates_older_threads() {
+        let mock = MockHomeserver::start();
+        mock.route(SYNC_PATH, 200, ROOM_SYNC);
+        let client = signed_in_client(&mock.base_url()).await;
+        client.sync_once(SyncSettings::default()).await.unwrap();
+
+        let now = now_millis();
+        let threads_path = "/_matrix/client/v1/rooms/!general:example.org/threads";
+        // The first page carries a token: older-activity threads exist.
+        mock.route_sequence(
+            threads_path,
+            vec![
+                (
+                    200,
+                    json!({"chunk": [
+                        thread_root_json("$root2", "@bob:example.org", "second root", now - 1000, 2, "a reply"),
+                    ], "next_batch": "tok1"})
+                        .to_string(),
+                ),
+                (
+                    200,
+                    json!({"chunk": [
+                        thread_root_json("$root1", "@alice:example.org", "first root", now - 5000, 1, "a reply"),
+                    ], "next_batch": null})
+                        .to_string(),
+                ),
+            ],
+        );
+
+        let mut window = ThreadListWindow::new("!general:example.org", ThreadFilter::Participated);
+        window.fetch_initial(&client).await.expect("list loads");
+        let snapshot = window.snapshot();
+        assert!(snapshot.has_more_history);
+        assert_eq!(list_root_ids(&snapshot), vec!["$root2"]);
+
+        window
+            .fetch_older(&client)
+            .await
+            .expect("older threads load");
+        let snapshot = window.snapshot();
+        assert!(!snapshot.has_more_history);
+        // The older page appended after the loaded roots: the list's
+        // order is the server's, newest activity first.
+        assert_eq!(list_root_ids(&snapshot), vec!["$root2", "$root1"]);
     }
 }

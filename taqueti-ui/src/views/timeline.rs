@@ -12,7 +12,7 @@ use wasm_bindgen::JsCast;
 use crate::html::render_message_html;
 use crate::ipc::{
     self, DisplayContent, DisplayEvent, DisplayMedia, DisplayUrlPreview, EventCategory, MediaState,
-    PollAnswer, Reaction, ReplyPreview, SendState, ShieldTone,
+    PollAnswer, Reaction, ReplyPreview, SendState, ShieldTone, ThreadFilter,
 };
 use crate::store::{AppData, ComposerTarget, EventMedia, Lightbox};
 use crate::views::composer::{ComposerView, quick_reactions};
@@ -41,6 +41,18 @@ struct RowContext {
     on_open_thread: Callback<DisplayEvent>,
 }
 
+/// The thread panel's mode: the room's thread list, or one open
+/// thread. The flag says whether the thread opened from the list, so
+/// the panel can offer the way back to it.
+#[derive(Clone)]
+enum ThreadPanelMode {
+    List,
+    Thread {
+        root_event_id: String,
+        from_list: bool,
+    },
+}
+
 #[component]
 pub fn TimelineView(own_user: String) -> Element {
     let data = use_context::<AppData>();
@@ -58,9 +70,8 @@ pub fn TimelineView(own_user: String) -> Element {
     let mut picker_open = use_signal(|| None::<String>);
     // Whether the People panel sits beside the timeline.
     let mut members_open = use_signal(|| false);
-    // The open thread's root event id; `Some` puts the thread panel
-    // beside the timeline.
-    let mut thread_panel = use_signal(|| None::<String>);
+    // The open thread panel: the room's thread list, or one thread.
+    let mut thread_panel = use_signal(|| None::<ThreadPanelMode>);
     // Whether the room settings dialog is open.
     let mut settings_open = use_signal(|| false);
     // Switching rooms closes the settings dialog and the thread panel,
@@ -122,7 +133,10 @@ pub fn TimelineView(own_user: String) -> Element {
             return;
         };
         let root_event_id = event.event_id.clone();
-        thread_panel.set(Some(root_event_id.clone()));
+        thread_panel.set(Some(ThreadPanelMode::Thread {
+            root_event_id: root_event_id.clone(),
+            from_list: false,
+        }));
         members_open.set(false);
         let mut data = thread_data;
         wasm_bindgen_futures::spawn_local(async move {
@@ -132,6 +146,29 @@ pub fn TimelineView(own_user: String) -> Element {
                 thread_panel.set(None);
             }
         });
+    });
+    // A list row opens its thread; the list stays behind it, so the
+    // thread offers the way back.
+    let list_thread_data = data;
+    let on_open_thread_from_list = Callback::new(move |root_event_id: String| {
+        let Some(room_id) = list_thread_data.selected_room.read().clone() else {
+            return;
+        };
+        thread_panel.set(Some(ThreadPanelMode::Thread {
+            root_event_id: root_event_id.clone(),
+            from_list: true,
+        }));
+        let mut data = list_thread_data;
+        wasm_bindgen_futures::spawn_local(async move {
+            if !data.open_thread(&room_id, &root_event_id).await {
+                // The shell could not open it: back to the list.
+                thread_panel.set(Some(ThreadPanelMode::List));
+            }
+        });
+    });
+    // The way back from a thread to the list behind it.
+    let on_back_to_list = Callback::new(move |_| {
+        thread_panel.set(Some(ThreadPanelMode::List));
     });
     // The settings dialog appends the account's domain to bare local
     // aliases, the way element does.
@@ -392,7 +429,8 @@ pub fn TimelineView(own_user: String) -> Element {
     let settings_open_now = *settings_open.read();
     // The dialog needs the room id; closing it clears the flag.
     let close_settings = Callback::new(move |_| settings_open.set(false));
-    // Closing the thread panel ends the shell's observer with it.
+    // Closing the thread panel ends the thread and its list in the
+    // shell: the ✕ closes the whole right-panel area.
     let close_thread_panel = Callback::new(move |_| {
         thread_panel.set(None);
         wasm_bindgen_futures::spawn_local(async move {
@@ -420,6 +458,46 @@ pub fn TimelineView(own_user: String) -> Element {
                                     members_open.set(!open);
                                 },
                                 "{member_count}"
+                            }
+                        }
+                        if room_id.is_some() {
+                            button {
+                                class: "header-threads",
+                                title: "Threads",
+                                onclick: {
+                                    let threads_data = data;
+                                    move |_| {
+                                        let is_list =
+                                            matches!(*thread_panel.peek(), Some(ThreadPanelMode::List));
+                                        if is_list {
+                                            close_thread_panel.call(());
+                                        } else {
+                                            let Some(room_id) =
+                                                threads_data.selected_room.read().clone()
+                                            else {
+                                                return;
+                                            };
+                                            thread_panel.set(Some(ThreadPanelMode::List));
+                                            members_open.set(false);
+                                            let mut data = threads_data;
+                                            wasm_bindgen_futures::spawn_local(async move {
+                                                if !data
+                                                    .open_thread_list(
+                                                        &room_id,
+                                                        ThreadFilter::All,
+                                                    )
+                                                    .await
+                                                {
+                                                    // The shell could not open it, or the
+                                                    // user already moved on: the panel
+                                                    // closes again.
+                                                    thread_panel.set(None);
+                                                }
+                                            });
+                                        }
+                                    }
+                                },
+                                "🧵"
                             }
                         }
                         if room_id.is_some() {
@@ -504,10 +582,25 @@ pub fn TimelineView(own_user: String) -> Element {
             if members_open_now && is_people {
                 MemberPanel {}
             }
-            if let Some(root_event_id) = thread_panel_now {
-                ThreadPanelView {
-                    root_event_id,
-                    on_close: close_thread_panel,
+            if let Some(mode) = thread_panel_now {
+                match mode {
+                    ThreadPanelMode::List => rsx! {
+                        ThreadListPanel {
+                            on_open_thread: on_open_thread_from_list,
+                            on_close: close_thread_panel,
+                        }
+                    },
+                    ThreadPanelMode::Thread {
+                        root_event_id,
+                        from_list,
+                    } => rsx! {
+                        ThreadPanelView {
+                            root_event_id,
+                            from_list,
+                            on_back: on_back_to_list,
+                            on_close: close_thread_panel,
+                        }
+                    },
                 }
             }
             if settings_open_now {
@@ -763,7 +856,12 @@ fn MessageRow(event: &DisplayEvent, ctx: &RowContext) -> Element {
 /// Read-only for now; replying in a thread lands with the composer.
 /// Scrolling up loads older replies, as the timeline does.
 #[component]
-fn ThreadPanelView(root_event_id: String, on_close: Callback) -> Element {
+fn ThreadPanelView(
+    root_event_id: String,
+    from_list: bool,
+    on_back: Callback,
+    on_close: Callback,
+) -> Element {
     let data = use_context::<AppData>();
 
     // (scroll_height, scroll_top) captured before an older-page fetch.
@@ -862,6 +960,14 @@ fn ThreadPanelView(root_event_id: String, on_close: Callback) -> Element {
     rsx! {
         div { class: "thread-panel",
             div { class: "thread-header",
+                if from_list {
+                    button {
+                        class: "thread-back",
+                        title: "Back to thread",
+                        onclick: move |_| on_back.call(()),
+                        "←"
+                    }
+                }
                 h2 { "Thread" }
                 button {
                     class: "thread-close",
@@ -871,6 +977,163 @@ fn ThreadPanelView(root_event_id: String, on_close: Callback) -> Element {
                 }
             }
             {body}
+        }
+    }
+}
+
+/// The room's thread list beside the timeline: element's thread panel
+/// list — the room's threads, most recent activity first, under the
+/// "Show" filter. Clicking a row opens its thread; the bottom pages in
+/// older-activity threads.
+#[component]
+fn ThreadListPanel(on_open_thread: Callback<String>, on_close: Callback) -> Element {
+    let data = use_context::<AppData>();
+    // The filter the list shows; switching it refetches.
+    let mut filter = use_signal(|| ThreadFilter::All);
+    let mut loading_older = use_signal(|| false);
+
+    // The filter tabs refetch the list with their filter.
+    let filter_data = data;
+    let on_filter = Callback::new(move |next: ThreadFilter| {
+        filter.set(next);
+        let Some(room_id) = filter_data.selected_room.read().clone() else {
+            return;
+        };
+        let mut data = filter_data;
+        wasm_bindgen_futures::spawn_local(async move {
+            data.open_thread_list(&room_id, next).await;
+        });
+    });
+
+    // Older-activity threads page in at the bottom; appending shifts
+    // nothing above, so no position needs restoring.
+    let on_scroll = move |_| {
+        let Some(element) = thread_list_scroll_element() else {
+            return;
+        };
+        let from_bottom = element.scroll_height() - element.scroll_top() - element.client_height();
+        let has_more = data
+            .thread_list
+            .peek()
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.has_more_history);
+        if from_bottom <= BOTTOM_EDGE_PX && has_more && !*loading_older.peek() {
+            loading_older.set(true);
+            let mut data = data;
+            wasm_bindgen_futures::spawn_local(async move {
+                let result = ipc::load_more_thread_list().await;
+                loading_older.set(false);
+                match result {
+                    Ok(snapshot) => {
+                        // A room switch during the fetch makes this
+                        // reply stale.
+                        let selected = data.selected_room.peek().clone();
+                        if selected.as_deref() == Some(snapshot.room_id.as_str()) {
+                            data.thread_list.set(Some(snapshot));
+                        }
+                    }
+                    Err(message) => {
+                        tracing::warn!(%message, "older threads could not load");
+                    }
+                }
+            });
+        }
+    };
+
+    // Only this room's list renders: a late event from another room
+    // stays out. While the shell fetches, the panel shows its loading
+    // note.
+    let selected_room = data.selected_room.read().clone();
+    let snapshot = data
+        .thread_list
+        .read()
+        .clone()
+        .filter(|snapshot| selected_room.as_deref() == Some(snapshot.room_id.as_str()));
+    let loading_older_now = *loading_older.read();
+    let all_active = *filter.read() == ThreadFilter::All;
+    let my_active = *filter.read() == ThreadFilter::Participated;
+
+    let body: Element = match snapshot {
+        None => rsx! {
+            p { class: "empty-note muted", "Loading threads…" }
+        },
+        Some(snapshot) if snapshot.events.is_empty() => rsx! {
+            div { class: "thread-empty",
+                p { class: "empty-note", "Threads help keep your conversations on-topic and easy to track." }
+                p { class: "empty-note muted", "Use “Reply in thread” when hovering over a message." }
+            }
+        },
+        Some(snapshot) => rsx! {
+            div {
+                id: "thread-list-scroll",
+                class: "thread-list-scroll",
+                onscroll: on_scroll,
+                if loading_older_now {
+                    p { class: "empty-note muted", "Loading older threads…" }
+                }
+                for event in snapshot.events.iter() {
+                    {ThreadListRow(event, &on_open_thread)}
+                }
+            }
+        },
+    };
+
+    rsx! {
+        div { class: "thread-panel",
+            div { class: "thread-header",
+                h2 { "Threads" }
+                button {
+                    class: "thread-close",
+                    title: "Close",
+                    onclick: move |_| on_close.call(()),
+                    "✕"
+                }
+            }
+            div { class: "thread-filter-row",
+                span { class: "muted", "Show:" }
+                button {
+                    class: if all_active { "thread-filter active" } else { "thread-filter" },
+                    onclick: move |_| on_filter.call(ThreadFilter::All),
+                    "All threads"
+                }
+                button {
+                    class: if my_active { "thread-filter active" } else { "thread-filter" },
+                    onclick: move |_| on_filter.call(ThreadFilter::Participated),
+                    "My threads"
+                }
+            }
+            {body}
+        }
+    }
+}
+
+/// One thread-list row: the root event with its thread chip — element's
+/// list renders roots as event tiles with their summary, no action bar.
+/// Clicking it opens the thread.
+fn ThreadListRow(event: &DisplayEvent, on_open: &Callback<String>) -> Element {
+    rsx! {
+        div {
+            class: "thread-list-row",
+            onclick: {
+                let event_id = event.event_id.clone();
+                let on_open = *on_open;
+                move |_| on_open.call(event_id.clone())
+            },
+            div { class: "event-header",
+                span { class: "sender-name", "{event.sender_name}" }
+                span { class: "event-time", "{format_time(event.ts)}" }
+            }
+            {MessageBody(event)}
+            if let Some(summary) = &event.thread_summary
+                && summary.reply_count > 0
+            {
+                div { class: "thread-chip",
+                    span { class: "thread-count", "{reply_count_label(summary.reply_count)}" }
+                    if let Some(body) = &summary.latest_body {
+                        span { class: "thread-preview", "{quote_snippet(body)}" }
+                    }
+                }
+            }
         }
     }
 }
@@ -2133,6 +2396,11 @@ fn scroll_element() -> Option<web_sys::Element> {
 /// The thread panel's scroll container.
 fn thread_scroll_element() -> Option<web_sys::Element> {
     scroll_element_by_id("thread-scroll")
+}
+
+/// The thread list's scroll container.
+fn thread_list_scroll_element() -> Option<web_sys::Element> {
+    scroll_element_by_id("thread-list-scroll")
 }
 
 fn scroll_element_by_id(id: &str) -> Option<web_sys::Element> {

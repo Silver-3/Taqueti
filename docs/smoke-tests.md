@@ -378,4 +378,11 @@ the Phase 4 section above.
   the panel is open joins it live. The ✕ closes the panel, and so does
   switching rooms; the observer stops with it (no further
   `thread-update` emissions).
+- Thread list: the room header's 🧵 opens the room's thread list beside
+  the timeline — roots with their reply chips, most recent activity
+  first — under the "Show: All threads / My threads" filter; the GET
+  lands on `/rooms/{roomId}/threads` (v1) with the include filter in
+  the query. Clicking a row opens the thread with the way back to the
+  list; scrolling the list's bottom pages in older threads. The ✕
+  closes the list, and so does switching rooms.
 

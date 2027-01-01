@@ -33,8 +33,8 @@ use taqueti_core::{
     session::{self, PersistedSession},
     spaces, sync,
     timeline::{
-        MediaInfo, PAGE_SIZE, ThreadSnapshot, ThreadWindow, TimelineFetch, TimelineSnapshot,
-        TimelineWindow,
+        MediaInfo, PAGE_SIZE, ThreadFilter, ThreadListSnapshot, ThreadListWindow, ThreadSnapshot,
+        ThreadWindow, TimelineFetch, TimelineSnapshot, TimelineWindow,
     },
     verification::{self, VerificationHub, VerificationSummary},
 };
@@ -635,10 +635,13 @@ struct ThreadSelection {
 
 /// The shell's thread state: the thread the UI shows, its window fed by
 /// fetches and a live observer, emitted to the UI as `thread-update`
-/// events.
+/// events — plus the room's thread list, emitted as `thread-list-update`.
 #[derive(Default)]
 pub struct ThreadHub {
     selection: Mutex<Option<Arc<ThreadSelection>>>,
+    /// The room's open thread list, if the UI shows one. It carries no
+    /// observer: the list refreshes when it opens or loads more.
+    list: Mutex<Option<Arc<tokio::sync::Mutex<ThreadListWindow>>>>,
 }
 
 impl ThreadHub {
@@ -705,10 +708,75 @@ impl ThreadHub {
         if let Some(selection) = self.selection.lock().unwrap().take() {
             let _ = selection.cancel.send(true);
         }
+        self.clear_list();
     }
 
     fn selected(&self) -> Option<Arc<ThreadSelection>> {
         self.selection.lock().unwrap().clone()
+    }
+
+    /// Open a room's thread list: fetch its most recent threads and
+    /// emit the snapshot. Opening another list replaces this one — and
+    /// the thread behind it ends, since the panel now shows the list.
+    async fn open_list(
+        &self,
+        app: &tauri::AppHandle,
+        client: &Client,
+        room_id: &str,
+        filter: ThreadFilter,
+    ) -> Result<ThreadListSnapshot, String> {
+        if let Some(previous) = self.selection.lock().unwrap().take() {
+            let _ = previous.cancel.send(true);
+        }
+        self.clear_list();
+
+        let mut window = ThreadListWindow::new(room_id, filter);
+        window
+            .fetch_initial(client)
+            .await
+            .map_err(|source| source.to_string())?;
+        let window = Arc::new(tokio::sync::Mutex::new(window));
+        let snapshot = Self::emit_list(app, &window).await;
+        *self.list.lock().unwrap() = Some(window);
+        Ok(snapshot)
+    }
+
+    /// The next page of older-activity threads for the open list.
+    async fn load_more_list(
+        &self,
+        app: &tauri::AppHandle,
+        client: &Client,
+    ) -> Result<ThreadListSnapshot, String> {
+        let window = self.list_window().ok_or("no thread list is open")?;
+        {
+            let mut window = window.lock().await;
+            if window.has_more_history() {
+                window
+                    .fetch_older(client)
+                    .await
+                    .map_err(|source| source.to_string())?;
+            }
+        }
+        Ok(Self::emit_list(app, &window).await)
+    }
+
+    /// End the open thread list.
+    fn clear_list(&self) {
+        *self.list.lock().unwrap() = None;
+    }
+
+    fn list_window(&self) -> Option<Arc<tokio::sync::Mutex<ThreadListWindow>>> {
+        self.list.lock().unwrap().clone()
+    }
+
+    /// The list's current snapshot to the UI.
+    async fn emit_list(
+        app: &tauri::AppHandle,
+        window: &Arc<tokio::sync::Mutex<ThreadListWindow>>,
+    ) -> ThreadListSnapshot {
+        let snapshot = window.lock().await.snapshot();
+        let _ = app.emit("thread-list-update", &snapshot);
+        snapshot
     }
 
     /// The window's current snapshot to the UI.
@@ -1571,6 +1639,32 @@ pub async fn load_thread_older(
 pub async fn close_thread(state: State<'_, ShellState>) -> Result<(), String> {
     state.threads.clear();
     Ok(())
+}
+
+/// Open the room's thread list beside the timeline: its most recent
+/// threads, with the filter the list shows.
+#[tauri::command]
+pub async fn open_thread_list(
+    state: State<'_, ShellState>,
+    app: tauri::AppHandle,
+    room_id: String,
+    filter: ThreadFilter,
+) -> Result<ThreadListSnapshot, String> {
+    let client = state.client().ok_or("not signed in")?;
+    state
+        .threads
+        .open_list(&app, &client, &room_id, filter)
+        .await
+}
+
+/// The next page of older-activity threads for the open thread list.
+#[tauri::command]
+pub async fn load_more_thread_list(
+    state: State<'_, ShellState>,
+    app: tauri::AppHandle,
+) -> Result<ThreadListSnapshot, String> {
+    let client = state.client().ok_or("not signed in")?;
+    state.threads.load_more_list(&app, &client).await
 }
 
 /// Send a message in the selected room. `reply_event_id` and

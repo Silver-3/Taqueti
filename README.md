@@ -53,7 +53,8 @@ Chatting works: open a room and the timeline loads with message grouping,
 day separators, an unread divider, and reply quotes. Threaded messages
 carry a reply-count chip under their root, kept fresh as replies arrive;
 clicking the chip opens the thread in a panel beside the timeline — the
-root pinned first, its replies below. Send messages with
+root pinned first, its replies below — and the room header's Threads
+button lists the room's threads under an All/My filter. Send messages with
 markdown (a preview shows exactly what will send), `/me` emotes, reply,
 edit, and react with emoji; your own sends show local echoes with
 sending/failed states and a retry button. Images and stickers render as
