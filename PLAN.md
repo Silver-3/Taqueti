@@ -114,7 +114,7 @@
 - [x] Room directory search + join by alias — element's spotlight's public-rooms tab: `POST /publicRooms` with a `generic_search_term` filter, paginated; join rides `POST /join/{roomIdOrAlias}` after the directory resolves an alias
 - [x] Invites: accept/decline, preview inviter — element's decline sends no reason, so "decline with reason" is the preview showing the inviter's reason behind element's View-message toggle
 - [x] Member panel: list, roles, power levels; moderation (kick/ban/invite/remove) gated by power level — element's People panel: joined+invited list sorted by power level, role badges, search, power-gated kick/ban/invite dialogs; unban and the banned-users list wait on the Roles settings tab
-- [ ] Room settings: name, topic, avatar, history visibility, guest access, aliases
+- [ ] Room settings: name, topic, avatar, history visibility, guest access, aliases — profile (avatar, name, topic) + security (history visibility, guest access) land via the room-header gear; name/topic save on the button, avatar and security apply immediately; aliases wait on a follow-up
 - [ ] Space creation + hierarchy editing
 - [ ] DM flow: start DM from a user/profile, maintain `m.direct` account data
 - [ ] Leave/forget room, reject invite, mark unread/dm

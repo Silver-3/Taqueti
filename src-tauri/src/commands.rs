@@ -24,7 +24,9 @@ use taqueti_core::{
     members::{self, MemberInfo},
     paths::Paths,
     recovery::{self, BackupStatus},
-    room_list, rooms,
+    room_list,
+    room_settings::{self, RoomSettings},
+    rooms,
     secrets::{KeyringStore, SecretStore},
     sending::{self, ReplyTarget},
     session::{self, PersistedSession},
@@ -915,6 +917,119 @@ pub async fn invite_member(
 ) -> Result<(), String> {
     let client = state.client().ok_or("not signed in")?;
     members::invite_member(&client, &room, &user_id)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// The room's settings for the settings dialog.
+#[tauri::command]
+pub async fn room_settings(
+    state: State<'_, ShellState>,
+    room: String,
+) -> Result<RoomSettings, String> {
+    let client = state.client().ok_or("not signed in")?;
+    room_settings::read_settings(&client, &room)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Set the room name.
+#[tauri::command]
+pub async fn set_room_name(
+    state: State<'_, ShellState>,
+    room: String,
+    name: String,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    room_settings::set_room_name(&client, &room, &name)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Set the room topic.
+#[tauri::command]
+pub async fn set_room_topic(
+    state: State<'_, ShellState>,
+    room: String,
+    topic: String,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    room_settings::set_room_topic(&client, &room, &topic)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Upload an image as the room avatar: the native picker chooses, the
+/// bytes upload, and the avatar state event carries the mxc URL.
+#[tauri::command]
+pub async fn upload_room_avatar(
+    app: tauri::AppHandle,
+    state: State<'_, ShellState>,
+    room: String,
+) -> Result<(), String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let client = state.client().ok_or("not signed in")?;
+
+    // The dialog's answer arrives through a callback; bridge it into
+    // this command with a oneshot, as the media upload does.
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .add_filter("Image", &["png", "jpg", "jpeg", "gif", "webp"])
+        .pick_file(move |chosen| {
+            let _ = sender.send(chosen);
+        });
+    let Some(path) = receiver
+        .await
+        .map_err(|_| "the file dialog failed".to_string())?
+    else {
+        return Ok(()); // the user cancelled
+    };
+    let path = path
+        .into_path()
+        .map_err(|_| "the file dialog failed".to_string())?;
+    let filename = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "avatar".to_string());
+    let data = std::fs::read(&path).map_err(|source| source.to_string())?;
+    room_settings::set_room_avatar(&client, &room, &filename, data)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Remove the room avatar.
+#[tauri::command]
+pub async fn remove_room_avatar(state: State<'_, ShellState>, room: String) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    room_settings::remove_room_avatar(&client, &room)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Set who can read the room's history.
+#[tauri::command]
+pub async fn set_history_visibility(
+    state: State<'_, ShellState>,
+    room: String,
+    visibility: String,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    room_settings::set_history_visibility(&client, &room, &visibility)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Enable or disable guest access.
+#[tauri::command]
+pub async fn set_guest_access(
+    state: State<'_, ShellState>,
+    room: String,
+    allowed: bool,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    room_settings::set_guest_access(&client, &room, allowed)
         .await
         .map_err(|source| source.to_string())
 }

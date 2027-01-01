@@ -523,6 +523,12 @@ button.danger {
   gap: 0.5rem;
 }
 
+.avatar-row {
+  align-items: center;
+  display: flex;
+  gap: 0.6rem;
+}
+
 /* -- room finder (directory rows) */
 
 .directory-row {
@@ -676,14 +682,29 @@ button.danger {
   min-width: 0;
 }
 
+.header-actions {
+  align-items: center;
+  display: flex;
+  gap: 0.4rem;
+  margin-left: auto;
+}
+
 .member-count {
   background: #262833;
   border: none;
   border-radius: 999px;
   color: #8a8a94;
   font-size: 0.75rem;
-  margin-left: auto;
   padding: 0.1rem 0.55rem;
+}
+
+.header-gear {
+  background: none;
+  border: none;
+  color: #8a8a94;
+  font-size: 1rem;
+  line-height: 1;
+  padding: 0.15rem 0.35rem;
 }
 
 .member-panel {

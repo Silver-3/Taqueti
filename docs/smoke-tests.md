@@ -304,4 +304,20 @@ the Phase 4 section above.
   gives way to its (empty) timeline, and the list row loses its invite
   badge. Decline sends the selection home and the room drops out of the
   list. Declining and re-joining works while the room stays joinable.
+- Room settings: the room header's gear opens "Room settings". "Room
+  Name" and "Room Topic" prefill from the room; "Save Changes" stays
+  disabled until a field changes or the name empties, and a save sends
+  only the field(s) that changed — confirm by reopening the dialog or
+  from a second client. The avatar shows initials; "Change…" opens the
+  native image picker and choosing a file uploads it and refreshes the
+  dialog (the avatar stays initials until mxc image rendering lands).
+  "Remove" appears only when the room carries an avatar and clears it.
+  The history radios follow element's rules — "Anyone (history is
+  public)" appears only for public unencrypted rooms or when already
+  selected, and the legacy joined value displays as "Members since
+  invited". Picking a radio or toggling "Enable guest access" applies
+  immediately, under the note that history changes affect only new
+  messages. A room whose power level forbids the change surfaces the
+  permission error inside the dialog. Switching rooms closes the
+  dialog.
 

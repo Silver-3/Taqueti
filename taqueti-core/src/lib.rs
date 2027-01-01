@@ -17,6 +17,7 @@ pub mod members;
 pub mod paths;
 pub mod recovery;
 pub mod room_list;
+pub mod room_settings;
 pub mod rooms;
 pub mod secrets;
 pub mod sending;

@@ -233,6 +233,62 @@ pub async fn invite_member(room: &str, user_id: &str) -> Result<(), String> {
     call("invite_member", &json!({ "room": room, "userId": user_id })).await
 }
 
+/// The room's settings as element's dialog shows them.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RoomSettings {
+    pub name: Option<String>,
+    pub topic: Option<String>,
+    pub avatar_url: Option<String>,
+    /// One of element's radio values: invited, joined, shared,
+    /// world_readable.
+    pub history_visibility: String,
+    /// Element's "Enable guest access" toggle: true is `can_join`.
+    pub guest_access: bool,
+}
+
+/// The room's settings for the settings dialog.
+pub async fn room_settings(room: &str) -> Result<RoomSettings, String> {
+    call("room_settings", &json!({ "room": room })).await
+}
+
+/// Set the room name.
+pub async fn set_room_name(room: &str, name: &str) -> Result<(), String> {
+    call("set_room_name", &json!({ "room": room, "name": name })).await
+}
+
+/// Set the room topic.
+pub async fn set_room_topic(room: &str, topic: &str) -> Result<(), String> {
+    call("set_room_topic", &json!({ "room": room, "topic": topic })).await
+}
+
+/// Upload an image as the room avatar; the shell opens the picker.
+pub async fn upload_room_avatar(room: &str) -> Result<(), String> {
+    call("upload_room_avatar", &json!({ "room": room })).await
+}
+
+/// Remove the room avatar.
+pub async fn remove_room_avatar(room: &str) -> Result<(), String> {
+    call("remove_room_avatar", &json!({ "room": room })).await
+}
+
+/// Set who can read the room's history.
+pub async fn set_history_visibility(room: &str, visibility: &str) -> Result<(), String> {
+    call(
+        "set_history_visibility",
+        &json!({ "room": room, "visibility": visibility }),
+    )
+    .await
+}
+
+/// Enable or disable guest access.
+pub async fn set_guest_access(room: &str, allowed: bool) -> Result<(), String> {
+    call(
+        "set_guest_access",
+        &json!({ "room": room, "allowed": allowed }),
+    )
+    .await
+}
+
 /// Where the account stands with key backup.
 pub async fn backup_status() -> Result<KeyBackupStatus, String> {
     call_no_args("backup_status").await

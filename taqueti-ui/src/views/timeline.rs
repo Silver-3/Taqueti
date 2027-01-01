@@ -17,6 +17,7 @@ use crate::ipc::{
 use crate::store::{AppData, ComposerTarget, EventMedia, Lightbox};
 use crate::views::composer::{ComposerView, quick_reactions};
 use crate::views::member_panel::MemberPanel;
+use crate::views::room_settings::RoomSettingsDialog;
 use crate::views::sidebar::initials;
 
 /// Distance from the bottom that still counts as "at the bottom".
@@ -56,6 +57,18 @@ pub fn TimelineView(own_user: String) -> Element {
     let mut picker_open = use_signal(|| None::<String>);
     // Whether the People panel sits beside the timeline.
     let mut members_open = use_signal(|| false);
+    // Whether the room settings dialog is open.
+    let mut settings_open = use_signal(|| false);
+    // Switching rooms closes the settings dialog, so it never shows one
+    // room's settings under another room's header.
+    let mut last_settings_room = use_signal(|| None::<String>);
+    use_effect(move || {
+        let room = data.selected_room.read().clone();
+        if last_settings_room.peek().as_deref() != room.as_deref() {
+            last_settings_room.set(room);
+            settings_open.set(false);
+        }
+    });
 
     // Row actions: reply and edit hand the target to the composer, react
     // and retry go straight to the shell.
@@ -344,6 +357,9 @@ pub fn TimelineView(own_user: String) -> Element {
     let is_people = selected.is_some_and(|room| !room.is_dm);
     let member_count = selected.map_or(0, |room| room.member_count);
     let members_open_now = *members_open.read();
+    let settings_open_now = *settings_open.read();
+    // The dialog needs the room id; closing it clears the flag.
+    let close_settings = Callback::new(move |_| settings_open.set(false));
 
     rsx! {
         div { class: "timeline-area",
@@ -353,15 +369,28 @@ pub fn TimelineView(own_user: String) -> Element {
                     if is_encrypted {
                         span { class: "badge enc", title: "Encrypted", "🔒" }
                     }
-                    if is_people {
-                        button {
-                            class: "member-count",
-                            title: "People",
-                            onclick: move |_| {
-                                let open = *members_open.peek();
-                                members_open.set(!open);
-                            },
-                            "{member_count}"
+                    div { class: "header-actions",
+                        if is_people {
+                            button {
+                                class: "member-count",
+                                title: "People",
+                                onclick: move |_| {
+                                    let open = *members_open.peek();
+                                    members_open.set(!open);
+                                },
+                                "{member_count}"
+                            }
+                        }
+                        if room_id.is_some() {
+                            button {
+                                class: "header-gear",
+                                title: "Settings",
+                                onclick: move |_| {
+                                    let open = *settings_open.peek();
+                                    settings_open.set(!open);
+                                },
+                                "⚙"
+                            }
                         }
                     }
                 }
@@ -433,6 +462,14 @@ pub fn TimelineView(own_user: String) -> Element {
             }
             if members_open_now && is_people {
                 MemberPanel {}
+            }
+            if settings_open_now {
+                if let Some(room_id) = room_id.clone() {
+                    RoomSettingsDialog {
+                        room_id,
+                        on_close: close_settings,
+                    }
+                }
             }
         }
     }
