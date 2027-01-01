@@ -43,6 +43,7 @@ fn main() {
             commands::kick_member,
             commands::ban_member,
             commands::invite_member,
+            commands::start_dm,
             commands::room_settings,
             commands::set_room_name,
             commands::set_room_topic,

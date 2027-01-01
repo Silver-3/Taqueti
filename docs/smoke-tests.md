@@ -341,4 +341,12 @@ the Phase 4 section above.
   spaces too). Remove a room and it drops out of the list and the tree
   (sub-spaces leave the tree as well). A space the account can't write
   `m.space.child` to surfaces the permission error inside the dialog.
+- DMs: in a room shared with another account, the member's "Message"
+  button opens a direct message — the first press creates the room
+  (server-side: the `m.direct` account data maps the user to the room,
+  and the room is encrypted with invited history), the conversation
+  opens, and the room list gains the DM row named after the other
+  account. Pressing "Message" again reuses the same room instead of
+  creating a second one. An invalid address or a server failure
+  surfaces its message at the top of the panel.
 

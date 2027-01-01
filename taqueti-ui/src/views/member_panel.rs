@@ -160,6 +160,31 @@ pub fn MemberPanel() -> Element {
         });
     });
 
+    // Element's DM flow shows no dialog: an existing room is viewed as
+    // is, otherwise one is created — then the conversation opens.
+    let dm_data = data;
+    let on_message = Callback::new(move |user_id: String| {
+        if *busy.read() {
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = ipc::start_dm(&user_id).await;
+            busy.set(false);
+            match result {
+                Ok(room_id) => {
+                    // The shell's store already holds the joined DM
+                    // room, so the reload picks it up right away.
+                    let mut data = dm_data;
+                    data.reload().await;
+                    data.select_room(&room_id).await;
+                }
+                Err(message) => error.set(Some(message)),
+            }
+        });
+    });
+
     let members_now = members.read().clone();
     let error_now = error.read().clone();
     let busy_now = *busy.read();
@@ -276,8 +301,18 @@ pub fn MemberPanel() -> Element {
                             }
                         }
                         span { class: "member-id muted", "{member.user_id}" }
-                        if !member.is_self && (member.can_kick || member.can_ban) {
+                        if !member.is_self {
                             div { class: "member-actions",
+                                button {
+                                    class: "member-action",
+                                    title: "Message",
+                                    disabled: busy_now,
+                                    onclick: {
+                                        let user_id = member.user_id.clone();
+                                        move |_| on_message.call(user_id.clone())
+                                    },
+                                    "Message"
+                                }
                                 if member.can_kick {
                                     button {
                                         class: "member-action",

@@ -233,6 +233,11 @@ pub async fn invite_member(room: &str, user_id: &str) -> Result<(), String> {
     call("invite_member", &json!({ "room": room, "userId": user_id })).await
 }
 
+/// Start (or reuse) a DM with the given user; the reply is its room ID.
+pub async fn start_dm(user_id: &str) -> Result<String, String> {
+    call("start_dm", &json!({ "userId": user_id })).await
+}
+
 /// The room's settings as element's dialog shows them.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct RoomSettings {

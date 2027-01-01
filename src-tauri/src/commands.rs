@@ -16,7 +16,7 @@ use taqueti_core::{
     auth::{self, DEFAULT_DEVICE_NAME},
     client::build_client,
     devices::{self, SessionDevice},
-    encryption,
+    dms, encryption,
     markdown::MessageContent,
     matrix_sdk::{Client, Room, RoomState, ruma, sync::RoomUpdate},
     media::{MediaQueue, MediaState},
@@ -918,6 +918,15 @@ pub async fn invite_member(
 ) -> Result<(), String> {
     let client = state.client().ok_or("not signed in")?;
     members::invite_member(&client, &room, &user_id)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Start (or reuse) a DM with the given user; the reply is its room ID.
+#[tauri::command]
+pub async fn start_dm(state: State<'_, ShellState>, user_id: String) -> Result<String, String> {
+    let client = state.client().ok_or("not signed in")?;
+    dms::start_dm(&client, &user_id)
         .await
         .map_err(|source| source.to_string())
 }
