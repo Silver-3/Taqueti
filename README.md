@@ -32,7 +32,9 @@ to decrypt history again. Signing out of Taqueti itself wipes local data.
 After sign-in the app syncs (sliding sync where the homeserver supports
 it, sync v2 otherwise) and shows the
 room list: invites, favourites, DMs, spaces as folders, unread and mention
-counts.
+counts. The sidebar's + button creates a room through element's dialog —
+name, topic, public or private with an alias, and end-to-end encryption on
+by default — and selects it right away.
 
 Chatting works: open a room and the timeline loads with message grouping,
 day separators, an unread divider, and reply quotes. Send messages with

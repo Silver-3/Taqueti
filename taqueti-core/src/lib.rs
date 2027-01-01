@@ -16,6 +16,7 @@ pub mod media_cache;
 pub mod paths;
 pub mod recovery;
 pub mod room_list;
+pub mod rooms;
 pub mod secrets;
 pub mod sending;
 pub mod session;

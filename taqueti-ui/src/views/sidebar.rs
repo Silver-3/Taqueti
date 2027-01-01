@@ -21,6 +21,7 @@ pub fn Sidebar(
     let mut confirm_logout = use_signal(|| false);
     let mut busy = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
+    let mut creating_room = use_signal(|| false);
     let expanded_spaces = use_signal(Vec::<String>::new);
 
     // AppData is a bag of Copy signals, so the closures below get their
@@ -179,11 +180,12 @@ pub fn Sidebar(
                     value: "{filter_value}",
                     oninput: move |evt| filter.set(evt.data.value()),
                 }
-                // The real create/join flows arrive in phase 8.
+                // Element's "+" opens its create-room dialog; joining by
+                // alias arrives with the directory bullet.
                 button {
                     class: "add-room",
-                    disabled: true,
-                    title: "Room creation arrives in a later phase",
+                    title: "Create a room",
+                    onclick: move |_| creating_room.set(true),
                     "+",
                 }
             }
@@ -216,6 +218,162 @@ pub fn Sidebar(
                         room,
                         is_selected,
                         on_select: on_select_room,
+                    }
+                }
+            }
+        }
+        if *creating_room.read() {
+            CreateRoomDialog {
+                on_close: Callback::new(move |_| creating_room.set(false)),
+                on_created: Callback::new(move |room_id: String| {
+                    creating_room.set(false);
+                    // The room list gains the new room on the next
+                    // sync; selecting it now loads its timeline.
+                    selected_room.set(Some(room_id));
+                }),
+            }
+        }
+    }
+}
+
+/// Element's create-room dialog: name (required), topic, the public
+/// toggle with its alias field, and the encryption checkbox that defaults
+/// on with its "can't disable this later" warning. Creating selects the
+/// new room; the title flips with the public toggle, as element's does.
+#[component]
+pub fn CreateRoomDialog(on_close: Callback, on_created: Callback<String>) -> Element {
+    let mut name = use_signal(String::new);
+    let mut topic = use_signal(String::new);
+    let mut is_public = use_signal(|| false);
+    let mut room_alias = use_signal(String::new);
+    let mut encrypted = use_signal(|| true);
+    let mut busy = use_signal(|| false);
+    let mut error = use_signal(|| None::<String>);
+
+    let name_now = name.read().to_string();
+    let topic_now = topic.read().to_string();
+    let alias_now = room_alias.read().to_string();
+    let public_now = *is_public.read();
+    let encrypted_now = *encrypted.read();
+    let busy_now = *busy.read();
+    let can_create = !name_now.trim().is_empty() && !busy_now;
+
+    let on_create = Callback::new(move |_| {
+        if *busy.read() {
+            return;
+        }
+        let name = name.read().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let topic = topic.read().trim().to_string();
+        let alias = room_alias.read().trim().to_string();
+        let is_public = *is_public.read();
+        let encrypted = *encrypted.read();
+        busy.set(true);
+        error.set(None);
+        wasm_bindgen_futures::spawn_local(async move {
+            match ipc::create_room(
+                &name,
+                if topic.is_empty() {
+                    None
+                } else {
+                    Some(topic.as_str())
+                },
+                is_public,
+                if alias.is_empty() {
+                    None
+                } else {
+                    Some(alias.as_str())
+                },
+                encrypted,
+            )
+            .await
+            {
+                Ok(room_id) => on_created.call(room_id),
+                Err(message) => {
+                    error.set(Some(message));
+                    busy.set(false);
+                }
+            }
+        });
+    });
+
+    rsx! {
+        div {
+            class: "overlay",
+            onclick: move |_| on_close.call(()),
+            div {
+                class: "dialog",
+                onclick: move |evt| evt.stop_propagation(),
+                h2 {
+                    if public_now { "Create a public room" } else { "Create a private room" }
+                }
+                label { class: "field",
+                    span { "Room name" }
+                    input {
+                        class: "text",
+                        r#type: "text",
+                        placeholder: "Room name",
+                        value: "{name_now}",
+                        oninput: move |evt| name.set(evt.data.value()),
+                    }
+                }
+                label { class: "field",
+                    span { "Topic (optional)" }
+                    input {
+                        class: "text",
+                        r#type: "text",
+                        placeholder: "Topic (optional)",
+                        value: "{topic_now}",
+                        oninput: move |evt| topic.set(evt.data.value()),
+                    }
+                }
+                label { class: "field-check",
+                    input {
+                        r#type: "checkbox",
+                        checked: public_now,
+                        onchange: move |evt| is_public.set(evt.data.checked()),
+                    }
+                    "Make this room public"
+                }
+                if public_now {
+                    label { class: "field",
+                        span { "Room alias" }
+                        input {
+                            class: "text",
+                            r#type: "text",
+                            placeholder: "#room-name",
+                            value: "{alias_now}",
+                            oninput: move |evt| room_alias.set(evt.data.value()),
+                        }
+                        span { class: "muted", "Anyone can join, including people outside your organisation. You can change this at any time from room settings." }
+                    }
+                }
+                label { class: "field-check",
+                    input {
+                        r#type: "checkbox",
+                        checked: encrypted_now,
+                        onchange: move |evt| encrypted.set(evt.data.checked()),
+                    }
+                    "Enable end-to-end encryption"
+                }
+                if encrypted_now {
+                    p { class: "muted", "You can't disable this later. Bridges & most bots won't work yet." }
+                }
+                if let Some(message) = &*error.read() {
+                    p { class: "error", "{message}" }
+                }
+                div { class: "dialog-actions",
+                    button {
+                        disabled: !can_create,
+                        onclick: on_create,
+                        if busy_now { "Creating…" } else { "Create room" }
+                    }
+                    button {
+                        class: "link",
+                        onclick: move |_| on_close.call(()),
+                        "Cancel"
                     }
                 }
             }

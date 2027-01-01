@@ -112,6 +112,27 @@ pub async fn enable_encryption(room_id: &str) -> Result<(), String> {
     call("enable_encryption", &json!({ "roomId": room_id })).await
 }
 
+/// Create a room from the dialog's fields; the new room's ID comes back.
+pub async fn create_room(
+    name: &str,
+    topic: Option<&str>,
+    is_public: bool,
+    room_alias: Option<&str>,
+    encrypted: bool,
+) -> Result<String, String> {
+    call(
+        "create_room",
+        &json!({
+            "name": name,
+            "topic": topic,
+            "isPublic": is_public,
+            "roomAlias": room_alias,
+            "encrypted": encrypted,
+        }),
+    )
+    .await
+}
+
 /// Where the account stands with key backup.
 pub async fn backup_status() -> Result<KeyBackupStatus, String> {
     call_no_args("backup_status").await

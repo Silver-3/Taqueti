@@ -23,7 +23,7 @@ use taqueti_core::{
     media_cache::MediaCache,
     paths::Paths,
     recovery::{self, BackupStatus},
-    room_list,
+    room_list, rooms,
     secrets::{KeyringStore, SecretStore},
     sending::{self, ReplyTarget},
     session::{self, PersistedSession},
@@ -768,6 +768,32 @@ pub async fn enable_encryption(
     encryption::enable_encryption(&client, &room_id)
         .await
         .map_err(|source| source.to_string())
+}
+
+/// Create a room from the dialog's fields; the new room's ID comes back
+/// so the UI can select it.
+#[tauri::command]
+pub async fn create_room(
+    state: State<'_, ShellState>,
+    name: String,
+    topic: Option<String>,
+    is_public: bool,
+    room_alias: Option<String>,
+    encrypted: bool,
+) -> Result<String, String> {
+    let client = state.client().ok_or("not signed in")?;
+    rooms::create_room(
+        &client,
+        &rooms::CreateRoomOptions {
+            name,
+            topic,
+            is_public,
+            room_alias,
+            encrypted,
+        },
+    )
+    .await
+    .map_err(|source| source.to_string())
 }
 
 /// Where the account stands with key backup, for the sessions dialog.

@@ -269,3 +269,23 @@ with its incoming-request banner, key backup, the timeline's undecryptable
 rows and identity shields, the unverified-session warnings, and enabling
 encryption in an existing room — with that, Phase 7 is complete.
 
+## Phase 8 — rooms, spaces & people (pending run)
+
+Walk through each item on a real homeserver; expected log noise lives in
+the Phase 4 section above.
+
+- Room creation: the sidebar's "+" opens "Create a private room". Type a
+  name (Create stays disabled until it's non-empty), optionally a topic,
+  and toggle "Make this room public" — the title flips to "Create a public
+  room" and an alias field appears. "Enable end-to-end encryption" is
+  checked by default with element's warning underneath; unchecking it
+  drops the warning. "Create room" creates the room, selects it, and the
+  timeline opens (empty until messages land). On the next sync the room
+  list gains it — with the lock badge when encryption was on, and a
+  directory-visible name when public. A server-side failure (rate limit,
+  bad alias) surfaces its message inside the dialog.
+- Verify the created private room really is private and encrypted: on the
+  homeserver, its join rule is invite and it carries an
+  `m.room.encryption` state event; a public room's join rule is public
+  and its alias resolves.
+

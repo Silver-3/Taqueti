@@ -110,7 +110,7 @@
 
 ## Phase 8 — Rooms, spaces & people
 
-- [ ] Create room (public/private, encrypted-by-default, name/topic/alias) — reference: `createRoom.ts`
+- [x] Create room (public/private, encrypted-by-default, name/topic/alias) — reference: `createRoom.ts` — element's dialog copy and defaults (private preset, guests allowed, invited history visibility for private rooms); joining by alias arrives with the directory bullet
 - [ ] Room directory search + join by alias
 - [ ] Invites: accept/decline, preview inviter, decline with reason
 - [ ] Member panel: list, roles, power levels; moderation (kick/ban/invite/remove) gated by power level
