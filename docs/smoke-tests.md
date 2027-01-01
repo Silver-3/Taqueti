@@ -317,7 +317,13 @@ the Phase 4 section above.
   selected, and the legacy joined value displays as "Members since
   invited". Picking a radio or toggling "Enable guest access" applies
   immediately, under the note that history changes affect only new
-  messages. A room whose power level forbids the change surfaces the
-  permission error inside the dialog. Switching rooms closes the
-  dialog.
+  messages. "Room Addresses" shows the room's addresses: "Main address"
+  is a dropdown — "not specified" plus each local address — showing the
+  room's canonical alias; picking an option commits it and "not
+  specified" clears the address. "Local Addresses" lists the directory
+  addresses with a "Remove" link per row. Typing a bare address and
+  pressing "Add" appends the account's domain; when the room has no
+  main address, the first added address becomes it. A room whose power
+  level forbids the change surfaces the permission error inside the
+  dialog. Switching rooms closes the dialog.
 

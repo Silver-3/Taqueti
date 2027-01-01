@@ -289,6 +289,39 @@ pub async fn set_guest_access(room: &str, allowed: bool) -> Result<(), String> {
     .await
 }
 
+/// The room's addresses as element's settings show them.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RoomAliases {
+    /// The canonical (main) address, if one is set.
+    pub canonical: Option<String>,
+    /// The room's local directory addresses on the homeserver.
+    pub local: Vec<String>,
+}
+
+/// The room's addresses for the settings dialog.
+pub async fn room_aliases(room: &str) -> Result<RoomAliases, String> {
+    call("room_aliases", &json!({ "room": room })).await
+}
+
+/// Set the room's canonical (main) address; `None` clears it.
+pub async fn set_canonical_alias(room: &str, alias: Option<&str>) -> Result<(), String> {
+    call(
+        "set_canonical_alias",
+        &json!({ "room": room, "alias": alias }),
+    )
+    .await
+}
+
+/// Add a local directory address for the room.
+pub async fn add_room_alias(room: &str, alias: &str) -> Result<(), String> {
+    call("add_room_alias", &json!({ "room": room, "alias": alias })).await
+}
+
+/// Remove a local directory address from the room.
+pub async fn remove_room_alias(alias: &str) -> Result<(), String> {
+    call("remove_room_alias", &json!({ "alias": alias })).await
+}
+
 /// Where the account stands with key backup.
 pub async fn backup_status() -> Result<KeyBackupStatus, String> {
     call_no_args("backup_status").await

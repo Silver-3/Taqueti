@@ -109,6 +109,12 @@ pub fn TimelineView(own_user: String) -> Element {
             }
         });
     });
+    // The settings dialog appends the account's domain to bare local
+    // aliases, the way element does.
+    let local_domain = own_user
+        .split_once(':')
+        .map(|(_, domain)| domain.to_string())
+        .unwrap_or_default();
     let row_context = RowContext {
         own_user,
         picker_open,
@@ -467,6 +473,7 @@ pub fn TimelineView(own_user: String) -> Element {
                 if let Some(room_id) = room_id.clone() {
                     RoomSettingsDialog {
                         room_id,
+                        local_domain: local_domain.clone(),
                         on_close: close_settings,
                     }
                 }

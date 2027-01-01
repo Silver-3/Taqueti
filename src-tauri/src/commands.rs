@@ -24,6 +24,7 @@ use taqueti_core::{
     members::{self, MemberInfo},
     paths::Paths,
     recovery::{self, BackupStatus},
+    room_aliases::{self, RoomAliases},
     room_list,
     room_settings::{self, RoomSettings},
     rooms,
@@ -1030,6 +1031,53 @@ pub async fn set_guest_access(
 ) -> Result<(), String> {
     let client = state.client().ok_or("not signed in")?;
     room_settings::set_guest_access(&client, &room, allowed)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// The room's addresses for the settings dialog.
+#[tauri::command]
+pub async fn room_aliases(
+    state: State<'_, ShellState>,
+    room: String,
+) -> Result<RoomAliases, String> {
+    let client = state.client().ok_or("not signed in")?;
+    room_aliases::read_aliases(&client, &room)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Set the room's canonical (main) address; `None` clears it.
+#[tauri::command]
+pub async fn set_canonical_alias(
+    state: State<'_, ShellState>,
+    room: String,
+    alias: Option<String>,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    room_aliases::set_canonical_alias(&client, &room, alias.as_deref())
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Add a local directory address for the room.
+#[tauri::command]
+pub async fn add_room_alias(
+    state: State<'_, ShellState>,
+    room: String,
+    alias: String,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    room_aliases::add_room_alias(&client, &room, &alias)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Remove a local directory address from the room.
+#[tauri::command]
+pub async fn remove_room_alias(state: State<'_, ShellState>, alias: String) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    room_aliases::remove_room_alias(&client, &alias)
         .await
         .map_err(|source| source.to_string())
 }

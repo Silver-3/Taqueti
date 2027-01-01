@@ -41,8 +41,8 @@ rooms open element's invite preview — who invited you and why — with
 Accept and Decline. The room header's member count opens element's
 People panel: roles, search, and power-level-gated remove, ban, and
 invite actions. The gear beside it opens room settings — swap the
-avatar, rename the room or set its topic, and choose who can read the
-history and whether guests may join.
+avatar, rename the room or set its topic, choose who can read the
+history and whether guests may join, and manage the room's addresses.
 
 Chatting works: open a room and the timeline loads with message grouping,
 day separators, an unread divider, and reply quotes. Send messages with

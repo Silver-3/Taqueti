@@ -58,7 +58,8 @@ h2 {
   gap: 0.6rem;
 }
 
-input.text {
+input.text,
+select.text {
   background: #1e2028;
   border: 1px solid #34363f;
   border-radius: 8px;
@@ -67,7 +68,8 @@ input.text {
   padding: 0.5rem 0.65rem;
 }
 
-input.text:focus {
+input.text:focus,
+select.text:focus {
   outline: 1px solid #4f6ef7;
   border-color: #4f6ef7;
 }
@@ -527,6 +529,21 @@ button.danger {
   align-items: center;
   display: flex;
   gap: 0.6rem;
+}
+
+.alias-row {
+  align-items: center;
+  display: flex;
+  gap: 0.5rem;
+}
+
+.alias-row input.text {
+  flex: 1;
+}
+
+.alias-row span {
+  flex: 1;
+  overflow-wrap: anywhere;
 }
 
 /* -- room finder (directory rows) */
