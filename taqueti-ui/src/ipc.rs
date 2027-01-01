@@ -479,6 +479,9 @@ pub enum DisplayContent {
     },
     Unknown {
         event_type: String,
+        /// The event's wire JSON, pretty-printed for element's
+        /// "Event source" view, when the event carries one.
+        raw_json: Option<String>,
     },
 }
 

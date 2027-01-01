@@ -126,6 +126,11 @@ run should walk:
   finishes, the title opens the link in a new tab, and the body line
   reads the description or the site name. An encrypted bundle image
   (`matrix:image:encrypted`) renders after the SDK decrypts it.
+- A message with an event type the client does not know (send
+  `org.example.widget` through `/_matrix/client/v3/rooms/{roomId}/send`):
+  the timeline shows the unsupported-event line, and the "Event source"
+  toggle expands to the event's JSON at a four-space indent. Reactions
+  and redactions never surface as fallback rows.
 - A room with video messages: the poster (or blurhash placeholder) shows
   while the full file downloads with a progress label, then native
   controls appear and the video plays; nothing autoplays.

@@ -96,7 +96,7 @@
 - [x] Polls (`m.poll`) — send/disclose/vote/tally
 - [x] Location pins — static pin tile opening OpenStreetMap (no embedded map)
 - [x] Link previews (OpenGraph) and embeds — content-embedded bundles (MSC4095 + beeper); server `preview_url` fetching out of scope
-- [ ] Fallback rendering for unknown event types (raw JSON view)
+- [x] Fallback rendering for unknown event types (raw JSON view) — element hides unknown events behind a dev toggle; Taqueti always shows the row with an "Event source" toggle
 
 ## Phase 7 — End-to-end encryption 🎯 *Milestone 2: private by default*
 

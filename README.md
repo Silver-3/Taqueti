@@ -43,7 +43,9 @@ question and options — and poll tiles show vote bars once you've voted
 or the poll has ended. Location messages show a pin you can click to
 open the spot on OpenStreetMap. Messages carrying content-embedded link
 previews show them as cards — banner image, title, and description —
-below the text; the title opens the link.
+below the text; the title opens the link. Event types this client does
+not know show an unsupported-event line with a toggle for the raw event
+source.
 Typing notices go
 out while you type, the room is marked read when you open it and when you
 scroll to the bottom, and unsent drafts persist per room. Encrypted rooms

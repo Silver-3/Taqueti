@@ -374,9 +374,13 @@ pub fn TimelineView(own_user: String) -> Element {
                                 Some(DisplayContent::System { summary }) => rsx! {
                                     div { class: "system-line", "{summary}" }
                                 },
-                                Some(DisplayContent::Unknown { event_type }) => rsx! {
-                                    div { class: "system-line muted",
-                                        "Unsupported event: {event_type}"
+                                Some(DisplayContent::Unknown {
+                                    event_type,
+                                    raw_json,
+                                }) => rsx! {
+                                    UnknownEventTile {
+                                        event_type: event_type.clone(),
+                                        raw_json: raw_json.clone(),
                                     }
                                 },
                                 _ => MessageRow(event, &row_context),
@@ -858,6 +862,35 @@ fn UrlPreviewCard(event_id: String, preview: DisplayUrlPreview) -> Element {
                         "{preview.title}"
                     }
                     div { class: "url-preview-body", "{body_line}" }
+                }
+            }
+        }
+    }
+}
+
+/// An event type this client does not know: element hides such events
+/// behind a developer toggle, Taqueti always shows the row — with
+/// element's "Event source" toggle revealing the pretty-printed wire
+/// JSON when the event carries one.
+#[component]
+fn UnknownEventTile(event_type: String, raw_json: Option<String>) -> Element {
+    let mut expanded = use_signal(|| false);
+    let toggle_label = if *expanded.read() {
+        "Hide event source"
+    } else {
+        "Event source"
+    };
+    rsx! {
+        div { class: "unknown-event",
+            div { class: "unknown-event-line", "Unsupported event: {event_type}" }
+            if let Some(json) = raw_json {
+                button {
+                    class: "unknown-event-toggle",
+                    onclick: move |_| expanded.toggle(),
+                    "{toggle_label}"
+                }
+                if *expanded.read() {
+                    pre { class: "event-source", "{json}" }
                 }
             }
         }

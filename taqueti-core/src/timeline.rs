@@ -132,7 +132,12 @@ pub enum DisplayContent {
         results: Vec<PollResult>,
     },
     /// An event type this client does not know.
-    Unknown { event_type: String },
+    Unknown {
+        event_type: String,
+        /// The event's wire JSON, pretty-printed for element's
+        /// "Event source" view, when the event carries one.
+        raw_json: Option<String>,
+    },
 }
 
 /// A message's media attachment as the UI sees it: what to render and
@@ -308,6 +313,10 @@ pub enum WindowContent {
     },
     Unknown {
         event_type: String,
+        /// The event's wire JSON, pretty-printed for element's
+        /// "Event source" view. Only relation-less unknowns carry it —
+        /// reactions and redactions ride relations and never render.
+        raw_json: Option<String>,
     },
     /// The event's content was redacted; element-web hides such events.
     Redacted,
@@ -966,6 +975,13 @@ fn resolve_event(
     {
         *url_previews = parse_url_previews(event.raw().json().get(), body);
     }
+    // Unknown events keep their wire JSON for element's "Event source"
+    // view; reactions and redactions ride relations and never render.
+    if resolved.relation.is_none()
+        && let WindowContent::Unknown { raw_json, .. } = &mut resolved.content
+    {
+        *raw_json = pretty_event_json(event.raw().json().get());
+    }
     Some(resolved)
 }
 
@@ -1066,6 +1082,7 @@ fn resolve_sync_timeline(
                     Some(base.window_event(
                         WindowContent::Unknown {
                             event_type: "m.reaction".to_string(),
+                            raw_json: None,
                         },
                         Some(WindowRelation::Annotation {
                             target: original.content.relates_to.event_id.to_string(),
@@ -1083,6 +1100,7 @@ fn resolve_sync_timeline(
                         base.window_event(
                             WindowContent::Unknown {
                                 event_type: "m.room.redaction".to_string(),
+                                raw_json: None,
                             },
                             original.content.redacts.as_ref().map(|target| {
                                 WindowRelation::Redaction {
@@ -1218,6 +1236,7 @@ fn resolve_sync_timeline(
                 other => Some(base.window_event(
                     WindowContent::Unknown {
                         event_type: other.event_type().to_string(),
+                        raw_json: None,
                     },
                     None,
                 )),
@@ -1259,6 +1278,7 @@ fn resolve_plain_timeline(
                     Some(base.window_event(
                         WindowContent::Unknown {
                             event_type: "m.reaction".to_string(),
+                            raw_json: None,
                         },
                         Some(WindowRelation::Annotation {
                             target: original.content.relates_to.event_id.to_string(),
@@ -1276,6 +1296,7 @@ fn resolve_plain_timeline(
                         base.window_event(
                             WindowContent::Unknown {
                                 event_type: "m.room.redaction".to_string(),
+                                raw_json: None,
                             },
                             original.content.redacts.as_ref().map(|target| {
                                 WindowRelation::Redaction {
@@ -1410,6 +1431,7 @@ fn resolve_plain_timeline(
                 other => Some(base.window_event(
                     WindowContent::Unknown {
                         event_type: other.event_type().to_string(),
+                        raw_json: None,
                     },
                     None,
                 )),
@@ -1868,6 +1890,71 @@ fn hostname_of(link: &str) -> Option<String> {
     }
 }
 
+/// element's devtools indent: four spaces per nesting level.
+const PRETTY_INDENT: usize = 4;
+
+/// Format the event's wire JSON the way element's "Event source" view
+/// does: four spaces per nesting level. Unparseable JSON passes
+/// through as `None` — the tile then shows only the event type.
+fn pretty_event_json(json: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let mut out = String::new();
+    write_pretty(&value, 0, &mut out);
+    Some(out)
+}
+
+fn write_pretty(value: &serde_json::Value, indent: usize, out: &mut String) {
+    match value {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(true) => out.push_str("true"),
+        serde_json::Value::Bool(false) => out.push_str("false"),
+        serde_json::Value::Number(number) => out.push_str(&number.to_string()),
+        serde_json::Value::String(text) => {
+            out.push_str(&serde_json::Value::String(text.clone()).to_string());
+        }
+        serde_json::Value::Array(items) => {
+            if items.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            out.push_str("[\n");
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(",\n");
+                }
+                push_indent(out, indent + PRETTY_INDENT);
+                write_pretty(item, indent + PRETTY_INDENT, out);
+            }
+            out.push('\n');
+            push_indent(out, indent);
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            out.push_str("{\n");
+            for (index, (key, value)) in map.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(",\n");
+                }
+                push_indent(out, indent + PRETTY_INDENT);
+                out.push_str(&serde_json::Value::String(key.clone()).to_string());
+                out.push_str(": ");
+                write_pretty(value, indent + PRETTY_INDENT, out);
+            }
+            out.push('\n');
+            push_indent(out, indent);
+            out.push('}');
+        }
+    }
+}
+
+fn push_indent(out: &mut String, indent: usize) {
+    out.extend(std::iter::repeat_n(' ', indent));
+}
+
 fn resolve_sync_state(state: &AnySyncStateEvent, base: EventBase) -> WindowEvent {
     match state {
         AnySyncStateEvent::RoomMember(SyncStateEvent::Original(member)) => {
@@ -1885,6 +1972,7 @@ fn resolve_sync_state(state: &AnySyncStateEvent, base: EventBase) -> WindowEvent
         other => base.window_event(
             WindowContent::Unknown {
                 event_type: other.event_type().to_string(),
+                raw_json: None,
             },
             None,
         ),
@@ -1902,6 +1990,7 @@ fn resolve_plain_state(state: &ruma::events::AnyStateEvent, base: EventBase) -> 
         other => base.window_event(
             WindowContent::Unknown {
                 event_type: other.event_type().to_string(),
+                raw_json: None,
             },
             None,
         ),
@@ -1914,6 +2003,7 @@ fn membership_event(base: EventBase, content: &RoomMemberEventContent) -> Window
         None => base.window_event(
             WindowContent::Unknown {
                 event_type: "m.room.member".to_string(),
+                raw_json: None,
             },
             None,
         ),
@@ -2179,8 +2269,12 @@ fn display_content(content: &WindowContent) -> DisplayContent {
         WindowContent::System { summary } => DisplayContent::System {
             summary: summary.clone(),
         },
-        WindowContent::Unknown { event_type } => DisplayContent::Unknown {
+        WindowContent::Unknown {
+            event_type,
+            raw_json,
+        } => DisplayContent::Unknown {
             event_type: event_type.clone(),
+            raw_json: raw_json.clone(),
         },
         // Polls and their votes are aggregated into the poll tile; an
         // end never renders. Reaching here means one slipped through.
@@ -2188,9 +2282,11 @@ fn display_content(content: &WindowContent) -> DisplayContent {
         | WindowContent::PollResponse { .. }
         | WindowContent::PollEnd { .. } => DisplayContent::Unknown {
             event_type: "m.poll".to_string(),
+            raw_json: None,
         },
         WindowContent::Redacted => DisplayContent::Unknown {
             event_type: "redacted".to_string(),
+            raw_json: None,
         },
     }
 }
@@ -2395,6 +2491,7 @@ mod tests {
             ts,
             content: WindowContent::Unknown {
                 event_type: "m.room.message".to_string(),
+                raw_json: None,
             },
             relation: Some(relation),
             echo: None,
@@ -2806,6 +2903,7 @@ mod tests {
             ts: noon,
             content: WindowContent::Unknown {
                 event_type: "org.example.widget".to_string(),
+                raw_json: None,
             },
             relation: None,
             echo: None,
@@ -2815,9 +2913,84 @@ mod tests {
         assert_eq!(
             snapshot.events[0].content,
             Some(DisplayContent::Unknown {
-                event_type: "org.example.widget".to_string()
+                event_type: "org.example.widget".to_string(),
+                raw_json: None,
             })
         );
+    }
+
+    #[test]
+    fn pretty_event_json_indents_four_spaces_per_level() {
+        let pretty =
+            pretty_event_json(r#"{"type":"org.example.widget","content":{"a":[1,2]}}"#).unwrap();
+        assert_eq!(
+            pretty,
+            "{\n    \"type\": \"org.example.widget\",\n    \"content\": {\n        \"a\": [\n            1,\n            2\n        ]\n    }\n}"
+        );
+        // Empty containers stay on one line, as JSON.stringify does.
+        assert_eq!(
+            pretty_event_json(r#"{"a":{},"b":[]}"#).as_deref(),
+            Some("{\n    \"a\": {},\n    \"b\": []\n}")
+        );
+        // Unparseable JSON has no pretty copy.
+        assert_eq!(pretty_event_json("not json"), None);
+    }
+
+    #[test]
+    fn unknown_events_carry_their_wire_json_for_the_source_view() {
+        use ruma::serde::Raw;
+
+        let event_json = serde_json::json!({
+            "type": "org.example.widget",
+            "sender": "@bob:example.org",
+            "content": {"custom": true},
+            "event_id": "$w",
+            "origin_server_ts": 12345u64
+        });
+        let event =
+            TimelineEvent::from_plaintext(Raw::from_json_string(event_json.to_string()).unwrap());
+        let WindowContent::Unknown {
+            event_type,
+            raw_json,
+        } = &resolve_event(&event, &HashMap::new())
+            .expect("resolves")
+            .content
+        else {
+            panic!("expected an unknown event");
+        };
+        assert_eq!(event_type, "org.example.widget");
+        // The wire JSON stays in element's four-space devtools format.
+        let pretty = raw_json.as_deref().expect("wire JSON");
+        assert!(
+            pretty.contains("{\n    \"type\": \"org.example.widget\","),
+            "{pretty}"
+        );
+        assert!(pretty.contains("\"content\": {"), "{pretty}");
+
+        // Reactions ride a relation and never render, so they carry no
+        // source copy.
+        let reaction_json = serde_json::json!({
+            "type": "m.reaction",
+            "sender": "@bob:example.org",
+            "content": {
+                "m.relates_to": {
+                    "rel_type": "m.annotation",
+                    "key": "👍",
+                    "event_id": "$1"
+                }
+            },
+            "event_id": "$r",
+            "origin_server_ts": 12346u64
+        });
+        let event = TimelineEvent::from_plaintext(
+            Raw::from_json_string(reaction_json.to_string()).unwrap(),
+        );
+        let resolved = resolve_event(&event, &HashMap::new()).expect("resolves");
+        assert!(resolved.relation.is_some());
+        assert!(matches!(
+            resolved.content,
+            WindowContent::Unknown { raw_json: None, .. }
+        ));
     }
 
     #[test]

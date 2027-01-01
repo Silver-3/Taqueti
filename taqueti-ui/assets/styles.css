@@ -1106,6 +1106,43 @@ button.danger {
   white-space: nowrap;
 }
 
+/* Unknown event types: element hides them behind a developer toggle;
+   Taqueti always shows the row, and the source toggle reveals the
+   pretty-printed wire JSON. */
+.unknown-event-line {
+  color: #8a8a94;
+  font-size: 0.85rem;
+}
+
+.unknown-event-toggle {
+  background: none;
+  border: none;
+  color: #8a8a94;
+  cursor: pointer;
+  font-size: 0.8rem;
+  padding: 0.1rem 0;
+  text-decoration: underline;
+}
+
+.unknown-event-toggle:hover {
+  color: #4f6ef7;
+}
+
+.event-source {
+  background: #16171d;
+  border: 1px solid #34363f;
+  border-radius: 8px;
+  color: #d9d9e0;
+  font-family: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  line-height: 1.4;
+  margin: 0.3rem 0;
+  max-width: 478px;
+  overflow-x: auto;
+  padding: 0.5rem 0.7rem;
+  white-space: pre;
+}
+
 .emoji-name {
   color: #8a8a94;
   font-size: 0.8rem;
