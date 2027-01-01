@@ -296,4 +296,12 @@ the Phase 4 section above.
   appears with a Join button; joining selects the room and the list gains
   it on the next sync. A bad address (no `#`/`!` sigil, or one the server
   can't resolve) surfaces its error inside the dialog.
+- Invites: from a second account, invite the test account to a room. The
+  invite shows in the list's Invites section; selecting it opens the
+  preview — "Do you want to join {room}?", "Invited by {name}" with the
+  inviter's ID beneath, and (when the inviter sent one) their reason
+  behind a "View message" toggle. Accept joins the room, the preview
+  gives way to its (empty) timeline, and the list row loses its invite
+  badge. Decline sends the selection home and the room drops out of the
+  list. Declining and re-joining works while the room stays joinable.
 

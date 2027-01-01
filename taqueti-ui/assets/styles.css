@@ -716,6 +716,37 @@ button.danger {
   font-size: 0.85rem;
 }
 
+/* -- invite preview (invited rooms replace the timeline) */
+
+.invite-preview {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 0.6rem;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 1.5rem;
+}
+
+.invite-inviter-id {
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.invite-reason {
+  background: #1b1c23;
+  border: 1px solid #34363f;
+  border-radius: 8px;
+  padding: 0.6rem 0.8rem;
+  white-space: pre-wrap;
+}
+
+.invite-actions {
+  display: flex;
+  gap: 0.5rem;
+  margin-top: 0.4rem;
+}
+
 .timeline-scroll {
   flex: 1;
   min-height: 0;

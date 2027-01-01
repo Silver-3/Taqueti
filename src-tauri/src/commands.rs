@@ -18,7 +18,7 @@ use taqueti_core::{
     devices::{self, SessionDevice},
     encryption,
     markdown::MessageContent,
-    matrix_sdk::{Client, Room, ruma, sync::RoomUpdate},
+    matrix_sdk::{Client, Room, RoomState, ruma, sync::RoomUpdate},
     media::{MediaQueue, MediaState},
     media_cache::MediaCache,
     paths::Paths,
@@ -349,6 +349,18 @@ impl TimelineHub {
         // Deselecting ends the previous room's observer.
         if let Some(previous) = self.selection.lock().unwrap().take() {
             let _ = previous.cancel.send(true);
+        }
+
+        // Invited rooms carry no readable timeline — element never peeks
+        // inside them — so the selection hands back an empty snapshot
+        // and the UI replaces the timeline with the invite preview.
+        if room.state() == RoomState::Invited {
+            return Ok(TimelineSnapshot {
+                room_id: room_id.to_string(),
+                events: Vec::new(),
+                has_more_history: false,
+                read_marker_event_id: None,
+            });
         }
 
         let mut window = TimelineWindow::new(room_id);
@@ -817,6 +829,38 @@ pub async fn search_public_rooms(
 ) -> Result<rooms::DirectoryPage, String> {
     let client = state.client().ok_or("not signed in")?;
     rooms::search_public_rooms(&client, &term, limit.unwrap_or(20), since.as_deref())
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Resolve the invite preview's details: who invited, and why.
+#[tauri::command]
+pub async fn invite_details(
+    state: State<'_, ShellState>,
+    room: String,
+) -> Result<rooms::InviteDetails, String> {
+    let client = state.client().ok_or("not signed in")?;
+    rooms::invite_details(&client, &room)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Accept an invite; the room's ID comes back so the UI can open its
+/// now-joined timeline.
+#[tauri::command]
+pub async fn accept_invite(state: State<'_, ShellState>, room: String) -> Result<String, String> {
+    let client = state.client().ok_or("not signed in")?;
+    rooms::accept_invite(&client, &room)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Decline an invite — the room is left and forgotten, dropping out of
+/// the list.
+#[tauri::command]
+pub async fn decline_invite(state: State<'_, ShellState>, room: String) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    rooms::decline_invite(&client, &room)
         .await
         .map_err(|source| source.to_string())
 }

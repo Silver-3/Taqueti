@@ -168,6 +168,29 @@ pub async fn search_public_rooms(
     .await
 }
 
+/// Who invited you to a room, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct InviteDetails {
+    pub inviter_id: String,
+    pub inviter_name: Option<String>,
+    pub reason: Option<String>,
+}
+
+/// Resolve the invite preview's details.
+pub async fn invite_details(room: &str) -> Result<InviteDetails, String> {
+    call("invite_details", &json!({ "room": room })).await
+}
+
+/// Accept an invite; the room's ID comes back.
+pub async fn accept_invite(room: &str) -> Result<String, String> {
+    call("accept_invite", &json!({ "room": room })).await
+}
+
+/// Decline an invite — the room is left and forgotten.
+pub async fn decline_invite(room: &str) -> Result<(), String> {
+    call("decline_invite", &json!({ "room": room })).await
+}
+
 /// Where the account stands with key backup.
 pub async fn backup_status() -> Result<KeyBackupStatus, String> {
     call_no_args("backup_status").await

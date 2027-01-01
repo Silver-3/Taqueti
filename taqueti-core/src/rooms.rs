@@ -1,10 +1,10 @@
-//! Room creation and joining — the `POST /_matrix/client/v3/createRoom`
-//! flow element's create-room dialog drives, defaults included, plus the
-//! join and public-directory flows element's spotlight covers.
+//! Room lifecycle — creation and joining (the flows element's create-room
+//! dialog and spotlight drive), the public-directory search, and the
+//! invite preview's accept/decline.
 
-use matrix_sdk::Client;
+use matrix_sdk::{Client, Room, RoomState};
 use ruma::{
-    RoomOrAliasId, UInt,
+    RoomId, RoomOrAliasId, UInt,
     api::client::{
         directory::get_public_rooms_filtered,
         room::{
@@ -209,6 +209,72 @@ pub async fn join_room(client: &Client, room_or_alias: &str) -> Result<String, J
         .await
         .map_err(|source| JoinRoomError::Server(source.to_string()))?;
     Ok(room.room_id().to_string())
+}
+
+/// Why an invite operation failed.
+#[derive(Debug, Error)]
+pub enum InviteError {
+    #[error("that room is not an invitation")]
+    NotInvited,
+    #[error("the invite operation failed: {0}")]
+    Server(String),
+}
+
+/// What the invite preview shows: who sent the invite and, when the
+/// membership event carries one, why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InviteDetails {
+    pub inviter_id: String,
+    pub inviter_name: Option<String>,
+    pub reason: Option<String>,
+}
+
+/// Resolve what element's invite preview reads: the inviter — display
+/// name when their member event is known locally, else the user ID — and
+/// the reason carried by the invite membership event.
+pub async fn invite_details(client: &Client, room_id: &str) -> Result<InviteDetails, InviteError> {
+    let room = invited_room(client, room_id).await?;
+    let invite = room
+        .invite_details()
+        .await
+        .map_err(|source| InviteError::Server(source.to_string()))?;
+    Ok(InviteDetails {
+        inviter_id: invite.inviter_id.to_string(),
+        inviter_name: invite
+            .inviter
+            .as_ref()
+            .and_then(|inviter| inviter.display_name().map(str::to_owned)),
+        reason: invite.invitee.event().reason().map(str::to_owned),
+    })
+}
+
+/// Accept an invite — element's Accept button drives the join.
+pub async fn accept_invite(client: &Client, room_id: &str) -> Result<String, InviteError> {
+    let room = invited_room(client, room_id).await?;
+    room.join()
+        .await
+        .map_err(|source| InviteError::Server(source.to_string()))?;
+    Ok(room.room_id().to_string())
+}
+
+/// Decline an invite — element's Decline button leaves the room, and the
+/// SDK forgets rooms declined from the invite state, so the room drops
+/// out of the list.
+pub async fn decline_invite(client: &Client, room_id: &str) -> Result<(), InviteError> {
+    let room = invited_room(client, room_id).await?;
+    room.leave()
+        .await
+        .map_err(|source| InviteError::Server(source.to_string()))?;
+    Ok(())
+}
+
+async fn invited_room(client: &Client, room_id: &str) -> Result<Room, InviteError> {
+    let id = RoomId::parse(room_id).map_err(|_| InviteError::NotInvited)?;
+    let room = client.get_room(&id).ok_or(InviteError::NotInvited)?;
+    if room.state() != RoomState::Invited {
+        return Err(InviteError::NotInvited);
+    }
+    Ok(room)
 }
 
 #[cfg(test)]
@@ -445,5 +511,137 @@ mod tests {
         assert_eq!(body["since"], "p1");
         // An empty term sends no filter at all.
         assert!(body["filter"].is_null());
+    }
+
+    const SYNC_PATH: &str = "/_matrix/client/v3/sync";
+
+    /// Bob invites Alice to "Party" with a reason; his join event in the
+    /// invite state carries the display name the preview resolves.
+    const INVITE_SYNC: &str = r#"{
+        "next_batch": "s1",
+        "rooms": {
+            "join": {},
+            "invite": {
+                "!party:example.org": {
+                    "invite_state": { "events": [
+                        {"type": "m.room.create", "state_key": "", "sender": "@bob:example.org",
+                         "content": {"creator": "@bob:example.org", "room_version": "10"},
+                         "event_id": "$icreate", "origin_server_ts": 2000},
+                        {"type": "m.room.name", "state_key": "", "sender": "@bob:example.org",
+                         "content": {"name": "Party"},
+                         "event_id": "$iname", "origin_server_ts": 2001},
+                        {"type": "m.room.member", "state_key": "@bob:example.org",
+                         "sender": "@bob:example.org",
+                         "content": {"membership": "join", "displayname": "Bob"},
+                         "event_id": "$im2", "origin_server_ts": 2002},
+                        {"type": "m.room.member", "state_key": "@alice:example.org",
+                         "sender": "@bob:example.org",
+                         "content": {"membership": "invite", "reason": "You should come!"},
+                         "event_id": "$im1", "origin_server_ts": 2003}
+                    ]}
+                }
+            }
+        }
+    }"#;
+
+    async fn invite_synced_client(mock: &MockHomeserver) -> matrix_sdk::Client {
+        mock.route(SYNC_PATH, 200, INVITE_SYNC);
+        let client = mock_hs::signed_in_client(&mock.base_url()).await;
+        client
+            .sync_once(matrix_sdk::config::SyncSettings::default())
+            .await
+            .unwrap();
+        client
+    }
+
+    #[tokio::test]
+    async fn invite_details_resolves_the_inviter_and_reason() {
+        let mock = MockHomeserver::start();
+        let client = invite_synced_client(&mock).await;
+
+        let details = invite_details(&client, "!party:example.org").await.unwrap();
+        assert_eq!(details.inviter_id, "@bob:example.org");
+        assert_eq!(details.inviter_name.as_deref(), Some("Bob"));
+        assert_eq!(details.reason.as_deref(), Some("You should come!"));
+    }
+
+    #[tokio::test]
+    async fn invite_operations_reject_rooms_that_are_not_invites() {
+        let mock = MockHomeserver::start();
+        // A joined room only — no invite anywhere in the sync.
+        mock.route(
+            SYNC_PATH,
+            200,
+            r#"{"next_batch":"s1","rooms":{"join":{"!general:example.org":{
+                "state":{"events":[
+                    {"type":"m.room.create","state_key":"","sender":"@alice:example.org",
+                     "content":{"creator":"@alice:example.org","room_version":"10"},
+                     "event_id":"$c","origin_server_ts":1}
+                ]},
+                "timeline":{"events":[],"limited":false}}}}}"#,
+        );
+        let client = mock_hs::signed_in_client(&mock.base_url()).await;
+        client
+            .sync_once(matrix_sdk::config::SyncSettings::default())
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            invite_details(&client, "!general:example.org")
+                .await
+                .unwrap_err(),
+            InviteError::NotInvited
+        ));
+        assert!(matches!(
+            accept_invite(&client, "!general:example.org")
+                .await
+                .unwrap_err(),
+            InviteError::NotInvited
+        ));
+        // An unknown room rejects the same way.
+        assert!(matches!(
+            decline_invite(&client, "!unknown:example.org")
+                .await
+                .unwrap_err(),
+            InviteError::NotInvited
+        ));
+    }
+
+    #[tokio::test]
+    async fn accept_invite_joins_the_room() {
+        let mock = MockHomeserver::start();
+        let client = invite_synced_client(&mock).await;
+        // A room the client already knows joins through its own
+        // /rooms endpoint, not the address join.
+        mock.route_prefix(
+            "/_matrix/client/v3/rooms/",
+            200,
+            r#"{"room_id":"!party:example.org"}"#,
+        );
+
+        let room_id = accept_invite(&client, "!party:example.org").await.unwrap();
+        assert_eq!(room_id, "!party:example.org");
+
+        let joined = mock.requests_for("/_matrix/client/v3/rooms/");
+        assert_eq!(joined.len(), 1);
+        assert!(joined[0].path.ends_with("/join"), "{}", joined[0].path);
+    }
+
+    #[tokio::test]
+    async fn decline_invite_leaves_and_forgets_the_room() {
+        let mock = MockHomeserver::start();
+        let client = invite_synced_client(&mock).await;
+        mock.route_prefix("/_matrix/client/v3/rooms/", 200, "{}");
+
+        decline_invite(&client, "!party:example.org").await.unwrap();
+
+        let requests = mock.requests_for("/_matrix/client/v3/rooms/");
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].path.ends_with("/leave"), "{}", requests[0].path);
+        assert!(
+            requests[1].path.ends_with("/forget"),
+            "{}",
+            requests[1].path
+        );
     }
 }

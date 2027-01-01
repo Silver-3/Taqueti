@@ -112,7 +112,7 @@
 
 - [x] Create room (public/private, encrypted-by-default, name/topic/alias) — reference: `createRoom.ts` — element's dialog copy and defaults (private preset, guests allowed, invited history visibility for private rooms); joining by alias arrives with the directory bullet
 - [x] Room directory search + join by alias — element's spotlight's public-rooms tab: `POST /publicRooms` with a `generic_search_term` filter, paginated; join rides `POST /join/{roomIdOrAlias}` after the directory resolves an alias
-- [ ] Invites: accept/decline, preview inviter, decline with reason
+- [x] Invites: accept/decline, preview inviter — element's decline sends no reason, so "decline with reason" is the preview showing the inviter's reason behind element's View-message toggle
 - [ ] Member panel: list, roles, power levels; moderation (kick/ban/invite/remove) gated by power level
 - [ ] Room settings: name, topic, avatar, history visibility, guest access, aliases
 - [ ] Space creation + hierarchy editing

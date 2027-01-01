@@ -330,11 +330,13 @@ pub fn TimelineView(own_user: String) -> Element {
         |room| room.name.clone(),
     );
     let is_encrypted = selected.is_some_and(|room| room.is_encrypted);
-    // Element's intro warning skips public rooms; invited rooms cannot
-    // send state, so the prompt only offers its button for joined rooms.
+    // Invited rooms get the invite preview instead of the timeline, so
+    // they never reach the intro warning; element's version skips public
+    // rooms too.
+    let is_invite = selected.is_some_and(|room| room.is_invite);
     let encrypt_prompt = selected
         .filter(|room| !room.is_encrypted && !room.is_public)
-        .and_then(|room| room_id.as_ref().map(|id| (id.clone(), room.is_invite)));
+        .and_then(|_| room_id.clone());
 
     rsx! {
         div { class: "timeline",
@@ -347,62 +349,66 @@ pub fn TimelineView(own_user: String) -> Element {
             if let Some(message) = error {
                 p { class: "banner error", "{message}" }
             }
-            if let Some((room_id, is_invite)) = encrypt_prompt {
-                EncryptionPrompt { room_id, is_invite }
+            if let Some(room_id) = encrypt_prompt {
+                EncryptionPrompt { room_id }
             }
-            div {
-                id: "timeline-scroll",
-                class: "timeline-scroll",
-                onscroll: on_scroll,
-                match snapshot {
-                    None => rsx! {
-                        p { class: "empty-note muted", "Loading timeline…" }
-                    },
-                    Some(snapshot) if snapshot.events.is_empty() => rsx! {
-                        p { class: "empty-note muted", "No messages yet" }
-                    },
-                    Some(snapshot) => rsx! {
-                        for (index, event) in snapshot.events.iter().enumerate() {
-                            if let Some(label) = &event.date_separator {
-                                div { class: "date-separator",
-                                    span { "{label}" }
-                                }
-                            }
-                            // Element's unread divider sits above the
-                            // first event past the read marker.
-                            if snapshot.read_marker_event_id.as_deref() == Some(event.event_id.as_str()) {
-                                if index + 1 < snapshot.events.len() {
-                                    div { class: "read-marker",
-                                        span { "New messages" }
+            if is_invite {
+                InvitePreview {}
+            } else {
+                div {
+                    id: "timeline-scroll",
+                    class: "timeline-scroll",
+                    onscroll: on_scroll,
+                    match snapshot {
+                        None => rsx! {
+                            p { class: "empty-note muted", "Loading timeline…" }
+                        },
+                        Some(snapshot) if snapshot.events.is_empty() => rsx! {
+                            p { class: "empty-note muted", "No messages yet" }
+                        },
+                        Some(snapshot) => rsx! {
+                            for (index, event) in snapshot.events.iter().enumerate() {
+                                if let Some(label) = &event.date_separator {
+                                    div { class: "date-separator",
+                                        span { "{label}" }
                                     }
                                 }
-                            }
-                            match &event.content {
-                                Some(DisplayContent::System { summary }) => rsx! {
-                                    div { class: "system-line", "{summary}" }
-                                },
-                                Some(DisplayContent::Unknown {
-                                    event_type,
-                                    raw_json,
-                                }) => rsx! {
-                                    UnknownEventTile {
-                                        event_type: event_type.clone(),
-                                        raw_json: raw_json.clone(),
+                                // Element's unread divider sits above the
+                                // first event past the read marker.
+                                if snapshot.read_marker_event_id.as_deref() == Some(event.event_id.as_str()) {
+                                    if index + 1 < snapshot.events.len() {
+                                        div { class: "read-marker",
+                                            span { "New messages" }
+                                        }
                                     }
-                                },
-                                _ => MessageRow(event, &row_context),
+                                }
+                                match &event.content {
+                                    Some(DisplayContent::System { summary }) => rsx! {
+                                        div { class: "system-line", "{summary}" }
+                                    },
+                                    Some(DisplayContent::Unknown {
+                                        event_type,
+                                        raw_json,
+                                    }) => rsx! {
+                                        UnknownEventTile {
+                                            event_type: event_type.clone(),
+                                            raw_json: raw_json.clone(),
+                                        }
+                                    },
+                                    _ => MessageRow(event, &row_context),
+                                }
                             }
-                        }
-                    },
+                        },
+                    }
                 }
-            }
-            div { class: "typing-row", "{typing_text(&typing)}" }
-            ComposerView {}
-            if !*at_bottom.read() {
-                button {
-                    class: "jump-latest",
-                    onclick: on_jump,
-                    "{jump_label}"
+                div { class: "typing-row", "{typing_text(&typing)}" }
+                ComposerView {}
+                if !*at_bottom.read() {
+                    button {
+                        class: "jump-latest",
+                        onclick: on_jump,
+                        "{jump_label}"
+                    }
                 }
             }
         }
@@ -412,10 +418,9 @@ pub fn TimelineView(own_user: String) -> Element {
 /// Element's unencrypted-room warning: the bubble that nags rooms without
 /// end-to-end encryption. The link opens element's irreversible
 /// confirmation — once enabled, encryption cannot be disabled, and only
-/// messages sent afterwards get encrypted. Invited rooms cannot send
-/// state, so they get the warning without the button.
+/// messages sent afterwards get encrypted.
 #[component]
-fn EncryptionPrompt(room_id: String, is_invite: bool) -> Element {
+fn EncryptionPrompt(room_id: String) -> Element {
     let mut confirming = use_signal(|| false);
     let busy = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
@@ -447,15 +452,13 @@ fn EncryptionPrompt(room_id: String, is_invite: bool) -> Element {
                 span {
                     class: "encrypt-prompt-desc",
                     "Your private messages are normally encrypted, but this room isn't. Usually this is due to an unsupported device or method being used, like email invites. "
-                    if !is_invite {
-                        button {
-                            class: "link",
-                            onclick: move |_| {
-                                error.set(None);
-                                confirming.set(true);
-                            },
-                            "Enable encryption"
-                        }
+                    button {
+                        class: "link",
+                        onclick: move |_| {
+                            error.set(None);
+                            confirming.set(true);
+                        },
+                        "Enable encryption"
                     }
                 }
             }
@@ -1890,5 +1893,151 @@ fn typing_text(names: &[String]) -> String {
         [one] => format!("{one} is typing…"),
         [first, second] => format!("{first} and {second} are typing…"),
         _ => "Several people are typing…".to_string(),
+    }
+}
+
+/// Element's invite preview: element never peeks inside an invited room
+/// (a spam vector), so the invite replaces the timeline — who invited
+/// you, their reason behind a toggle, and the accept/decline buttons.
+/// Accepting refreshes the list and opens the now-joined timeline;
+/// declining heads home, as element does.
+#[component]
+fn InvitePreview() -> Element {
+    let data = use_context::<AppData>();
+    let mut details = use_signal(|| None::<ipc::InviteDetails>);
+    // The in-flight operation's label: "Joining…" or "Rejecting invite…".
+    let mut busy = use_signal(|| None::<String>);
+    let mut error = use_signal(|| None::<String>);
+    // Element hides the inviter's reason behind a toggle.
+    let mut show_reason = use_signal(|| false);
+    // Only the latest room's details land.
+    let mut fetch_seq = use_signal(|| 0u64);
+
+    // The selection drives the preview: switching rooms refetches.
+    let fetch_data = data;
+    use_effect(move || {
+        let seq = *fetch_seq.peek() + 1;
+        fetch_seq.set(seq);
+        let Some(room) = fetch_data.selected_room.read().clone() else {
+            return;
+        };
+        details.set(None);
+        error.set(None);
+        show_reason.set(false);
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = ipc::invite_details(&room).await;
+            if *fetch_seq.peek() != seq {
+                return;
+            }
+            match result {
+                Ok(resolved) => details.set(Some(resolved)),
+                Err(message) => error.set(Some(message)),
+            }
+        });
+    });
+
+    let mut accept_data = data;
+    let on_accept = Callback::new(move |_| {
+        let Some(room) = accept_data.selected_room.read().clone() else {
+            return;
+        };
+        busy.set(Some("Joining…".to_string()));
+        error.set(None);
+        wasm_bindgen_futures::spawn_local(async move {
+            match ipc::accept_invite(&room).await {
+                Ok(_) => {
+                    // The room flips to joined; refresh the list and
+                    // open its timeline.
+                    accept_data.reload().await;
+                    accept_data.select_room(&room).await;
+                }
+                Err(message) => {
+                    error.set(Some(message));
+                    busy.set(None);
+                }
+            }
+        });
+    });
+
+    let mut decline_data = data;
+    let on_decline = Callback::new(move |_| {
+        let Some(room) = decline_data.selected_room.read().clone() else {
+            return;
+        };
+        busy.set(Some("Rejecting invite…".to_string()));
+        error.set(None);
+        wasm_bindgen_futures::spawn_local(async move {
+            match ipc::decline_invite(&room).await {
+                Ok(()) => {
+                    // Element heads home; the refresh drops the room
+                    // from the list.
+                    decline_data.selected_room.set(None);
+                    decline_data.reload().await;
+                }
+                Err(message) => {
+                    error.set(Some(message));
+                    busy.set(None);
+                }
+            }
+        });
+    });
+
+    let details_now = details.read().clone();
+    let busy_now = busy.read().clone();
+    let error_now = error.read().clone();
+    let show_reason_now = *show_reason.read();
+    let room_name = data.selected_room.read().clone().and_then(|id| {
+        data.rooms
+            .read()
+            .iter()
+            .find(|room| room.room_id == id)
+            .map(|room| room.name.clone())
+    });
+    let title = match &room_name {
+        Some(name) => format!("Do you want to join {name}?"),
+        None => "Do you want to join this room?".to_string(),
+    };
+
+    rsx! {
+        div { class: "invite-preview",
+            h2 { "{title}" }
+            if let Some(resolved) = &details_now {
+                p {
+                    class: "muted",
+                    "Invited by {resolved.inviter_name.as_deref().unwrap_or(resolved.inviter_id.as_str())}"
+                }
+                p { class: "muted invite-inviter-id", "{resolved.inviter_id}" }
+                if let Some(reason) = &resolved.reason {
+                    if show_reason_now {
+                        p { class: "invite-reason", "{reason}" }
+                    } else {
+                        button {
+                            class: "link",
+                            onclick: move |_| show_reason.set(true),
+                            "View message"
+                        }
+                    }
+                }
+            }
+            if let Some(message) = &error_now {
+                p { class: "error", "{message}" }
+            }
+            div { class: "invite-actions",
+                button {
+                    disabled: busy_now.is_some(),
+                    onclick: on_accept,
+                    if busy_now.as_deref() == Some("Joining…") { "Joining…" } else { "Accept" }
+                }
+                button {
+                    disabled: busy_now.is_some(),
+                    onclick: on_decline,
+                    if busy_now.as_deref() == Some("Rejecting invite…") {
+                        "Rejecting invite…"
+                    } else {
+                        "Decline"
+                    }
+                }
+            }
+        }
     }
 }
