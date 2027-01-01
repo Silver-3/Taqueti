@@ -18,7 +18,7 @@ use taqueti_core::{
     devices::{self, SessionDevice},
     dms, encryption,
     markdown::MessageContent,
-    matrix_sdk::{Client, Room, RoomState, ruma, sync::RoomUpdate},
+    matrix_sdk::{AuthSession, Client, Room, RoomState, ruma, sync::RoomUpdate},
     media::{MediaQueue, MediaState},
     media_cache::MediaCache,
     members::{self, MemberInfo},
@@ -299,6 +299,11 @@ impl ShellState {
             .await
             .map_err(|source| source.to_string())?;
         session::save(self.secrets(), &persisted).map_err(|source| source.to_string())?;
+        attach_session_persistence(
+            &client,
+            self.secrets.clone(),
+            persisted.homeserver_url.clone(),
+        )?;
         self.set_client(Some(client));
 
         let info = SessionInfo::from_persisted(&persisted);
@@ -337,12 +342,56 @@ impl ShellState {
         let client = session::restore_client(&persisted, self.sdk_store_dir())
             .await
             .map_err(|source| source.to_string())?;
+        attach_session_persistence(
+            &client,
+            self.secrets.clone(),
+            persisted.homeserver_url.clone(),
+        )?;
         self.set_client(Some(client));
 
         let info = SessionInfo::from_persisted(&persisted);
         *self.session_info.lock().unwrap() = Some(info.clone());
         Ok(Some(info))
     }
+}
+
+/// Re-persist the client's current session into the keyring — the save
+/// half of the SDK's session callbacks.
+fn persist_client_session(
+    client: &Client,
+    secrets: &dyn SecretStore,
+    homeserver_url: &str,
+) -> Result<(), String> {
+    let Some(AuthSession::Matrix(session)) = client.session() else {
+        return Err("the client has no Matrix session to persist".to_string());
+    };
+    session::save(secrets, &PersistedSession::new(homeserver_url, session))
+        .map_err(|source| source.to_string())
+}
+
+/// Keep the keyring's session copy current. The SDK rotates tokens in
+/// memory only — a refresh the keyring never hears about leaves its copy
+/// stale, and the next restore dies on it — so `set_session_callbacks`
+/// hands the SDK a save hook that fires after every successful refresh.
+/// The reload half is never called on the Matrix auth path; it hands
+/// back the client's current tokens regardless.
+fn attach_session_persistence(
+    client: &Client,
+    secrets: Arc<dyn SecretStore>,
+    homeserver_url: String,
+) -> Result<(), String> {
+    client
+        .set_session_callbacks(
+            Box::new(|client: Client| {
+                client
+                    .session_tokens()
+                    .ok_or("the client is not signed in".into())
+            }),
+            Box::new(move |client: Client| {
+                persist_client_session(&client, &*secrets, &homeserver_url).map_err(Into::into)
+            }),
+        )
+        .map_err(|source| source.to_string())
 }
 
 /// Who is typing in a room, by display name — the `typing-update`
@@ -2547,5 +2596,38 @@ mod tests {
             state.secrets().get("session").unwrap().is_some(),
             "a live resume leaves the keyring alone"
         );
+    }
+
+    /// A client restored offline from [`STORED_SESSION`]; the homeserver
+    /// URL is a dead port on purpose — restoring needs no network.
+    async fn restored_client(dir: &tempfile::TempDir) -> (PersistedSession, Client) {
+        let persisted: PersistedSession = serde_json::from_str(STORED_SESSION).unwrap();
+        let client = session::restore_client(&persisted, &dir.path().join("sdk"))
+            .await
+            .unwrap();
+        (persisted, client)
+    }
+
+    #[tokio::test]
+    async fn persist_client_session_writes_the_clients_current_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (persisted, client) = restored_client(&dir).await;
+        let secrets = MemorySecretStore::default();
+
+        persist_client_session(&client, &secrets, &persisted.homeserver_url).unwrap();
+
+        assert_eq!(session::load(&secrets).unwrap(), Some(persisted));
+    }
+
+    #[tokio::test]
+    async fn session_persistence_attaches_once_per_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let (persisted, client) = restored_client(&dir).await;
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::default());
+
+        attach_session_persistence(&client, secrets.clone(), persisted.homeserver_url.clone())
+            .unwrap();
+        // The SDK's callback cells are one-shot: a second attach errors.
+        assert!(attach_session_persistence(&client, secrets, persisted.homeserver_url).is_err());
     }
 }

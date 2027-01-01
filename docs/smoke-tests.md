@@ -67,6 +67,15 @@ was perfectly healthy. **Fixed:** a resume over a live session returns the
 running session; only a fresh restore starts the sync loop. A reload now
 reconnects seamlessly.
 
+The same run showed the second half: the keyring only ever held the
+login-time tokens, while the SDK rotates tokens in memory on every
+refresh — on a server that expires access tokens quickly, the stored copy
+goes stale and the next restore dies on it. **Fixed:** the shell now
+registers the SDK's session-save callback, so every successful refresh
+re-persists the rotated tokens. Side note: this homeserver rejected a
+never-used refresh token ~9 minutes after issuing it — its token expiry
+config is unusually short and worth a server-side look.
+
 ### Run log — blank window: WebKitGTK DMABUF (resolved)
 
 Fully blank window while JS/IPC ran fine; Inspect Element opened nothing (the
