@@ -28,6 +28,10 @@ port 1420, so build once (`cargo tauri build`) and run the `taqueti`
 binary a second time under a different `XDG_CONFIG_HOME`; the config's
 `profile` key selects the data dir, and two instances must not share one.
 
+A fully blank window on Linux can be WebKitGTK's DMABUF renderer
+failing, not the app — run with `WEBKIT_DISABLE_DMABUF_RENDERER=1` (see
+the blank-window note in the Phase 4 section).
+
 ## Phase 4 — sync & room list
 
 Verified against a real homeserver that supports MSC4186 (sliding sync):
@@ -74,15 +78,32 @@ server-side — the first sync requests answered 401 UnknownToken and the
 refresh attempt 403 ("refresh token isn't valid anymore"). The sync loop
 classified it correctly (fatal; the loop gave up after one attempt, no
 reconnect storm), but the app had nowhere to go: the shell kept the dead
-client and the UI stayed on the signed-in view — rendering blank, a
-separate question still open — with no path back to sign-in.
+client and the UI stayed on the signed-in view with no path back to
+sign-in. (The window also rendered blank throughout — that turned out
+to be environmental, not this: see below.)
 
 Fixed: a fatal sync event now wipes the dead session's local traces (SDK
 store + keyring; no token invalidation — the server already rejects it,
 element-web's soft-logout semantics) and emits `session-ended`; the UI
-lands on the login screen with the reason in an error banner. Next run:
-confirm a stale session boots to the login screen with the reason, and
-that signing in again recovers from there.
+lands on the login screen with the reason in an error banner. The
+follow-up run confirmed the wipe — the UI's post-fatal space-tree fetch
+logged "not signed in" — but the live transition stayed unseen: the
+window was blank for an unrelated reason (next section). A fresh boot
+lands directly on the login screen (no stored session to resume); the
+`session-ended` live path still awaits a run that witnesses it.
+
+### Blank window — WebKitGTK's DMABUF renderer (environmental, resolved)
+
+Both runs above rendered a fully blank window: JS ran (the IPC logging
+reached the terminal) but nothing painted, and right-click → Inspect
+Element opened nothing. The cause was in the terminal, not the app:
+repeated "Failed to create GBM buffer of size 1000x700: Invalid
+argument" — WebKitGTK's DMABUF renderer failing to allocate GPU buffers
+on this machine's hybrid Intel/NVIDIA graphics under X11. An audit of
+the UI's boot path found no regression to chase. `cargo tauri dev`
+under `WEBKIT_DISABLE_DMABUF_RENDERER=1` renders normally (confirmed);
+`WEBKIT_DISABLE_COMPOSITING_MODE=1` is the fallback if DMABUF ever
+regresses elsewhere.
 
 ## Phase 5 — timeline & messaging (pending run)
 

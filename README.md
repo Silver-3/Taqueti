@@ -36,6 +36,8 @@ cargo tauri build           # release bundle
 cargo run -p taqueti-cli    # headless debug binary
 ```
 
+If the window renders blank on Linux while the app runs — typical on hybrid-GPU machines, where WebKitGTK's DMABUF renderer fails to allocate GPU buffers (`Failed to create GBM buffer ... Invalid argument` in the log) — run with `WEBKIT_DISABLE_DMABUF_RENDERER=1`.
+
 Logs rotate daily into `<data dir>/dev.taqueti/profiles/<profile>/logs/taqueti.log` — on Linux `~/.local/share/dev.taqueti/profiles/default/logs/` (or `$XDG_DATA_HOME/dev.taqueti/...`). `RUST_LOG` controls verbosity; the config's `logging.level` is the fallback when it is unset.
 
 ## Config & data
