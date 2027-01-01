@@ -23,11 +23,12 @@ counts.
 
 Chatting works: open a room and the timeline loads with message grouping,
 day separators, an unread divider, and reply quotes. Send messages with
-markdown (a preview shows exactly what will send), reply, edit, and react
-with emoji; your own sends show local echoes with sending/failed states
-and a retry button. Images and stickers render as media tiles: they
-download into a size-capped local cache behind a blurhash placeholder,
-with download progress and a retry button on failure. Clicking an image
+markdown (a preview shows exactly what will send), `/me` emotes, reply,
+edit, and react with emoji; your own sends show local echoes with
+sending/failed states and a retry button. Images and stickers render as
+media tiles: they download into a size-capped local cache behind a
+blurhash placeholder, with download progress and a retry button on
+failure. Clicking an image
 opens a full-screen lightbox: pan, zoom, rotate, arrow-key navigation
 across the room's images, and saving through the native file dialog.
 Videos play with native controls behind a poster, audio and voice

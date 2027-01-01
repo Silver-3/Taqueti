@@ -128,5 +128,10 @@ run should walk:
   filename as body. Cancelling the dialog leaves no trace. Break the
   send (offline): the echo fails with Retry, and retrying re-sends
   without re-uploading.
+- `/me waves` in the composer sends an emote: the echo and the sent
+  message read "* alice waves" with no `/me` in the body. A bare `/me`
+  or `/me ` sends as ordinary text. Editing your own emote loads
+  `/me waves` into the composer; saving keeps it an emote, and removing
+  the prefix turns the edit into plain text.
 - Cache cap: set `storage.media_cache_max_size_mib` low, restart, and
   confirm the oldest files are evicted (startup trim).

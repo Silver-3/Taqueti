@@ -21,10 +21,10 @@ use ruma::{
         room::{
             ImageInfo, MediaSource,
             message::{
-                AddMentions, AudioInfo, AudioMessageEventContent, FileInfo,
-                FileMessageEventContent, ForwardThread, ImageMessageEventContent, MessageType,
-                ReplyMetadata, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
-                VideoInfo, VideoMessageEventContent,
+                AddMentions, AudioInfo, AudioMessageEventContent, EmoteMessageEventContent,
+                FileInfo, FileMessageEventContent, ForwardThread, ImageMessageEventContent,
+                MessageType, ReplyMetadata, RoomMessageEventContent,
+                RoomMessageEventContentWithoutRelation, VideoInfo, VideoMessageEventContent,
             },
         },
     },
@@ -98,10 +98,11 @@ pub async fn send_text(
 ) -> Result<SendReceipt, SendError> {
     let txn_id = TransactionId::new();
     let txn_str = txn_id.to_string();
+    let (emote, text) = strip_command_prefix(text);
     let markdown = MessageContent::from_markdown(text);
-    let content = build_message_content(&markdown, reply_to)?;
+    let content = build_message_content(&markdown, emote, reply_to)?;
 
-    insert_echo(window, room, &txn_str, &markdown, reply_to).await;
+    insert_echo(window, room, &txn_str, &markdown, emote, reply_to).await;
 
     match room.send(content).with_transaction_id(txn_id).await {
         Ok(result) => {
@@ -138,29 +139,37 @@ pub async fn retry_send(
         .reply
         .as_ref()
         .map(|(event_id, sender)| ReplyTarget { event_id, sender });
-    // A media echo re-sends its uploaded attachment — the upload is not
-    // repeated; the same text as typed re-renders through the markdown
-    // path rather than reuse the stored HTML.
-    let content = if let Some(media) = &failed.media {
-        let source = media.source.as_ref().ok_or(SendError::MissingMedia)?;
-        let mimetype = media
-            .info
-            .mimetype
-            .clone()
-            .unwrap_or_else(|| "application/octet-stream".to_string());
-        apply_reply(
-            RoomMessageEventContent::new(media_content(
-                &failed.msgtype,
-                &failed.body,
-                &mimetype,
-                media.info.size,
-                source,
-            )),
-            reply_to,
-        )?
-    } else {
-        let markdown = MessageContent::from_markdown(&failed.body);
-        build_message_content(&markdown, reply_to)?
+    // An emote's body carries no prefix; markdown re-renders it. A
+    // media echo re-sends its uploaded attachment — the upload is not
+    // repeated. Plain text re-renders through the markdown path rather
+    // than reuse the stored HTML.
+    let content = match (failed.msgtype.as_str(), failed.media.as_ref()) {
+        ("m.emote", _) => {
+            let markdown = MessageContent::from_markdown(&failed.body);
+            build_message_content(&markdown, true, reply_to)?
+        }
+        (_, Some(media)) => {
+            let source = media.source.as_ref().ok_or(SendError::MissingMedia)?;
+            let mimetype = media
+                .info
+                .mimetype
+                .clone()
+                .unwrap_or_else(|| "application/octet-stream".to_string());
+            apply_reply(
+                RoomMessageEventContent::new(media_content(
+                    &failed.msgtype,
+                    &failed.body,
+                    &mimetype,
+                    media.info.size,
+                    source,
+                )),
+                reply_to,
+            )?
+        }
+        _ => {
+            let markdown = MessageContent::from_markdown(&failed.body);
+            build_message_content(&markdown, false, reply_to)?
+        }
     };
     let txn_id: OwnedTransactionId = failed.txn_id.as_str().into();
 
@@ -185,18 +194,46 @@ pub async fn retry_send(
     }
 }
 
-/// The event content for composer text: plain or HTML depending on
-/// whether markdown changed anything, plus the reply relation when
-/// replying.
+/// The event content for composer text: an emote or a text message,
+/// plain or HTML depending on whether markdown changed anything, plus
+/// the reply relation when replying.
 fn build_message_content(
     markdown: &MessageContent,
+    emote: bool,
     reply_to: Option<ReplyTarget<'_>>,
 ) -> Result<RoomMessageEventContent, SendError> {
-    let content = match markdown.formatted_body.as_deref() {
-        Some(html) => RoomMessageEventContent::text_html(&markdown.body, html),
-        None => RoomMessageEventContent::text_plain(&markdown.body),
+    let content = if emote {
+        let emote = match markdown.formatted_body.as_deref() {
+            Some(html) => EmoteMessageEventContent::html(&markdown.body, html),
+            None => EmoteMessageEventContent::plain(&markdown.body),
+        };
+        RoomMessageEventContent::new(MessageType::Emote(emote))
+    } else {
+        match markdown.formatted_body.as_deref() {
+            Some(html) => RoomMessageEventContent::text_html(&markdown.body, html),
+            None => RoomMessageEventContent::text_plain(&markdown.body),
+        }
     };
     apply_reply(content, reply_to)
+}
+
+/// Split the composer's command prefixes off the text, as element does:
+/// a leading `/me ` plus an argument turns the rest into an emote (a
+/// bare `/me ` is ordinary text, as element's editor treats it), and a
+/// leading `//` escapes one slash so the text keeps it. The checks run
+/// in this order, so `/me //hi` is an emote whose body is `/hi`.
+fn strip_command_prefix(text: &str) -> (bool, &str) {
+    let (emote, text) = match text.strip_prefix("/me ") {
+        Some(rest) if !rest.is_empty() => (true, rest),
+        _ => (false, text),
+    };
+    // One slash stays: `//word` displays as `/word`.
+    let text = if text.starts_with("//") {
+        &text[1..]
+    } else {
+        text
+    };
+    (emote, text)
 }
 
 /// Attach the reply relation to a message's content, when replying.
@@ -451,6 +488,7 @@ async fn insert_echo(
     room: &Room,
     txn_str: &str,
     markdown: &MessageContent,
+    emote: bool,
     reply_to: Option<ReplyTarget<'_>>,
 ) {
     let (sender, sender_name, sender_avatar_url) = echo_sender(room).await;
@@ -467,7 +505,7 @@ async fn insert_echo(
             sender_avatar_url,
             ts: now_millis(),
             content: WindowContent::Message {
-                msgtype: "m.text".to_string(),
+                msgtype: if emote { "m.emote" } else { "m.text" }.to_string(),
                 body: markdown.body.clone(),
                 formatted_body: markdown.formatted_body.clone(),
                 format: markdown.format.map(str::to_string),
@@ -501,13 +539,23 @@ async fn echo_sender(room: &Room) -> (String, String, Option<String>) {
 ///
 /// The SDK reads the target from the store to carry its mentions over, so
 /// the target must be the logged-in user's own message and already known
-/// to the client.
+/// to the client. A `/me ` prefix in the text turns the edit into an
+/// emote, as the composer loads emotes for editing.
 pub async fn send_edit(room: &Room, target_event_id: &str, text: &str) -> Result<(), SendError> {
     let target = parse_event_id(target_event_id)?;
+    let (emote, text) = strip_command_prefix(text);
     let markdown = MessageContent::from_markdown(text);
-    let new_content = match markdown.formatted_body.as_deref() {
-        Some(html) => RoomMessageEventContentWithoutRelation::text_html(&markdown.body, html),
-        None => RoomMessageEventContentWithoutRelation::text_plain(&markdown.body),
+    let new_content = if emote {
+        let emote = match markdown.formatted_body.as_deref() {
+            Some(html) => EmoteMessageEventContent::html(&markdown.body, html),
+            None => EmoteMessageEventContent::plain(&markdown.body),
+        };
+        RoomMessageEventContentWithoutRelation::new(MessageType::Emote(emote))
+    } else {
+        match markdown.formatted_body.as_deref() {
+            Some(html) => RoomMessageEventContentWithoutRelation::text_html(&markdown.body, html),
+            None => RoomMessageEventContentWithoutRelation::text_plain(&markdown.body),
+        }
     };
     let edit = room
         .make_edit_event(&target, EditedContent::RoomMessage(new_content))
@@ -897,6 +945,39 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn editing_an_emote_keeps_it_an_emote() {
+        let mock = MockHomeserver::start();
+        mock.route(SYNC_PATH, 200, EDIT_SYNC);
+        mock.route_prefix(SEND_PREFIX, 200, r#"{"event_id":"$edit2"}"#);
+        route_plaintext(&mock, "!general:example.org");
+        let client = signed_in_client(&mock.base_url()).await;
+        client.sync_once(SyncSettings::default()).await.unwrap();
+        let room = client
+            .get_room(&ruma::RoomId::parse("!general:example.org").unwrap())
+            .unwrap();
+
+        // The edit composer loads emotes with their `/me ` prefix; the
+        // edit strips it and keeps the emote msgtype.
+        send_edit(&room, "$emote1", "/me waves **quickly**")
+            .await
+            .unwrap();
+
+        let requests = mock.requests_for(SEND_PREFIX);
+        assert_eq!(requests.len(), 1);
+        let body = json_body(&requests[0]);
+        let new_content = &body["m.new_content"];
+        assert_eq!(new_content["msgtype"], "m.emote");
+        assert_eq!(new_content["body"], "waves **quickly**");
+        assert_eq!(
+            new_content["formatted_body"],
+            "waves <strong>quickly</strong>"
+        );
+        // The outer body carries the replacement fallback, as ruma's
+        // replacement builder does for every edit.
+        assert_eq!(body["body"], "* waves **quickly**");
+    }
+
     /// The target of an edit must be the logged-in user's own message,
     /// already in the store.
     const EDIT_SYNC: &str = r#"{
@@ -917,7 +998,11 @@ mod tests {
                         {"type": "m.room.message",
                          "content": {"msgtype": "m.text", "body": "original"},
                          "event_id": "$orig1", "sender": "@alice:example.org",
-                         "origin_server_ts": 2000}
+                         "origin_server_ts": 2000},
+                        {"type": "m.room.message",
+                         "content": {"msgtype": "m.emote", "body": "waves"},
+                         "event_id": "$emote1", "sender": "@alice:example.org",
+                         "origin_server_ts": 2001}
                     ], "limited": false},
                     "unread_notifications": {"highlight_count": 0, "notification_count": 0}
                 }
@@ -1150,6 +1235,72 @@ mod tests {
         assert_eq!(msgtype("report.pdf"), "m.file");
         // An extensionless name is an unknown type: a plain file.
         assert_eq!(msgtype("archive"), "m.file");
+    }
+
+    #[test]
+    fn command_prefixes_strip_like_element() {
+        assert_eq!(strip_command_prefix("/me waves"), (true, "waves"));
+        // The prefix needs its space and an argument: a bare `/me` or
+        // `/me ` is ordinary text.
+        assert_eq!(strip_command_prefix("/me"), (false, "/me"));
+        assert_eq!(strip_command_prefix("/me "), (false, "/me "));
+        // `//` escapes one slash.
+        assert_eq!(strip_command_prefix("//hello"), (false, "/hello"));
+        // The emote check runs first, so an escaped slash stays inside
+        // the emote's body.
+        assert_eq!(strip_command_prefix("/me //hello"), (true, "/hello"));
+        assert_eq!(strip_command_prefix("hello"), (false, "hello"));
+    }
+
+    #[tokio::test]
+    async fn an_emote_sends_without_its_prefix_and_retries_as_one() {
+        let mock = MockHomeserver::start();
+        // A permanent error, not a 5xx: the SDK retries those with
+        // backoff for minutes, which would hang the test.
+        mock.route_prefix(
+            SEND_PREFIX,
+            403,
+            r#"{"errcode":"M_FORBIDDEN","error":"nope"}"#,
+        );
+        let (_client, room, mut window) = synced_room(&mock).await;
+
+        send_text(&mut window, &room, "/me waves", None)
+            .await
+            .unwrap_err();
+        let txn = echo_txn_of(&mock);
+
+        // The echo carries the stripped body under the emote msgtype.
+        let snapshot = window.snapshot(None);
+        let echo = snapshot
+            .events
+            .iter()
+            .find(|event| event.event_id == echo_id(&txn))
+            .expect("echo in snapshot");
+        assert_eq!(
+            echo.content,
+            Some(crate::timeline::DisplayContent::Message {
+                msgtype: "m.emote".to_string(),
+                body: "waves".to_string(),
+                formatted_body: None,
+                format: None,
+                media: None,
+            })
+        );
+
+        // The server recovers: the most recently registered prefix wins.
+        mock.route_prefix(SEND_PREFIX, 200, r#"{"event_id":"$emote1"}"#);
+        let receipt = retry_send(&mut window, &room, &echo_id(&txn))
+            .await
+            .unwrap();
+
+        // The retry re-renders the body as an emote — no `/me` prefix
+        // in the stored body to strip again.
+        let requests = mock.requests_for(SEND_PREFIX);
+        assert_eq!(requests.len(), 2);
+        let body = json_body(&requests[1]);
+        assert_eq!(body["msgtype"], "m.emote");
+        assert_eq!(body["body"], "waves");
+        assert_eq!(receipt.event_id, "$emote1");
     }
 
     /// The transaction ID of the one send request the mock saw.

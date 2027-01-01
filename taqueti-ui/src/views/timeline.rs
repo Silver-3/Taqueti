@@ -73,7 +73,7 @@ pub fn TimelineView(own_user: String) -> Element {
             event_id: event.event_id.clone(),
             sender: event.sender.clone(),
             sender_name: event.sender_name.clone(),
-            body: message_body(&event),
+            body: edit_body(&event),
         }));
         edit_data.reply_target.set(None);
         picker_open.set(None);
@@ -1380,6 +1380,18 @@ fn message_body(event: &DisplayEvent) -> String {
     match &event.content {
         Some(DisplayContent::Message { body, .. }) => body.clone(),
         _ => String::new(),
+    }
+}
+
+/// The message's body for the composer's edit mode: an emote carries
+/// the `/me ` prefix back, so saving the edit keeps the emote msgtype
+/// (element loads emotes for editing the same way).
+fn edit_body(event: &DisplayEvent) -> String {
+    match &event.content {
+        Some(DisplayContent::Message { msgtype, body, .. }) if msgtype == "m.emote" => {
+            format!("/me {body}")
+        }
+        _ => message_body(event),
     }
 }
 
