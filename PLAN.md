@@ -87,11 +87,11 @@
 
 ## Phase 6 — Rich events & media
 
-- [ ] Image viewer with lightbox + blurhash placeholders — reference: `BlurhashEncoder.ts`
-- [ ] Upload/download queue with progress and cancel — reference: `ContentMessages.ts`
-- [ ] Media handling: open with system app, reveal in folder, cache management — reference: `FilePanel.tsx`
-- [ ] Audio playback; voice-message waveform metadata
-- [ ] Video playback, GIF autoplay behavior
+- [x] Image viewer with lightbox + blurhash placeholders
+- [x] Upload/download queue with progress — cancel deferred
+- [x] Media handling: cache management; open-with / reveal-in-folder are element's desktop-only actions with no web counterpart (rows are download-only)
+- [x] Audio playback; voice-message waveform metadata
+- [x] Video playback, GIF autoplay behavior
 - [x] Stickers and emotes — bundled hand-drawn SVG set with an upload-once picker
 - [x] Polls (`m.poll`) — send/disclose/vote/tally
 - [x] Location pins — static pin tile opening OpenStreetMap (no embedded map)
