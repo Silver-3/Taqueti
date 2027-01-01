@@ -11,6 +11,8 @@ chrono = { workspace = true }
 comrak = { workspace = true }
 keyring = { workspace = true }
 matrix-sdk = { workspace = true }
+mime = { workspace = true }
+mime_guess = { workspace = true }
 ruma = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }

@@ -338,6 +338,12 @@ pub struct FailedEcho {
     /// The message text as typed; a retry renders it through the
     /// markdown path again.
     pub body: String,
+    /// The echoed message's msgtype; a media msgtype's retry resends
+    /// its attachment instead of re-rendering text.
+    pub msgtype: String,
+    /// A media echo's attachment — the uploaded file's source and info
+    /// — which the retry re-sends without uploading again.
+    pub media: Option<WindowMedia>,
     /// The replied-to event's ID and sender, when the message was a
     /// reply.
     pub reply: Option<(String, String)>,
@@ -512,7 +518,13 @@ impl TimelineWindow {
         })?;
         // Echoes are messages; anything else under an echo ID is not
         // retryable.
-        let WindowContent::Message { body, .. } = &event.content else {
+        let WindowContent::Message {
+            msgtype,
+            body,
+            media,
+            ..
+        } = &event.content
+        else {
             return None;
         };
         let txn_id = event.event_id.strip_prefix("txn:")?.to_string();
@@ -525,6 +537,8 @@ impl TimelineWindow {
         Some(FailedEcho {
             txn_id,
             body: body.clone(),
+            msgtype: msgtype.clone(),
+            media: media.as_deref().cloned(),
             reply,
         })
     }
@@ -1775,6 +1789,8 @@ mod tests {
         let failed = window.failed_echo("txn:abc123").expect("failed echo");
         assert_eq!(failed.txn_id, "abc123");
         assert_eq!(failed.body, "hello");
+        assert_eq!(failed.msgtype, "m.text");
+        assert!(failed.media.is_none());
         assert_eq!(
             failed.reply,
             Some(("$1".to_string(), "@bob:example.org".to_string()))

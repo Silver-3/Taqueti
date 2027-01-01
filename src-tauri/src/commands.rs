@@ -218,6 +218,15 @@ pub struct TypingUpdate {
     pub names: Vec<String>,
 }
 
+/// One upload's byte progress — the `upload-update` event's payload.
+#[derive(Debug, Clone, Serialize)]
+pub struct UploadUpdate {
+    pub room_id: String,
+    pub filename: String,
+    pub received: usize,
+    pub total: usize,
+}
+
 /// The selected room's live timeline: its window plus the signal that
 /// ends its observer when the room is deselected.
 struct Selection {
@@ -317,6 +326,28 @@ impl TimelineHub {
         let outcome = {
             let mut window = selection.window.lock().await;
             sending::send_text(&mut window, &room, text, reply_to).await
+        };
+        Self::emit(app, &selection, &room).await;
+        outcome.map(|_| ()).map_err(|source| source.to_string())
+    }
+
+    /// Upload and send one picked file in the selected room, reporting
+    /// byte progress through `progress` as the upload leaves.
+    async fn send_media(
+        &self,
+        app: &tauri::AppHandle,
+        client: &Client,
+        file: sending::MediaFile,
+        reply_to: Option<ReplyTarget<'_>>,
+        progress: Option<tokio::sync::mpsc::UnboundedSender<sending::UploadProgress>>,
+    ) -> Result<(), String> {
+        let selection = self.selected().ok_or("no room is selected")?;
+        let room = Self::room(client, &selection.room_id)?;
+        // The echo lands in the window whether the send succeeds or
+        // fails; emit either way so the UI sees the outcome at once.
+        let outcome = {
+            let mut window = selection.window.lock().await;
+            sending::send_media(&mut window, &room, file, reply_to, progress).await
         };
         Self::emit(app, &selection, &room).await;
         outcome.map(|_| ()).map_err(|source| source.to_string())
@@ -667,6 +698,122 @@ pub async fn retry_message(
         .timelines
         .retry_message(&app, &client, &echo_event_id)
         .await
+}
+
+/// Pick files and send them as media messages: the native open dialog
+/// chooses, each picked file uploads and sends in turn, and the
+/// timeline's echoes carry the outcomes. Byte progress goes out as
+/// `upload-update` events while the uploads run.
+#[tauri::command]
+pub async fn upload_media(
+    app: tauri::AppHandle,
+    state: State<'_, ShellState>,
+    reply_event_id: Option<String>,
+    reply_sender: Option<String>,
+) -> Result<(), String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let client = state.client().ok_or("not signed in")?;
+    let selection = state.timelines.selected().ok_or("no room is selected")?;
+    let reply_to = match (&reply_event_id, &reply_sender) {
+        (Some(event_id), Some(sender)) => Some(ReplyTarget { event_id, sender }),
+        _ => None,
+    };
+
+    // The dialog's answer arrives through a callback; bridge it into
+    // this command with a oneshot, as the save dialog does.
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .add_filter(
+            "Media",
+            &[
+                "png", "jpg", "jpeg", "gif", "webp", "svg", "mp4", "webm", "mov", "mkv", "ogv",
+                "mp3", "ogg", "wav", "m4a", "flac", "aac",
+            ],
+        )
+        .add_filter(
+            "Files",
+            &[
+                "pdf", "zip", "tar", "gz", "bz2", "7z", "txt", "md", "csv", "json", "doc", "docx",
+                "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf",
+            ],
+        )
+        .pick_files(move |chosen| {
+            let _ = sender.send(chosen);
+        });
+    let Some(paths) = receiver
+        .await
+        .map_err(|_| "the file dialog failed".to_string())?
+    else {
+        return Ok(()); // the user cancelled
+    };
+    if paths.is_empty() {
+        return Ok(());
+    }
+
+    // Forward the uploads' byte progress to the UI until they end.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<sending::UploadProgress>();
+    let room_id = selection.room_id.clone();
+    let app_emit = app.clone();
+    let pump = tauri::async_runtime::spawn(async move {
+        // The receiver closes once every send has dropped its sender.
+        while let Some(update) = rx.recv().await {
+            let _ = app_emit.emit(
+                "upload-update",
+                &UploadUpdate {
+                    room_id: room_id.clone(),
+                    filename: update.filename,
+                    received: update.received,
+                    total: update.total,
+                },
+            );
+        }
+    });
+
+    // Each picked file uploads and sends on its own; a failure stops
+    // the rest — the failed file's echo (or, when the upload itself
+    // failed, the command's error) says why.
+    let mut outcome = Ok(());
+    for chosen in &paths {
+        let path = match chosen.clone().into_path() {
+            Ok(path) => path,
+            Err(source) => {
+                outcome = Err(source.to_string());
+                break;
+            }
+        };
+        let Some(filename) = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            outcome = Err("the picked path has no filename".to_string());
+            break;
+        };
+        let data = match std::fs::read(&path) {
+            Ok(data) => data,
+            Err(source) => {
+                outcome = Err(format!("couldn't read {}: {source}", path.display()));
+                break;
+            }
+        };
+        if let Err(source) = state
+            .timelines
+            .send_media(
+                &app,
+                &client,
+                sending::MediaFile { filename, data },
+                reply_to,
+                Some(tx.clone()),
+            )
+            .await
+        {
+            outcome = Err(source);
+            break;
+        }
+    }
+    pump.abort();
+    outcome
 }
 
 /// React to an event in the selected room; the reaction reaches the

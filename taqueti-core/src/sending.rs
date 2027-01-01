@@ -10,23 +10,31 @@
 
 use matrix_sdk::{Room, room::Receipts, room::edit::EditedContent};
 use ruma::{
-    EventId, OwnedTransactionId, TransactionId, UserId,
+    EventId, OwnedTransactionId, TransactionId, UInt, UserId,
     api::client::receipt::create_receipt::v3::ReceiptType,
+    assign,
     events::{
         fully_read::FullyReadEventContent,
         reaction::ReactionEventContent,
         receipt::ReceiptThread,
         relation::Annotation,
-        room::message::{
-            AddMentions, ForwardThread, ReplyMetadata, RoomMessageEventContent,
-            RoomMessageEventContentWithoutRelation,
+        room::{
+            ImageInfo, MediaSource,
+            message::{
+                AddMentions, AudioInfo, AudioMessageEventContent, FileInfo,
+                FileMessageEventContent, ForwardThread, ImageMessageEventContent, MessageType,
+                ReplyMetadata, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
+                VideoInfo, VideoMessageEventContent,
+            },
         },
     },
 };
+use tokio::sync::mpsc;
 
 use crate::markdown::MessageContent;
 use crate::timeline::{
-    EchoState, TimelineWindow, WindowContent, WindowEvent, WindowRelation, echo_id, now_millis,
+    EchoState, MediaInfo, TimelineWindow, WindowContent, WindowEvent, WindowMedia, WindowRelation,
+    echo_id, now_millis,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -39,6 +47,25 @@ pub enum SendError {
     InvalidEventId(String),
     #[error("{0} is not a failed send")]
     UnknownEcho(String),
+    #[error("the failed echo's media carries no file")]
+    MissingMedia,
+}
+
+/// A file the user picked for upload: its name and bytes. The name's
+/// extension picks the mimetype, and the mimetype the message's
+/// msgtype — an unknown type is a plain file.
+#[derive(Debug, Clone)]
+pub struct MediaFile {
+    pub filename: String,
+    pub data: Vec<u8>,
+}
+
+/// One upload's byte progress, for the UI's upload row.
+#[derive(Debug, Clone)]
+pub struct UploadProgress {
+    pub filename: String,
+    pub received: usize,
+    pub total: usize,
 }
 
 /// What a completed message send produced.
@@ -107,14 +134,34 @@ pub async fn retry_send(
     let failed = window
         .failed_echo(echo_event_id)
         .ok_or_else(|| SendError::UnknownEcho(echo_event_id.to_string()))?;
-    // The same text as typed renders the same message: re-render through
-    // the markdown path rather than reuse the stored HTML.
-    let markdown = MessageContent::from_markdown(&failed.body);
     let reply_to = failed
         .reply
         .as_ref()
         .map(|(event_id, sender)| ReplyTarget { event_id, sender });
-    let content = build_message_content(&markdown, reply_to)?;
+    // A media echo re-sends its uploaded attachment — the upload is not
+    // repeated; the same text as typed re-renders through the markdown
+    // path rather than reuse the stored HTML.
+    let content = if let Some(media) = &failed.media {
+        let source = media.source.as_ref().ok_or(SendError::MissingMedia)?;
+        let mimetype = media
+            .info
+            .mimetype
+            .clone()
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        apply_reply(
+            RoomMessageEventContent::new(media_content(
+                &failed.msgtype,
+                &failed.body,
+                &mimetype,
+                media.info.size,
+                source,
+            )),
+            reply_to,
+        )?
+    } else {
+        let markdown = MessageContent::from_markdown(&failed.body);
+        build_message_content(&markdown, reply_to)?
+    };
     let txn_id: OwnedTransactionId = failed.txn_id.as_str().into();
 
     window.set_echo_state(&failed.txn_id, EchoState::Sending);
@@ -145,24 +192,255 @@ fn build_message_content(
     markdown: &MessageContent,
     reply_to: Option<ReplyTarget<'_>>,
 ) -> Result<RoomMessageEventContent, SendError> {
-    let mut content = match markdown.formatted_body.as_deref() {
+    let content = match markdown.formatted_body.as_deref() {
         Some(html) => RoomMessageEventContent::text_html(&markdown.body, html),
         None => RoomMessageEventContent::text_plain(&markdown.body),
     };
-    if let Some(target) = reply_to {
-        let event_id = parse_event_id(target.event_id)?;
-        let sender = UserId::parse(target.sender)
-            .map_err(|error| SendError::InvalidEventId(error.to_string()))?;
-        // Threads are not rendered yet, so the original's thread relation
-        // is not forwarded; the reply relation carries no mention, as in
-        // element.
-        content = content.make_reply_to(
-            ReplyMetadata::new(&event_id, &sender, None),
-            ForwardThread::No,
-            AddMentions::No,
-        );
+    apply_reply(content, reply_to)
+}
+
+/// Attach the reply relation to a message's content, when replying.
+fn apply_reply(
+    content: RoomMessageEventContent,
+    reply_to: Option<ReplyTarget<'_>>,
+) -> Result<RoomMessageEventContent, SendError> {
+    let Some(target) = reply_to else {
+        return Ok(content);
+    };
+    let event_id = parse_event_id(target.event_id)?;
+    let sender = UserId::parse(target.sender)
+        .map_err(|error| SendError::InvalidEventId(error.to_string()))?;
+    // Threads are not rendered yet, so the original's thread relation
+    // is not forwarded; the reply relation carries no mention, as in
+    // element.
+    Ok(content.make_reply_to(
+        ReplyMetadata::new(&event_id, &sender, None),
+        ForwardThread::No,
+        AddMentions::No,
+    ))
+}
+
+/// Send a picked file as a media message: upload it, echo it into the
+/// window, and send. The echo carries the uploaded file's source and
+/// info, so the timeline renders it like the server's copy will. Byte
+/// progress goes to `progress` as the upload leaves, until the send
+/// ends.
+pub async fn send_media(
+    window: &mut TimelineWindow,
+    room: &Room,
+    file: MediaFile,
+    reply_to: Option<ReplyTarget<'_>>,
+    progress: Option<mpsc::UnboundedSender<UploadProgress>>,
+) -> Result<SendReceipt, SendError> {
+    let mimetype = mime_guess::from_path(&file.filename).first_or_octet_stream();
+    let msgtype = msgtype_for_mimetype(&mimetype);
+    let size = file.data.len();
+    let client = room.client();
+
+    // Encrypted rooms upload an AES-CTR encrypted copy, as element
+    // does; the room's encryption state picks the path.
+    let source = if room.latest_encryption_state().await?.is_encrypted() {
+        let mut cursor = std::io::Cursor::new(file.data.as_slice());
+        let mut upload = client.upload_encrypted_file(&mut cursor);
+        let pump = progress.map(|tx| {
+            spawn_progress_pump(
+                upload.subscribe_to_send_progress(),
+                tx,
+                file.filename.clone(),
+            )
+        });
+        let encrypted = upload.await?;
+        if let Some(pump) = pump {
+            pump.abort();
+        }
+        MediaSource::Encrypted(Box::new(encrypted))
+    } else {
+        let mut upload = client.media().upload(&mimetype, file.data, None);
+        let pump = progress.map(|tx| {
+            spawn_progress_pump(
+                upload.subscribe_to_send_progress(),
+                tx,
+                file.filename.clone(),
+            )
+        });
+        let response = upload.await?;
+        if let Some(pump) = pump {
+            pump.abort();
+        }
+        MediaSource::Plain(response.content_uri)
+    };
+
+    let txn_id = TransactionId::new();
+    let txn_str = txn_id.to_string();
+    let mimetype = mimetype.essence_str().to_string();
+    let content = apply_reply(
+        RoomMessageEventContent::new(media_content(
+            msgtype,
+            &file.filename,
+            &mimetype,
+            Some(size as u64),
+            &source,
+        )),
+        reply_to,
+    )?;
+
+    insert_media_echo(
+        window,
+        room,
+        &txn_str,
+        msgtype,
+        &file.filename,
+        size,
+        &mimetype,
+        &source,
+        reply_to,
+    )
+    .await;
+
+    match room.send(content).with_transaction_id(txn_id).await {
+        Ok(result) => {
+            window.set_echo_state(&txn_str, EchoState::Sent);
+            Ok(SendReceipt {
+                txn_id: txn_str,
+                event_id: result.response.event_id.to_string(),
+            })
+        }
+        Err(error) => {
+            window.set_echo_state(
+                &txn_str,
+                EchoState::Failed {
+                    error: error.to_string(),
+                },
+            );
+            Err(SendError::Sdk(error))
+        }
     }
-    Ok(content)
+}
+
+/// The msgtype a mimetype picks: image, video, and audio types map to
+/// their message kinds; everything else is a plain file.
+fn msgtype_for_mimetype(mimetype: &mime::Mime) -> &'static str {
+    match mimetype.type_().as_str() {
+        "image" => "m.image",
+        "video" => "m.video",
+        "audio" => "m.audio",
+        _ => "m.file",
+    }
+}
+
+/// The message content for an uploaded file: the filename as body
+/// (body-as-caption, MSC2530, with no caption to carry) and the info
+/// block with the mimetype and size.
+fn media_content(
+    msgtype: &str,
+    body: &str,
+    mimetype: &str,
+    size: Option<u64>,
+    source: &MediaSource,
+) -> MessageType {
+    let size = size.map(UInt::new_wrapping);
+    match msgtype {
+        "m.image" => {
+            let info = assign!(ImageInfo::new(), { mimetype: Some(mimetype.to_string()), size });
+            MessageType::Image(assign!(
+                ImageMessageEventContent::new(body.to_string(), source.clone()),
+                { info: Some(Box::new(info)) }
+            ))
+        }
+        "m.video" => {
+            let info = assign!(VideoInfo::new(), { mimetype: Some(mimetype.to_string()), size });
+            MessageType::Video(assign!(
+                VideoMessageEventContent::new(body.to_string(), source.clone()),
+                { info: Some(Box::new(info)) }
+            ))
+        }
+        "m.audio" => {
+            let info = assign!(AudioInfo::new(), { mimetype: Some(mimetype.to_string()), size });
+            MessageType::Audio(assign!(
+                AudioMessageEventContent::new(body.to_string(), source.clone()),
+                { info: Some(Box::new(info)) }
+            ))
+        }
+        _ => {
+            let info = assign!(FileInfo::new(), { mimetype: Some(mimetype.to_string()), size });
+            MessageType::File(assign!(
+                FileMessageEventContent::new(body.to_string(), source.clone()),
+                { info: Some(Box::new(info)) }
+            ))
+        }
+    }
+}
+
+/// Forward an upload's byte progress until the upload's handle is
+/// aborted or the UI stops listening.
+fn spawn_progress_pump(
+    mut subscriber: matrix_sdk::Subscriber<matrix_sdk::TransmissionProgress>,
+    tx: mpsc::UnboundedSender<UploadProgress>,
+    filename: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(progress) = subscriber.next().await {
+            let update = UploadProgress {
+                filename: filename.clone(),
+                received: progress.current,
+                total: progress.total,
+            };
+            if tx.send(update).is_err() {
+                break;
+            }
+        }
+    })
+}
+
+/// The local echo of an upload: the message as it will send — the
+/// filename as body, the attachment's source and info — under the echo
+/// ID, in `Sending` state.
+#[allow(clippy::too_many_arguments)]
+async fn insert_media_echo(
+    window: &mut TimelineWindow,
+    room: &Room,
+    txn_str: &str,
+    msgtype: &str,
+    filename: &str,
+    size: usize,
+    mimetype: &str,
+    source: &MediaSource,
+    reply_to: Option<ReplyTarget<'_>>,
+) {
+    let (sender, sender_name, sender_avatar_url) = echo_sender(room).await;
+    let relation = reply_to.map(|target| WindowRelation::Reply {
+        target: target.event_id.to_string(),
+        sender: Some(target.sender.to_string()),
+    });
+    window.append_live(
+        WindowEvent {
+            event_id: echo_id(txn_str),
+            sender,
+            sender_name,
+            sender_avatar_url,
+            ts: now_millis(),
+            content: WindowContent::Message {
+                msgtype: msgtype.to_string(),
+                body: filename.to_string(),
+                formatted_body: None,
+                format: None,
+                media: Some(Box::new(WindowMedia {
+                    source: Some(source.clone()),
+                    thumbnail: None,
+                    info: MediaInfo {
+                        mimetype: Some(mimetype.to_string()),
+                        size: Some(size as u64),
+                        filename: Some(filename.to_string()),
+                        ..MediaInfo::default()
+                    },
+                    geo_uri: None,
+                })),
+            },
+            relation,
+            echo: Some(EchoState::Sending),
+        },
+        None,
+    );
 }
 
 /// The local echo: the message as typed, under the echo ID, in `Sending`
@@ -295,6 +573,20 @@ mod tests {
     const TYPING_PREFIX: &str = "/_matrix/client/v3/rooms/!general:example.org/typing/";
     const RECEIPT_PREFIX: &str = "/_matrix/client/v3/rooms/!general:example.org/receipt/";
     const READ_MARKERS_PATH: &str = "/_matrix/client/v3/rooms/!general:example.org/read_markers";
+    const MEDIA_CONFIG_PATH: &str = "/_matrix/client/v1/media/config";
+    const MEDIA_UPLOAD_PATH: &str = "/_matrix/media/v3/upload";
+
+    /// Route an upload's prerequisites: the server's size limit — the
+    /// SDK checks it before every upload — and the upload endpoint
+    /// answering with a URI.
+    fn route_uploads(mock: &MockHomeserver, content_uri: &str) {
+        mock.route(MEDIA_CONFIG_PATH, 200, r#"{"m.upload.size":10485760}"#);
+        mock.route(
+            MEDIA_UPLOAD_PATH,
+            200,
+            &format!(r#"{{"content_uri":"{content_uri}"}}"#),
+        );
+    }
 
     /// A joined room with the logged-in user alice and bob.
     const ROOM_SYNC: &str = r#"{
@@ -729,6 +1021,136 @@ mod tests {
             }
         }
     }"#;
+
+    #[tokio::test]
+    async fn send_media_uploads_an_image_and_echoes_it() {
+        let mock = MockHomeserver::start();
+        route_uploads(&mock, "mxc://example.org/uploaded1");
+        mock.route_prefix(SEND_PREFIX, 200, r#"{"event_id":"$sent1"}"#);
+        let (_client, room, mut window) = synced_room(&mock).await;
+
+        let receipt = send_media(
+            &mut window,
+            &room,
+            MediaFile {
+                filename: "cat.png".to_string(),
+                data: b"pixels".to_vec(),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt.event_id, "$sent1");
+
+        // The file went to the media upload endpoint.
+        assert_eq!(mock.requests_for(MEDIA_UPLOAD_PATH).len(), 1);
+
+        // The send carried the image content: the filename as body
+        // (body-as-caption), the uploaded URI, and the file's mimetype
+        // and size.
+        let requests = mock.requests_for(SEND_PREFIX);
+        assert_eq!(requests.len(), 1);
+        let body = json_body(&requests[0]);
+        assert_eq!(body["msgtype"], "m.image");
+        assert_eq!(body["body"], "cat.png");
+        assert_eq!(body["url"], "mxc://example.org/uploaded1");
+        assert_eq!(body["info"]["mimetype"], "image/png");
+        assert_eq!(body["info"]["size"], serde_json::json!(6));
+
+        // The echo renders as the image message the server will confirm.
+        assert_eq!(
+            echo_display(&window, &receipt.txn_id),
+            Some(SendState::Sent)
+        );
+        let snapshot = window.snapshot(None);
+        let echo = snapshot
+            .events
+            .iter()
+            .find(|event| event.event_id == echo_id(&receipt.txn_id))
+            .expect("echo in snapshot");
+        let Some(crate::timeline::DisplayContent::Message {
+            msgtype,
+            body,
+            media,
+            ..
+        }) = &echo.content
+        else {
+            panic!("the echo is a message");
+        };
+        assert_eq!(msgtype, "m.image");
+        assert_eq!(body, "cat.png");
+        let media = media.as_ref().expect("the echo carries media");
+        assert_eq!(media.url.as_deref(), Some("mxc://example.org/uploaded1"));
+        assert_eq!(media.mimetype.as_deref(), Some("image/png"));
+        assert_eq!(media.size, Some(6));
+        assert_eq!(media.filename.as_deref(), Some("cat.png"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_media_send_retries_without_reuploading() {
+        let mock = MockHomeserver::start();
+        route_uploads(&mock, "mxc://example.org/uploaded2");
+        // A permanent error, not a 5xx: the SDK retries those with
+        // backoff for minutes, which would hang the test.
+        mock.route_prefix(
+            SEND_PREFIX,
+            403,
+            r#"{"errcode":"M_FORBIDDEN","error":"nope"}"#,
+        );
+        let (_client, room, mut window) = synced_room(&mock).await;
+
+        send_media(
+            &mut window,
+            &room,
+            MediaFile {
+                filename: "notes.txt".to_string(),
+                data: b"hello".to_vec(),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        let txn = echo_txn_of(&mock);
+
+        // The echo failed with its attachment intact.
+        match echo_display(&window, &txn) {
+            Some(SendState::Failed { error }) => assert!(!error.is_empty()),
+            other => panic!("expected a failed echo, got {other:?}"),
+        }
+
+        // The server recovers: the most recently registered prefix wins.
+        mock.route_prefix(SEND_PREFIX, 200, r#"{"event_id":"$retried"}"#);
+        let receipt = retry_send(&mut window, &room, &echo_id(&txn))
+            .await
+            .unwrap();
+
+        // The resend carried the same attachment under the same
+        // transaction — a text extension's message is a file — without
+        // a second upload.
+        let requests = mock.requests_for(SEND_PREFIX);
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].path.ends_with(&txn), "{}", requests[1].path);
+        let body = json_body(&requests[1]);
+        assert_eq!(body["msgtype"], "m.file");
+        assert_eq!(body["url"], "mxc://example.org/uploaded2");
+        assert_eq!(mock.requests_for(MEDIA_UPLOAD_PATH).len(), 1);
+        assert_eq!(receipt.event_id, "$retried");
+        assert_eq!(echo_display(&window, &txn), Some(SendState::Sent));
+    }
+
+    #[test]
+    fn msgtype_follows_the_mimetype() {
+        let msgtype =
+            |path: &str| msgtype_for_mimetype(&mime_guess::from_path(path).first_or_octet_stream());
+        assert_eq!(msgtype("photo.png"), "m.image");
+        assert_eq!(msgtype("clip.mp4"), "m.video");
+        assert_eq!(msgtype("song.ogg"), "m.audio");
+        assert_eq!(msgtype("report.pdf"), "m.file");
+        // An extensionless name is an unknown type: a plain file.
+        assert_eq!(msgtype("archive"), "m.file");
+    }
 
     /// The transaction ID of the one send request the mock saw.
     fn echo_txn_of(mock: &MockHomeserver) -> String {

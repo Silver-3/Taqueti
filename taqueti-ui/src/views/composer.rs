@@ -199,6 +199,34 @@ pub fn ComposerView() -> Element {
         }
     };
 
+    let on_attach = {
+        let data = data.clone();
+        move |_| {
+            let reply = data.reply_target.peek().clone();
+            let mut data = data.clone();
+            // The row appears with the dialog; the shell's first
+            // progress event fills in the filename.
+            data.upload.set(Some(ipc::UploadUpdate {
+                room_id: String::new(),
+                filename: String::new(),
+                received: 0,
+                total: 0,
+            }));
+            wasm_bindgen_futures::spawn_local(async move {
+                let outcome = ipc::upload_media(
+                    reply.as_ref().map(|target| target.event_id.as_str()),
+                    reply.as_ref().map(|target| target.sender.as_str()),
+                )
+                .await;
+                data.upload.set(None);
+                if let Err(message) = outcome {
+                    tracing::warn!(%message, "upload could not be sent");
+                    data.composer_error.set(Some(message));
+                }
+            });
+        }
+    };
+
     let toggle_preview = move |_| {
         let on = !*preview_on.peek();
         preview_on.set(on);
@@ -227,6 +255,25 @@ pub fn ComposerView() -> Element {
     let selected = *emoji_selected.read();
     let suggestions = query.as_deref().map(emoji_matches).unwrap_or_default();
     let error = data.composer_error.read().clone();
+    let upload = data.upload.read().clone();
+    // The upload row's label and fill: the filename arrives with the
+    // first progress event; before that, no total exists to show.
+    let upload_row = upload.as_ref().map(|upload| {
+        let label = if upload.filename.is_empty() {
+            "Uploading…".to_string()
+        } else {
+            format!("Uploading {}", upload.filename)
+        };
+        let percent = if upload.total > 0 {
+            ((upload.received as f64 / upload.total as f64) * 100.0).min(100.0) as u32
+        } else {
+            0
+        };
+        (label, percent, upload.total > 0)
+    });
+    // The row's destructure below moves `upload_row`; the button's
+    // disabled state reads the flag first.
+    let uploading = upload_row.is_some();
     let can_send = !draft.trim().is_empty();
 
     rsx! {
@@ -295,7 +342,28 @@ pub fn ComposerView() -> Element {
                     }
                 }
             }
+            if let Some((label, percent, show_percent)) = upload_row {
+                div { class: "composer-upload",
+                    span { class: "composer-upload-label", "{label}" }
+                    div { class: "composer-upload-track",
+                        div {
+                            class: "composer-upload-fill",
+                            style: "width: {percent}%",
+                        }
+                    }
+                    if show_percent {
+                        span { class: "composer-upload-pct", "{percent}%" }
+                    }
+                }
+            }
             div { class: "composer-actions",
+                button {
+                    class: "composer-button",
+                    title: "Attach a file",
+                    disabled: uploading,
+                    onclick: on_attach,
+                    "📎"
+                }
                 button {
                     class: if *preview_on.read() { "composer-button active" } else { "composer-button" },
                     title: if *preview_on.read() { "Edit" } else { "Preview markdown" },

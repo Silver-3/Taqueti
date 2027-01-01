@@ -79,6 +79,9 @@ pub struct AppData {
     /// The event whose audio player holds the room's playback slot; the
     /// room plays one audio message at a time.
     pub now_playing: Signal<Option<String>>,
+    /// The upload in flight, if any — the composer's upload row. The
+    /// filename arrives with the first byte-progress event.
+    pub upload: Signal<Option<ipc::UploadUpdate>>,
 }
 
 impl Default for AppData {
@@ -102,6 +105,7 @@ impl Default for AppData {
             media_full: Signal::new(HashMap::new()),
             lightbox: Signal::new(None),
             now_playing: Signal::new(None),
+            upload: Signal::new(None),
         }
     }
 }
@@ -217,5 +221,6 @@ impl AppData {
         self.media_full.set(HashMap::new());
         self.lightbox.set(None);
         self.now_playing.set(None);
+        self.upload.set(None);
     }
 }

@@ -121,5 +121,12 @@ run should walk:
 - An animated image: the GIF badge shows; hovering hides the badge,
   shows the filename banner, and swaps in the animated file. File-size
   labels read JEDEC-style (`20.35 KB`, `1.5 MB`).
+- The composer's attach button: pick an image — the upload row shows the
+  filename and byte progress, and when the send completes the echo
+  appears in the timeline and the tile renders after its download.
+  Pick a file with an unknown extension — it sends as `m.file` with the
+  filename as body. Cancelling the dialog leaves no trace. Break the
+  send (offline): the echo fails with Retry, and retrying re-sends
+  without re-uploading.
 - Cache cap: set `storage.media_cache_max_size_mib` low, restart, and
   confirm the oldest files are evicted (startup trim).

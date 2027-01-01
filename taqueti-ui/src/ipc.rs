@@ -155,6 +155,25 @@ pub async fn download_media(event_id: &str) -> Result<(), String> {
     call("download_media", &json!({ "eventId": event_id })).await
 }
 
+/// Pick files and send them as media messages, via the shell's native
+/// open dialog. A reply carries the target event's ID and sender as a
+/// pair. The upload's byte progress arrives as `upload-update` events
+/// while it runs; the sent messages' echoes arrive through the
+/// timeline.
+pub async fn upload_media(
+    reply_event_id: Option<&str>,
+    reply_sender: Option<&str>,
+) -> Result<(), String> {
+    call(
+        "upload_media",
+        &json!({
+            "replyEventId": reply_event_id,
+            "replySender": reply_sender,
+        }),
+    )
+    .await
+}
+
 /// The webview URL for a cached file: the shell's asset protocol, whose
 /// scope covers the profile's media cache. The encoding matches the
 /// runtime's `convertFileSrc` — `encodeURIComponent` over the whole
@@ -532,6 +551,16 @@ pub enum SendState {
 pub struct TypingUpdate {
     pub room_id: String,
     pub names: Vec<String>,
+}
+
+/// One upload's byte progress — the shell's `upload-update` payload.
+/// Mirrors the shell's `UploadUpdate`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct UploadUpdate {
+    pub room_id: String,
+    pub filename: String,
+    pub received: usize,
+    pub total: usize,
 }
 
 /// Composer text as the shell renders it. Mirrors

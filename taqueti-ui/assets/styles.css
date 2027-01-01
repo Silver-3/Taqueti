@@ -851,6 +851,42 @@ button.danger {
   font-size: 0.8rem;
 }
 
+.composer-upload {
+  align-items: center;
+  display: flex;
+  gap: 0.5rem;
+  margin-top: 0.4rem;
+  padding: 0 0.2rem;
+}
+
+.composer-upload-label {
+  color: #8a8a94;
+  font-size: 0.8rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-upload-track {
+  background: #34363f;
+  border-radius: 3px;
+  flex: 1;
+  height: 4px;
+  overflow: hidden;
+}
+
+.composer-upload-fill {
+  background: #4f6ef7;
+  border-radius: 3px;
+  height: 100%;
+}
+
+.composer-upload-pct {
+  color: #8a8a94;
+  flex-shrink: 0;
+  font-size: 0.75rem;
+}
+
 /* -- row actions */
 
 .event-row {

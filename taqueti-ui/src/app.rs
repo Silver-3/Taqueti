@@ -4,6 +4,7 @@ use dioxus::prelude::*;
 
 use crate::ipc::{
     self, MediaUpdate, RoomListSnapshot, SessionInfo, SyncStatus, TimelineSnapshot, TypingUpdate,
+    UploadUpdate,
 };
 use crate::store::AppData;
 use crate::views::login::LoginView;
@@ -68,6 +69,15 @@ pub fn App() -> Element {
             let mut media_data = data.clone();
             ipc::listen_event("media-update", move |update: MediaUpdate| {
                 media_data.record_media_update(&update.mxc, update.state);
+            })
+            .await;
+            let mut upload_data = data.clone();
+            ipc::listen_event("upload-update", move |update: UploadUpdate| {
+                // Progress for a room the user already left is dropped.
+                let selected = upload_data.selected_room.read().clone();
+                if selected.as_deref() == Some(update.room_id.as_str()) {
+                    upload_data.upload.set(Some(update));
+                }
             })
             .await;
         });
