@@ -191,6 +191,48 @@ pub async fn decline_invite(room: &str) -> Result<(), String> {
     call("decline_invite", &json!({ "room": room })).await
 }
 
+/// One member-panel row, gates precomputed by the shell.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MemberInfo {
+    pub user_id: String,
+    pub display_name: Option<String>,
+    /// Element's badge tier: creator, admin, moderator, or user.
+    pub role: String,
+    pub is_invited: bool,
+    pub is_self: bool,
+    pub can_kick: bool,
+    pub can_ban: bool,
+    pub can_invite: bool,
+}
+
+/// The room's member list for the People panel.
+pub async fn list_members(room: &str) -> Result<Vec<MemberInfo>, String> {
+    call("list_members", &json!({ "room": room })).await
+}
+
+/// Kick a member — element's "Remove from room", reason optional.
+pub async fn kick_member(room: &str, user_id: &str, reason: Option<&str>) -> Result<(), String> {
+    call(
+        "kick_member",
+        &json!({ "room": room, "userId": user_id, "reason": reason }),
+    )
+    .await
+}
+
+/// Ban a member, reason optional.
+pub async fn ban_member(room: &str, user_id: &str, reason: Option<&str>) -> Result<(), String> {
+    call(
+        "ban_member",
+        &json!({ "room": room, "userId": user_id, "reason": reason }),
+    )
+    .await
+}
+
+/// Invite a user by address.
+pub async fn invite_member(room: &str, user_id: &str) -> Result<(), String> {
+    call("invite_member", &json!({ "room": room, "userId": user_id })).await
+}
+
 /// Where the account stands with key backup.
 pub async fn backup_status() -> Result<KeyBackupStatus, String> {
     call_no_args("backup_status").await

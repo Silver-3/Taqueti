@@ -16,6 +16,7 @@ use crate::ipc::{
 };
 use crate::store::{AppData, ComposerTarget, EventMedia, Lightbox};
 use crate::views::composer::{ComposerView, quick_reactions};
+use crate::views::member_panel::MemberPanel;
 use crate::views::sidebar::initials;
 
 /// Distance from the bottom that still counts as "at the bottom".
@@ -53,6 +54,8 @@ pub fn TimelineView(own_user: String) -> Element {
     let mut loading_older = use_signal(|| false);
     // The event whose reaction picker is open, if any.
     let mut picker_open = use_signal(|| None::<String>);
+    // Whether the People panel sits beside the timeline.
+    let mut members_open = use_signal(|| false);
 
     // Row actions: reply and edit hand the target to the composer, react
     // and retry go straight to the shell.
@@ -337,79 +340,99 @@ pub fn TimelineView(own_user: String) -> Element {
     let encrypt_prompt = selected
         .filter(|room| !room.is_encrypted && !room.is_public)
         .and_then(|_| room_id.clone());
+    // Element hides the People entry point for DMs.
+    let is_people = selected.is_some_and(|room| !room.is_dm);
+    let member_count = selected.map_or(0, |room| room.member_count);
+    let members_open_now = *members_open.read();
 
     rsx! {
-        div { class: "timeline",
-            div { class: "room-header",
-                h1 { "{room_name}" }
-                if is_encrypted {
-                    span { class: "badge enc", title: "Encrypted", "🔒" }
-                }
-            }
-            if let Some(message) = error {
-                p { class: "banner error", "{message}" }
-            }
-            if let Some(room_id) = encrypt_prompt {
-                EncryptionPrompt { room_id }
-            }
-            if is_invite {
-                InvitePreview {}
-            } else {
-                div {
-                    id: "timeline-scroll",
-                    class: "timeline-scroll",
-                    onscroll: on_scroll,
-                    match snapshot {
-                        None => rsx! {
-                            p { class: "empty-note muted", "Loading timeline…" }
-                        },
-                        Some(snapshot) if snapshot.events.is_empty() => rsx! {
-                            p { class: "empty-note muted", "No messages yet" }
-                        },
-                        Some(snapshot) => rsx! {
-                            for (index, event) in snapshot.events.iter().enumerate() {
-                                if let Some(label) = &event.date_separator {
-                                    div { class: "date-separator",
-                                        span { "{label}" }
-                                    }
-                                }
-                                // Element's unread divider sits above the
-                                // first event past the read marker.
-                                if snapshot.read_marker_event_id.as_deref() == Some(event.event_id.as_str()) {
-                                    if index + 1 < snapshot.events.len() {
-                                        div { class: "read-marker",
-                                            span { "New messages" }
-                                        }
-                                    }
-                                }
-                                match &event.content {
-                                    Some(DisplayContent::System { summary }) => rsx! {
-                                        div { class: "system-line", "{summary}" }
-                                    },
-                                    Some(DisplayContent::Unknown {
-                                        event_type,
-                                        raw_json,
-                                    }) => rsx! {
-                                        UnknownEventTile {
-                                            event_type: event_type.clone(),
-                                            raw_json: raw_json.clone(),
-                                        }
-                                    },
-                                    _ => MessageRow(event, &row_context),
-                                }
-                            }
-                        },
+        div { class: "timeline-area",
+            div { class: "timeline",
+                div { class: "room-header",
+                    h1 { "{room_name}" }
+                    if is_encrypted {
+                        span { class: "badge enc", title: "Encrypted", "🔒" }
+                    }
+                    if is_people {
+                        button {
+                            class: "member-count",
+                            title: "People",
+                            onclick: move |_| {
+                                let open = *members_open.peek();
+                                members_open.set(!open);
+                            },
+                            "{member_count}"
+                        }
                     }
                 }
-                div { class: "typing-row", "{typing_text(&typing)}" }
-                ComposerView {}
-                if !*at_bottom.read() {
-                    button {
-                        class: "jump-latest",
-                        onclick: on_jump,
-                        "{jump_label}"
+                if let Some(message) = error {
+                    p { class: "banner error", "{message}" }
+                }
+                if let Some(room_id) = encrypt_prompt {
+                    EncryptionPrompt { room_id }
+                }
+                if is_invite {
+                    InvitePreview {}
+                } else {
+                    div {
+                        id: "timeline-scroll",
+                        class: "timeline-scroll",
+                        onscroll: on_scroll,
+                        match snapshot {
+                            None => rsx! {
+                                p { class: "empty-note muted", "Loading timeline…" }
+                            },
+                            Some(snapshot) if snapshot.events.is_empty() => rsx! {
+                                p { class: "empty-note muted", "No messages yet" }
+                            },
+                            Some(snapshot) => rsx! {
+                                for (index, event) in snapshot.events.iter().enumerate() {
+                                    if let Some(label) = &event.date_separator {
+                                        div { class: "date-separator",
+                                            span { "{label}" }
+                                        }
+                                    }
+                                    // Element's unread divider sits above the
+                                    // first event past the read marker.
+                                    if snapshot.read_marker_event_id.as_deref() == Some(event.event_id.as_str()) {
+                                        if index + 1 < snapshot.events.len() {
+                                            div { class: "read-marker",
+                                                span { "New messages" }
+                                            }
+                                        }
+                                    }
+                                    match &event.content {
+                                        Some(DisplayContent::System { summary }) => rsx! {
+                                            div { class: "system-line", "{summary}" }
+                                        },
+                                        Some(DisplayContent::Unknown {
+                                            event_type,
+                                            raw_json,
+                                        }) => rsx! {
+                                            UnknownEventTile {
+                                                event_type: event_type.clone(),
+                                                raw_json: raw_json.clone(),
+                                            }
+                                        },
+                                        _ => MessageRow(event, &row_context),
+                                    }
+                                }
+                            },
+                        }
+                    }
+                    div { class: "typing-row", "{typing_text(&typing)}" }
+                    ComposerView {}
+                    if !*at_bottom.read() {
+                        button {
+                            class: "jump-latest",
+                            onclick: on_jump,
+                            "{jump_label}"
+                        }
                     }
                 }
+            }
+            if members_open_now && is_people {
+                MemberPanel {}
             }
         }
     }

@@ -21,6 +21,7 @@ use taqueti_core::{
     matrix_sdk::{Client, Room, RoomState, ruma, sync::RoomUpdate},
     media::{MediaQueue, MediaState},
     media_cache::MediaCache,
+    members::{self, MemberInfo},
     paths::Paths,
     recovery::{self, BackupStatus},
     room_list, rooms,
@@ -861,6 +862,59 @@ pub async fn accept_invite(state: State<'_, ShellState>, room: String) -> Result
 pub async fn decline_invite(state: State<'_, ShellState>, room: String) -> Result<(), String> {
     let client = state.client().ok_or("not signed in")?;
     rooms::decline_invite(&client, &room)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// The room's member list for the People panel.
+#[tauri::command]
+pub async fn list_members(
+    state: State<'_, ShellState>,
+    room: String,
+) -> Result<Vec<MemberInfo>, String> {
+    let client = state.client().ok_or("not signed in")?;
+    members::list_members(&client, &room)
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Kick a member — element's "Remove from room", reason optional.
+#[tauri::command]
+pub async fn kick_member(
+    state: State<'_, ShellState>,
+    room: String,
+    user_id: String,
+    reason: Option<String>,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    members::kick_member(&client, &room, &user_id, reason.as_deref())
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Ban a member, reason optional.
+#[tauri::command]
+pub async fn ban_member(
+    state: State<'_, ShellState>,
+    room: String,
+    user_id: String,
+    reason: Option<String>,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    members::ban_member(&client, &room, &user_id, reason.as_deref())
+        .await
+        .map_err(|source| source.to_string())
+}
+
+/// Invite a user by address.
+#[tauri::command]
+pub async fn invite_member(
+    state: State<'_, ShellState>,
+    room: String,
+    user_id: String,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    members::invite_member(&client, &room, &user_id)
         .await
         .map_err(|source| source.to_string())
 }

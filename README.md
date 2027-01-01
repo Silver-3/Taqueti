@@ -38,7 +38,9 @@ by default — and selects it right away. The search button finds rooms:
 paste an address (`#alias:domain` or `!roomid:domain`) to join it, or type
 a term to search the public directory with paginated results. Invited
 rooms open element's invite preview — who invited you and why — with
-Accept and Decline.
+Accept and Decline. The room header's member count opens element's
+People panel: roles, search, and power-level-gated remove, ban, and
+invite actions.
 
 Chatting works: open a room and the timeline loads with message grouping,
 day separators, an unread divider, and reply quotes. Send messages with
