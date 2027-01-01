@@ -412,6 +412,9 @@ pub struct SessionDevice {
     pub last_seen_ip: Option<String>,
     pub last_seen_ts: Option<SystemTime>,
     pub is_current: bool,
+    /// Cross-signing verification, `None` when the crypto store has never
+    /// seen the device — mirrors `taqueti_core::devices::SessionDevice`.
+    pub is_verified: Option<bool>,
 }
 
 /// A timeline ready to render. Mirrors

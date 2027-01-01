@@ -370,7 +370,10 @@ pub fn SessionsDialog(on_close: Callback) -> Element {
                                 span { class: "badge", "This device" }
                             }
                         }
-                        span { class: "device-meta", "{last_seen_text(&device)}" }
+                        span {
+                            class: "device-meta",
+                            "{verification_text(&device)} · {last_seen_text(&device)}"
+                        }
                         if !device.is_current {
                             button {
                                 class: "link danger",
@@ -530,6 +533,17 @@ pub(crate) fn initials(name: &str) -> String {
         initials.push('#');
     }
     initials
+}
+
+/// The verification word for a device row. Element flattens the tri-state
+/// here — a device the crypto store has never seen counts as unverified in
+/// the list; the "unverifiable" distinction lives in the expanded view.
+fn verification_text(device: &SessionDevice) -> &'static str {
+    if device.is_verified == Some(true) {
+        "Verified"
+    } else {
+        "Unverified"
+    }
 }
 
 /// How long ago the session was last active, in the words the server's

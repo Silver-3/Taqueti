@@ -178,13 +178,18 @@ device-list updates. The next `cargo tauri dev` run should walk:
   set up — your devices can verify each other." Reopening the dialog shows the
   button again — bootstrap is idempotent, the SDK skips the upload when the
   account already has its keys.
+- Every session row carries a Verified/Unverified word from the crypto store
+  (element's `isDeviceVerified`). Before cross-signing setup every row reads
+  Unverified; after setup, reopening the dialog should show this device as
+  Verified — the device signature only arrives with the key query bootstrap
+  triggers, so reopen after a moment rather than expecting it instantly.
 - A wrong password on the prompt surfaces the error ("incorrect password"), and
   the prompt stays open.
 
 Expected-but-alarming: on a fresh account with no key backup, messages sent
 *before* this account received the room key stay undecryptable — that is what
 the upcoming key-backup commit addresses, not a regression. The rest of
-Phase 7 (device verification badges, SAS verification, key backup) is not
-implemented yet; this run covers the transport fix and cross-signing
-bootstrap.
+Phase 7 (SAS verification, key backup, timeline identity badges) is not
+implemented yet; this run covers the transport fix, cross-signing bootstrap,
+and the sessions verification display.
 

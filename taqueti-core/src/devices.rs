@@ -2,11 +2,12 @@
 //! out of them.
 //!
 //! Mirrors element-web's Sessions settings tab: the device list comes from
-//! the homeserver (`GET /devices`), and removing devices ("sign out other
-//! sessions") goes through interactive auth — the homeserver asks for the
-//! account password before it lets a session go.
+//! the homeserver (`GET /devices`), each device is enriched with whether it
+//! is cross-signing verified (element's `isDeviceVerified`), and removing
+//! devices ("sign out other sessions") goes through interactive auth — the
+//! homeserver asks for the account password before it lets a session go.
 
-use std::time::SystemTime;
+use std::{collections::HashMap, time::SystemTime};
 
 use matrix_sdk::Client;
 use ruma::{
@@ -30,6 +31,11 @@ pub struct SessionDevice {
     pub last_seen_ts: Option<SystemTime>,
     /// The device Taqueti is running on right now.
     pub is_current: bool,
+    /// Whether the device is cross-signed by a cross-signing key the user
+    /// trusts — element's "verified session" flag. `None` when the crypto
+    /// store has never seen the device (it published no encryption keys),
+    /// which element renders as unverifiable rather than unverified.
+    pub is_verified: Option<bool>,
 }
 
 /// List every device the account is signed in on.
@@ -39,6 +45,7 @@ pub async fn list_devices(client: &Client) -> Result<Vec<SessionDevice>, ListDev
         .await
         .map_err(|error| ListDevicesError::from_http(&error))?;
 
+    let trust = device_trust(client).await;
     let current = client.device_id().map(|id| id.as_str());
     Ok(response
         .devices
@@ -52,9 +59,35 @@ pub async fn list_devices(client: &Client) -> Result<Vec<SessionDevice>, ListDev
                 last_seen_ip: device.last_seen_ip,
                 last_seen_ts: device.last_seen_ts.and_then(|ts| ts.to_system_time()),
                 is_current,
+                is_verified: trust.get(device.device_id.as_str()).copied(),
             }
         })
         .collect())
+}
+
+/// The cross-signing verification status of every device the crypto store
+/// knows about, keyed by device id.
+///
+/// Best-effort, like element: a client without crypto — or a store that
+/// cannot be read — leaves every device unverifiable instead of failing the
+/// whole list. The homeserver's device list is the primary data; the crypto
+/// state only annotates it.
+async fn device_trust(client: &Client) -> HashMap<String, bool> {
+    let Some(user) = client.user_id() else {
+        return HashMap::new();
+    };
+    let Ok(devices) = client.encryption().get_user_devices(user).await else {
+        return HashMap::new();
+    };
+    devices
+        .devices()
+        .map(|device| {
+            (
+                device.device_id().to_string(),
+                device.is_verified_with_cross_signing(),
+            )
+        })
+        .collect()
 }
 
 /// Delete ("sign out of") the given devices.
@@ -175,6 +208,25 @@ mod tests {
         assert_eq!(devices[1].device_id, "DEV2");
         assert_eq!(devices[1].display_name, None);
         assert!(!devices[1].is_current);
+    }
+
+    #[tokio::test]
+    async fn list_devices_marks_verification_from_the_crypto_store() {
+        let mock = MockHomeserver::start();
+        mock.route("/_matrix/client/v3/devices", 200, DEVICES_OK);
+        let client = mock_hs::signed_in_client(&mock.base_url()).await;
+
+        let devices = list_devices(&client).await.unwrap();
+
+        // The own device is in the crypto store, but without cross-signing
+        // nothing is cross-signed yet — unverified, like element shows before
+        // the account sets up cross-signing. (After a real bootstrap the
+        // device signature only arrives with the next key query, which a
+        // mock homeserver cannot produce — the real-server smoke run covers
+        // the verified state.)
+        assert_eq!(devices[0].is_verified, Some(false));
+        // DEV2 never published encryption keys, so the store cannot tell.
+        assert_eq!(devices[1].is_verified, None);
     }
 
     #[tokio::test]
