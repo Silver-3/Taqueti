@@ -9,7 +9,7 @@
 //! relation aggregation (replies, edits, reactions, redactions) are pure
 //! functions over the window, so they are unit-testable without a server.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{Local, NaiveDate, TimeZone};
 use matrix_sdk::{Client, Room, deserialized_responses::TimelineEvent};
@@ -18,6 +18,12 @@ use ruma::{
     events::{
         AnyMessageLikeEvent, AnySyncMessageLikeEvent, AnySyncStateEvent, AnySyncTimelineEvent,
         AnyTimelineEvent, MessageLikeEvent, StateEvent, SyncMessageLikeEvent, SyncStateEvent,
+        poll::{
+            start::{PollContentBlock, PollKind},
+            unstable_start::{
+                UnstablePollStartContentBlock, UnstablePollStartEventContent,
+            },
+        },
         room::MediaSource,
         room::member::{MembershipState, RoomMemberEventContent},
         room::message::{MessageType, Relation, RoomMessageEventContent},
@@ -107,6 +113,22 @@ pub enum DisplayContent {
     },
     /// A pre-formatted system line ("Alice joined the room").
     System { summary: String },
+    /// A poll: the question and answers, plus the tally compiled from
+    /// the window's response events.
+    Poll {
+        question: String,
+        answers: Vec<PollAnswer>,
+        /// Whether results show before the poll closes.
+        disclosed: bool,
+        max_selections: u64,
+        /// An end event closed the poll.
+        ended: bool,
+        /// Users with a valid vote.
+        total_votes: usize,
+        /// The signed-in user's selections, when they voted.
+        my_answers: Vec<String>,
+        results: Vec<PollResult>,
+    },
     /// An event type this client does not know.
     Unknown { event_type: String },
 }
@@ -160,6 +182,21 @@ pub struct Reaction {
     pub senders: Vec<String>,
 }
 
+/// One answer option of a poll: its ID and its text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PollAnswer {
+    pub id: String,
+    pub text: String,
+}
+
+/// One answer's tally: how many users selected it. Results come in
+/// the poll's answer order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PollResult {
+    pub answer_id: String,
+    pub votes: usize,
+}
+
 /// Local-echo delivery state of an event this client sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -176,6 +213,9 @@ pub enum SendState {
 #[derive(Debug, Clone)]
 pub struct TimelineWindow {
     room_id: String,
+    /// The signed-in user, so the snapshot can mark the user's own
+    /// poll selections; set once the shell selects the room.
+    own_user: Option<String>,
     events: Vec<WindowEvent>,
     /// Token for the next back-pagination fetch (`None`: at the start).
     back_token: Option<String>,
@@ -213,6 +253,24 @@ pub enum WindowContent {
     System {
         summary: String,
     },
+    /// A poll start: the question and answers, flattened from whichever
+    /// event shape (stable or unstable) carried them.
+    Poll {
+        question: String,
+        answers: Vec<PollAnswer>,
+        disclosed: bool,
+        max_selections: u64,
+    },
+    /// A poll vote: the answer IDs selected on the target poll start.
+    /// `labels` carry the answer text so a failed echo can name what
+    /// it tried to send; server copies leave them empty.
+    PollResponse {
+        target: String,
+        answers: Vec<String>,
+        labels: Vec<String>,
+    },
+    /// A poll end: closes the target poll start.
+    PollEnd { target: String },
     Unknown {
         event_type: String,
     },
@@ -347,6 +405,12 @@ pub struct FailedEcho {
     /// The replied-to event's ID and sender, when the message was a
     /// reply.
     pub reply: Option<(String, String)>,
+    /// A poll start echo: the question and the answers as
+    /// (ID, text) pairs, which the retry re-sends as a new poll.
+    pub poll_start: Option<(String, Vec<(String, String)>)>,
+    /// A vote echo: the target poll and the selected answer IDs, which
+    /// the retry re-sends.
+    pub poll_vote: Option<(String, Vec<String>)>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -390,10 +454,16 @@ impl TimelineWindow {
     pub fn new(room_id: impl Into<String>) -> Self {
         Self {
             room_id: room_id.into(),
+            own_user: None,
             events: Vec::new(),
             back_token: None,
             has_more_history: false,
         }
+    }
+
+    /// The signed-in user, for marking the user's own poll selections.
+    pub fn set_own_user(&mut self, user: OwnedUserId) {
+        self.own_user = Some(user.to_string());
     }
 
     pub fn room_id(&self) -> &str {
@@ -516,18 +586,35 @@ impl TimelineWindow {
         let event = self.events.iter().find(|event| {
             event.event_id == echo_event_id && matches!(event.echo, Some(EchoState::Failed { .. }))
         })?;
-        // Echoes are messages; anything else under an echo ID is not
-        // retryable.
-        let WindowContent::Message {
-            msgtype,
-            body,
-            media,
-            ..
-        } = &event.content
-        else {
-            return None;
-        };
         let txn_id = event.event_id.strip_prefix("txn:")?.to_string();
+        let (body, msgtype, media, poll_start, poll_vote) = match &event.content {
+            // Echoes are messages, polls, or votes; anything else under
+            // an echo ID is not retryable.
+            WindowContent::Message {
+                msgtype,
+                body,
+                media,
+                ..
+            } => (body.clone(), msgtype.clone(), media.as_deref().cloned(), None, None),
+            WindowContent::Poll { question, answers, .. } => (
+                question.clone(),
+                "m.poll.start".to_string(),
+                None,
+                Some((
+                    question.clone(),
+                    answers.iter().map(|a| (a.id.clone(), a.text.clone())).collect(),
+                )),
+                None,
+            ),
+            WindowContent::PollResponse { target, answers, labels } => (
+                format!("Vote: {}", labels.join(", ")),
+                "m.poll.response".to_string(),
+                None,
+                None,
+                Some((target.clone(), answers.clone())),
+            ),
+            _ => return None,
+        };
         let reply = match &event.relation {
             Some(WindowRelation::Reply { target, sender }) => sender
                 .as_deref()
@@ -536,10 +623,12 @@ impl TimelineWindow {
         };
         Some(FailedEcho {
             txn_id,
-            body: body.clone(),
-            msgtype: msgtype.clone(),
-            media: media.as_deref().cloned(),
+            body,
+            msgtype,
+            media,
             reply,
+            poll_start,
+            poll_vote,
         })
     }
 
@@ -591,6 +680,7 @@ impl TimelineWindow {
             &self.events,
             self.has_more_history,
             read_marker,
+            self.own_user.as_deref(),
         )
     }
 }
@@ -857,7 +947,95 @@ fn resolve_sync_timeline(
                 AnySyncMessageLikeEvent::Sticker(SyncMessageLikeEvent::Redacted(_)) => {
                     Some(base.window_event(WindowContent::Redacted, None))
                 }
-                // Calls, polls, verification, MSC types: phase 6+.
+                AnySyncMessageLikeEvent::PollStart(SyncMessageLikeEvent::Original(original)) => {
+                    let replacement = match &original.content.relates_to {
+                        Some(Relation::Replacement(replacement)) => {
+                            Some(replacement.event_id.to_string())
+                        }
+                        _ => None,
+                    };
+                    Some(poll_start_window_event(
+                        &base,
+                        poll_fields_stable(&original.content.poll),
+                        replacement,
+                    ))
+                }
+                AnySyncMessageLikeEvent::PollStart(SyncMessageLikeEvent::Redacted(_)) => {
+                    Some(base.window_event(WindowContent::Redacted, None))
+                }
+                AnySyncMessageLikeEvent::UnstablePollStart(
+                    SyncMessageLikeEvent::Original(original),
+                ) => match &original.content {
+                    UnstablePollStartEventContent::New(new) => Some(poll_start_window_event(
+                        &base,
+                        poll_fields_unstable(&new.poll_start),
+                        None,
+                    )),
+                    UnstablePollStartEventContent::Replacement(replacement) => {
+                        match &replacement.poll_start {
+                            Some(block) => Some(poll_start_window_event(
+                                &base,
+                                poll_fields_unstable(block),
+                                Some(replacement.relates_to.event_id.to_string()),
+                            )),
+                            None => Some(base.window_event(WindowContent::Redacted, None)),
+                        }
+                    }
+                    // The enum is non-exhaustive for future MSC shapes.
+                    _ => None,
+                },
+                AnySyncMessageLikeEvent::UnstablePollStart(
+                    SyncMessageLikeEvent::Redacted(_),
+                ) => Some(base.window_event(WindowContent::Redacted, None)),
+                AnySyncMessageLikeEvent::PollResponse(SyncMessageLikeEvent::Original(original)) => {
+                    Some(base.window_event(
+                        WindowContent::PollResponse {
+                            target: original.content.relates_to.event_id.to_string(),
+                            answers: original.content.selections.clone().into_iter().collect(),
+                            labels: Vec::new(),
+                        },
+                        None,
+                    ))
+                }
+                AnySyncMessageLikeEvent::PollResponse(SyncMessageLikeEvent::Redacted(_)) => {
+                    Some(base.window_event(WindowContent::Redacted, None))
+                }
+                AnySyncMessageLikeEvent::UnstablePollResponse(
+                    SyncMessageLikeEvent::Original(original),
+                ) => Some(base.window_event(
+                    WindowContent::PollResponse {
+                        target: original.content.relates_to.event_id.to_string(),
+                        answers: original.content.poll_response.answers.clone(),
+                        labels: Vec::new(),
+                    },
+                    None,
+                )),
+                AnySyncMessageLikeEvent::UnstablePollResponse(
+                    SyncMessageLikeEvent::Redacted(_),
+                ) => Some(base.window_event(WindowContent::Redacted, None)),
+                AnySyncMessageLikeEvent::PollEnd(SyncMessageLikeEvent::Original(original)) => {
+                    Some(base.window_event(
+                        WindowContent::PollEnd {
+                            target: original.content.relates_to.event_id.to_string(),
+                        },
+                        None,
+                    ))
+                }
+                AnySyncMessageLikeEvent::PollEnd(SyncMessageLikeEvent::Redacted(_)) => {
+                    Some(base.window_event(WindowContent::Redacted, None))
+                }
+                AnySyncMessageLikeEvent::UnstablePollEnd(
+                    SyncMessageLikeEvent::Original(original),
+                ) => Some(base.window_event(
+                    WindowContent::PollEnd {
+                        target: original.content.relates_to.event_id.to_string(),
+                    },
+                    None,
+                )),
+                AnySyncMessageLikeEvent::UnstablePollEnd(SyncMessageLikeEvent::Redacted(_)) => {
+                    Some(base.window_event(WindowContent::Redacted, None))
+                }
+                // Calls, verification, other MSC types: phase 7+.
                 other => Some(base.window_event(
                     WindowContent::Unknown {
                         event_type: other.event_type().to_string(),
@@ -935,6 +1113,94 @@ fn resolve_plain_timeline(
                     Some(sticker_window_event(&base, &original.content))
                 }
                 AnyMessageLikeEvent::Sticker(MessageLikeEvent::Redacted(_)) => {
+                    Some(base.window_event(WindowContent::Redacted, None))
+                }
+                AnyMessageLikeEvent::PollStart(MessageLikeEvent::Original(original)) => {
+                    let replacement = match &original.content.relates_to {
+                        Some(Relation::Replacement(replacement)) => {
+                            Some(replacement.event_id.to_string())
+                        }
+                        _ => None,
+                    };
+                    Some(poll_start_window_event(
+                        &base,
+                        poll_fields_stable(&original.content.poll),
+                        replacement,
+                    ))
+                }
+                AnyMessageLikeEvent::PollStart(MessageLikeEvent::Redacted(_)) => {
+                    Some(base.window_event(WindowContent::Redacted, None))
+                }
+                AnyMessageLikeEvent::UnstablePollStart(MessageLikeEvent::Original(original)) => {
+                    match &original.content {
+                        UnstablePollStartEventContent::New(new) => Some(poll_start_window_event(
+                            &base,
+                            poll_fields_unstable(&new.poll_start),
+                            None,
+                        )),
+                        UnstablePollStartEventContent::Replacement(replacement) => {
+                            match &replacement.poll_start {
+                                Some(block) => Some(poll_start_window_event(
+                                    &base,
+                                    poll_fields_unstable(block),
+                                    Some(replacement.relates_to.event_id.to_string()),
+                                )),
+                                None => Some(base.window_event(WindowContent::Redacted, None)),
+                            }
+                        }
+                        // The enum is non-exhaustive for future MSC shapes.
+                        _ => None,
+                    }
+                }
+                AnyMessageLikeEvent::UnstablePollStart(MessageLikeEvent::Redacted(_)) => {
+                    Some(base.window_event(WindowContent::Redacted, None))
+                }
+                AnyMessageLikeEvent::PollResponse(MessageLikeEvent::Original(original)) => {
+                    Some(base.window_event(
+                        WindowContent::PollResponse {
+                            target: original.content.relates_to.event_id.to_string(),
+                            answers: original.content.selections.clone().into_iter().collect(),
+                            labels: Vec::new(),
+                        },
+                        None,
+                    ))
+                }
+                AnyMessageLikeEvent::PollResponse(MessageLikeEvent::Redacted(_)) => {
+                    Some(base.window_event(WindowContent::Redacted, None))
+                }
+                AnyMessageLikeEvent::UnstablePollResponse(MessageLikeEvent::Original(original)) => {
+                    Some(base.window_event(
+                        WindowContent::PollResponse {
+                            target: original.content.relates_to.event_id.to_string(),
+                            answers: original.content.poll_response.answers.clone(),
+                            labels: Vec::new(),
+                        },
+                        None,
+                    ))
+                }
+                AnyMessageLikeEvent::UnstablePollResponse(MessageLikeEvent::Redacted(_)) => {
+                    Some(base.window_event(WindowContent::Redacted, None))
+                }
+                AnyMessageLikeEvent::PollEnd(MessageLikeEvent::Original(original)) => {
+                    Some(base.window_event(
+                        WindowContent::PollEnd {
+                            target: original.content.relates_to.event_id.to_string(),
+                        },
+                        None,
+                    ))
+                }
+                AnyMessageLikeEvent::PollEnd(MessageLikeEvent::Redacted(_)) => {
+                    Some(base.window_event(WindowContent::Redacted, None))
+                }
+                AnyMessageLikeEvent::UnstablePollEnd(MessageLikeEvent::Original(original)) => {
+                    Some(base.window_event(
+                        WindowContent::PollEnd {
+                            target: original.content.relates_to.event_id.to_string(),
+                        },
+                        None,
+                    ))
+                }
+                AnyMessageLikeEvent::UnstablePollEnd(MessageLikeEvent::Redacted(_)) => {
                     Some(base.window_event(WindowContent::Redacted, None))
                 }
                 other => Some(base.window_event(
@@ -1150,6 +1416,66 @@ fn sticker_window_event(base: &EventBase, content: &StickerEventContent) -> Wind
     )
 }
 
+/// The poll fields a start event carries, flattened from the stable
+/// content block: the question text, the answers, whether results show
+/// before the poll closes, and the selection cap.
+fn poll_fields_stable(poll: &PollContentBlock) -> (String, Vec<PollAnswer>, bool, u64) {
+    (
+        poll.question.text.find_plain().unwrap_or_default().to_string(),
+        poll.answers
+            .iter()
+            .map(|answer| PollAnswer {
+                id: answer.id.clone(),
+                text: answer.text.find_plain().unwrap_or_default().to_string(),
+            })
+            .collect(),
+        poll.kind == PollKind::Disclosed,
+        u64::try_from(i64::from(poll.max_selections)).unwrap_or(1),
+    )
+}
+
+/// The poll fields a start event carries, flattened from the unstable
+/// content block.
+fn poll_fields_unstable(
+    poll: &UnstablePollStartContentBlock,
+) -> (String, Vec<PollAnswer>, bool, u64) {
+    (
+        poll.question.text.clone(),
+        poll.answers
+            .iter()
+            .map(|answer| PollAnswer {
+                id: answer.id.clone(),
+                text: answer.text.clone(),
+            })
+            .collect(),
+        poll.kind == PollKind::Disclosed,
+        u64::try_from(i64::from(poll.max_selections)).unwrap_or(1),
+    )
+}
+
+/// The window event of a poll start: the flattened fields, plus the
+/// replacement relation carrying them when the event edits another
+/// poll's start.
+fn poll_start_window_event(
+    base: &EventBase,
+    fields: (String, Vec<PollAnswer>, bool, u64),
+    replacement: Option<String>,
+) -> WindowEvent {
+    let content = WindowContent::Poll {
+        question: fields.0.clone(),
+        answers: fields.1.clone(),
+        disclosed: fields.2,
+        max_selections: fields.3,
+    };
+    match replacement {
+        Some(target) => base.window_event(
+            content.clone(),
+            Some(WindowRelation::Replacement { target, content }),
+        ),
+        None => base.window_event(content, None),
+    }
+}
+
 fn resolve_sync_state(state: &AnySyncStateEvent, base: EventBase) -> WindowEvent {
     match state {
         AnySyncStateEvent::RoomMember(SyncStateEvent::Original(member)) => {
@@ -1236,6 +1562,7 @@ fn build_snapshot(
     window: &[WindowEvent],
     has_more_history: bool,
     read_marker: Option<&str>,
+    own_user: Option<&str>,
 ) -> TimelineSnapshot {
     // Index targets by event ID for relation lookups.
     let mut by_id: HashMap<&str, usize> = HashMap::new();
@@ -1249,6 +1576,30 @@ fn build_snapshot(
     let mut edited: Vec<bool> = vec![false; window.len()];
     let mut hidden: Vec<bool> = vec![false; window.len()];
     let mut reactions: Vec<Vec<Reaction>> = vec![Vec::new(); window.len()];
+
+    // Poll votes collect into their start event; ends close it and cut
+    // off votes that arrived after. A failed vote echo stays visible
+    // so its retry button reaches it.
+    let mut ended: Vec<Option<u64>> = vec![None; window.len()];
+    let mut votes: Vec<Vec<(String, u64, Vec<String>)>> = vec![Vec::new(); window.len()];
+    for (index, event) in window.iter().enumerate() {
+        match &event.content {
+            WindowContent::PollResponse { target, answers, .. } => {
+                let failed = matches!(event.echo, Some(EchoState::Failed { .. }));
+                if !failed && let Some(&target_index) = by_id.get(target.as_str()) {
+                    votes[target_index].push((event.sender.clone(), event.ts, answers.clone()));
+                }
+                hidden[index] = !failed; // votes never render alone
+            }
+            WindowContent::PollEnd { target } => {
+                if let Some(&target_index) = by_id.get(target.as_str()) {
+                    ended[target_index] = Some(ended[target_index].unwrap_or(event.ts).min(event.ts));
+                }
+                hidden[index] = true; // ends never render alone
+            }
+            _ => {}
+        }
+    }
 
     for (index, event) in window.iter().enumerate() {
         match &event.relation {
@@ -1293,9 +1644,13 @@ fn build_snapshot(
         let date = local_date(event.ts);
         let content = contents[index].clone();
         let category = match &content {
-            WindowContent::Message { .. } => EventCategory::Message,
+            WindowContent::Message { .. }
+            | WindowContent::Poll { .. }
+            | WindowContent::PollResponse { .. } => EventCategory::Message,
             WindowContent::System { .. } => EventCategory::System,
-            WindowContent::Unknown { .. } | WindowContent::Redacted => EventCategory::Unknown,
+            WindowContent::Unknown { .. }
+            | WindowContent::PollEnd { .. }
+            | WindowContent::Redacted => EventCategory::Unknown,
         };
 
         // Day separator: a new calendar day, or the very beginning of
@@ -1335,6 +1690,50 @@ fn build_snapshot(
             _ => None,
         };
 
+        // A poll renders with its compiled tally; a failed vote echo
+        // renders as the row that carries its retry.
+        let display = match &content {
+            WindowContent::Poll {
+                question,
+                answers,
+                disclosed,
+                max_selections,
+            } => {
+                let (results, my_answers, total_votes) = tally_poll(
+                    answers,
+                    *max_selections,
+                    &votes[index],
+                    own_user,
+                    ended[index],
+                );
+                DisplayContent::Poll {
+                    question: question.clone(),
+                    answers: answers.clone(),
+                    disclosed: *disclosed,
+                    max_selections: *max_selections,
+                    ended: ended[index].is_some(),
+                    total_votes,
+                    my_answers,
+                    results,
+                }
+            }
+            WindowContent::PollResponse { labels, answers, .. } => DisplayContent::Message {
+                msgtype: "m.poll.response".to_string(),
+                body: format!(
+                    "Vote: {}",
+                    if labels.is_empty() {
+                        answers.join(", ")
+                    } else {
+                        labels.join(", ")
+                    }
+                ),
+                formatted_body: None,
+                format: None,
+                media: None,
+            },
+            _ => display_content(&content),
+        };
+
         events.push(DisplayEvent {
             event_id: event.event_id.clone(),
             sender: event.sender.clone(),
@@ -1342,7 +1741,7 @@ fn build_snapshot(
             sender_avatar_url: event.sender_avatar_url.clone(),
             ts: event.ts,
             category,
-            content: Some(display_content(&content)),
+            content: Some(display),
             reply_to,
             reactions: reactions[index].clone(),
             is_edited: edited[index],
@@ -1383,10 +1782,77 @@ fn display_content(content: &WindowContent) -> DisplayContent {
         WindowContent::Unknown { event_type } => DisplayContent::Unknown {
             event_type: event_type.clone(),
         },
+        // Polls and their votes are aggregated into the poll tile; an
+        // end never renders. Reaching here means one slipped through.
+        WindowContent::Poll { .. }
+        | WindowContent::PollResponse { .. }
+        | WindowContent::PollEnd { .. } => DisplayContent::Unknown {
+            event_type: "m.poll".to_string(),
+        },
         WindowContent::Redacted => DisplayContent::Unknown {
             event_type: "redacted".to_string(),
         },
     }
+}
+
+/// Compile one poll's vote records: the latest valid response per user
+/// wins, a selection naming an unknown answer spoils the vote, extra
+/// selections truncate to the poll's cap, and votes after the poll's
+/// end are dropped — the semantics element's poll aggregation and
+/// ruma's compile helper agree on. Returns the per-answer tallies in
+/// answer order, the signed-in user's selections, and the number of
+/// users who voted.
+fn tally_poll(
+    answers: &[PollAnswer],
+    max_selections: u64,
+    responses: &[(String, u64, Vec<String>)],
+    own_user: Option<&str>,
+    end_ts: Option<u64>,
+) -> (Vec<PollResult>, Vec<String>, usize) {
+    let ids: BTreeSet<&str> = answers.iter().map(|answer| answer.id.as_str()).collect();
+    let mut latest: BTreeMap<&str, (u64, Option<Vec<String>>)> = BTreeMap::new();
+    for (sender, ts, selections) in responses {
+        if end_ts.is_some_and(|end| *ts > end) {
+            continue;
+        }
+        let valid = selections
+            .iter()
+            .all(|selection| ids.contains(selection.as_str()))
+            .then(|| {
+                selections
+                    .iter()
+                    .take(max_selections as usize)
+                    .cloned()
+                    .collect()
+            });
+        let entry = latest.entry(sender.as_str()).or_insert((0, None));
+        if entry.0 < *ts {
+            *entry = (*ts, valid);
+        }
+    }
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut total_votes = 0;
+    let mut my_answers = Vec::new();
+    for (sender, (_, selections)) in &latest {
+        let Some(selections) = selections else {
+            continue;
+        };
+        total_votes += 1;
+        if own_user.is_some_and(|own| own == *sender) {
+            my_answers = selections.clone();
+        }
+        for selection in selections {
+            *counts.entry(selection.as_str()).or_insert(0) += 1;
+        }
+    }
+    let results = answers
+        .iter()
+        .map(|answer| PollResult {
+            answer_id: answer.id.clone(),
+            votes: counts.get(answer.id.as_str()).copied().unwrap_or(0),
+        })
+        .collect();
+    (results, my_answers, total_votes)
 }
 
 fn add_reaction(reactions: &mut Vec<Reaction>, key: &str, sender_name: &str) {
@@ -1552,7 +2018,7 @@ mod tests {
             message_event("$2", "bob", noon - 2000, "two"),
             message_event("$3", "alice", noon - 1000, "three"),
         ];
-        let snapshot = build_snapshot("!general:example.org", &window, false, None);
+        let snapshot = build_snapshot("!general:example.org", &window, false, None, None);
         assert_eq!(event_ids(&snapshot), vec!["$1", "$2", "$3"]);
         // The window starts here, so the first event carries the separator.
         assert_eq!(snapshot.events[0].date_separator.as_deref(), Some("Today"));
@@ -1570,7 +2036,7 @@ mod tests {
             message_event("$2", "bob", day_noon_ms(-1) + 1000, "yesterday two"),
             message_event("$3", "bob", day_noon_ms(0), "today"),
         ];
-        let snapshot = build_snapshot("!general:example.org", &window, false, None);
+        let snapshot = build_snapshot("!general:example.org", &window, false, None, None);
         assert_eq!(
             snapshot.events[0].date_separator.as_deref(),
             Some("Yesterday")
@@ -1585,7 +2051,7 @@ mod tests {
     fn no_separator_when_history_continues_above() {
         let noon = day_noon_ms(0);
         let window = vec![message_event("$1", "bob", noon, "one")];
-        let snapshot = build_snapshot("!general:example.org", &window, true, None);
+        let snapshot = build_snapshot("!general:example.org", &window, true, None, None);
         // Older events exist above: the loaded window is not the start.
         assert!(snapshot.events[0].date_separator.is_none());
         assert!(snapshot.has_more_history);
@@ -1614,7 +2080,7 @@ mod tests {
                 },
             ),
         ];
-        let snapshot = build_snapshot("!general:example.org", &window, false, None);
+        let snapshot = build_snapshot("!general:example.org", &window, false, None, None);
         // The edit itself never renders alone.
         assert_eq!(event_ids(&snapshot), vec!["$1"]);
         let edited = &snapshot.events[0];
@@ -1664,7 +2130,7 @@ mod tests {
                 },
             ),
         ];
-        let snapshot = build_snapshot("!general:example.org", &window, false, None);
+        let snapshot = build_snapshot("!general:example.org", &window, false, None, None);
         assert_eq!(event_ids(&snapshot), vec!["$1"]);
         let reactions = &snapshot.events[0].reactions;
         assert_eq!(reactions.len(), 2);
@@ -1692,7 +2158,7 @@ mod tests {
             ),
             message_event("$3", "alice", noon, "still here"),
         ];
-        let snapshot = build_snapshot("!general:example.org", &window, false, None);
+        let snapshot = build_snapshot("!general:example.org", &window, false, None, None);
         assert_eq!(event_ids(&snapshot), vec!["$3"]);
     }
 
@@ -1720,7 +2186,7 @@ mod tests {
                 },
             ),
         ];
-        let snapshot = build_snapshot("!general:example.org", &window, false, None);
+        let snapshot = build_snapshot("!general:example.org", &window, false, None, None);
         // The quoted event renders too — a reply never hides its target.
         assert_eq!(event_ids(&snapshot), vec!["$1", "$2", "$3"]);
         let quoted = snapshot.events[1].reply_to.as_ref().expect("reply preview");
@@ -1753,7 +2219,7 @@ mod tests {
             failed,
             message_event("$1", "bob", noon, "from the server"),
         ];
-        let snapshot = build_snapshot("!general:example.org", &window, false, None);
+        let snapshot = build_snapshot("!general:example.org", &window, false, None, None);
         assert_eq!(snapshot.events[0].send_state, Some(SendState::Sending));
         assert_eq!(
             snapshot.events[1].send_state,
@@ -1941,7 +2407,7 @@ mod tests {
             relation: None,
             echo: None,
         };
-        let snapshot = build_snapshot("!general:example.org", &[unknown], false, None);
+        let snapshot = build_snapshot("!general:example.org", &[unknown], false, None, None);
         assert_eq!(snapshot.events[0].category, EventCategory::Unknown);
         assert_eq!(
             snapshot.events[0].content,
@@ -1955,7 +2421,8 @@ mod tests {
     fn snapshot_carries_room_and_read_marker() {
         let noon = day_noon_ms(0);
         let window = vec![message_event("$1", "bob", noon, "hi")];
-        let snapshot = build_snapshot("!general:example.org", &window, false, Some("$1"));
+        let snapshot =
+            build_snapshot("!general:example.org", &window, false, Some("$1"), None);
         assert_eq!(snapshot.room_id, "!general:example.org");
         assert_eq!(snapshot.read_marker_event_id.as_deref(), Some("$1"));
     }
@@ -2228,6 +2695,201 @@ mod tests {
         assert_eq!(display.width, Some(256));
         assert_eq!(display.height, Some(256));
         assert_eq!(display.mimetype.as_deref(), Some("image/png"));
+    }
+
+    // -- Polls ---------------------------------------------------------------------
+
+    #[test]
+    fn poll_starts_flatten_from_both_event_shapes() {
+        let unstable: UnstablePollStartEventContent = serde_json::from_str(
+            r#"{
+                "org.matrix.msc3381.poll.start": {
+                    "question": { "org.matrix.msc1767.text": "Lunch?" },
+                    "kind": "org.matrix.msc3381.poll.disclosed",
+                    "answers": [
+                        { "id": "a0", "org.matrix.msc1767.text": "Pizza" },
+                        { "id": "a1", "org.matrix.msc1767.text": "Tacos" }
+                    ]
+                },
+                "org.matrix.msc1767.text": "Lunch?\n1. Pizza\n2. Tacos"
+            }"#,
+        )
+        .unwrap();
+        let UnstablePollStartEventContent::New(new) = unstable else {
+            panic!("expected a new poll start");
+        };
+        let (question, answers, disclosed, max_selections) = poll_fields_unstable(&new.poll_start);
+        assert_eq!(question, "Lunch?");
+        assert_eq!(disclosed, true);
+        assert_eq!(max_selections, 1);
+        assert_eq!(answers[0].id, "a0");
+        assert_eq!(answers[1].text, "Tacos");
+
+        let stable: ruma::events::poll::start::PollStartEventContent = serde_json::from_str(
+            r#"{
+                "m.poll": {
+                    "question": { "m.text": [{ "body": "Lunch?" }] },
+                    "kind": "m.undisclosed",
+                    "answers": [
+                        { "m.id": "a0", "m.text": [{ "body": "Pizza" }] },
+                        { "m.id": "a1", "m.text": [{ "body": "Tacos" }] }
+                    ]
+                },
+                "m.text": [{ "body": "Lunch?" }]
+            }"#,
+        )
+        .unwrap();
+        let (question, answers, disclosed, max_selections) = poll_fields_stable(&stable.poll);
+        assert_eq!(question, "Lunch?");
+        assert_eq!(disclosed, false);
+        assert_eq!(max_selections, 1);
+        assert_eq!(answers[0].id, "a0");
+        assert_eq!(answers[1].text, "Tacos");
+    }
+
+    /// A poll start window event, for the aggregation tests below.
+    fn poll_event(event_id: &str, ts: u64) -> WindowEvent {
+        WindowEvent {
+            event_id: event_id.to_string(),
+            sender: "@alice:example.org".to_string(),
+            sender_name: "alice".to_string(),
+            sender_avatar_url: None,
+            ts,
+            content: WindowContent::Poll {
+                question: "Lunch?".to_string(),
+                answers: vec![
+                    PollAnswer {
+                        id: "a0".to_string(),
+                        text: "Pizza".to_string(),
+                    },
+                    PollAnswer {
+                        id: "a1".to_string(),
+                        text: "Tacos".to_string(),
+                    },
+                ],
+                disclosed: true,
+                max_selections: 1,
+            },
+            relation: None,
+            echo: None,
+        }
+    }
+
+    /// A vote window event on the poll above.
+    fn vote_event(event_id: &str, sender: &str, ts: u64, answers: &[&str]) -> WindowEvent {
+        WindowEvent {
+            event_id: event_id.to_string(),
+            sender: sender.to_string(),
+            sender_name: sender.rsplit_once(':').map_or(sender, |(name, _)| name).to_string(),
+            sender_avatar_url: None,
+            ts,
+            content: WindowContent::PollResponse {
+                target: "$poll".to_string(),
+                answers: answers.iter().map(|id| id.to_string()).collect(),
+                labels: Vec::new(),
+            },
+            relation: None,
+            echo: None,
+        }
+    }
+
+    #[test]
+    fn poll_votes_aggregate_one_per_user() {
+        let window = vec![
+            poll_event("$poll", 100),
+            vote_event("$v1", "@alice:example.org", 100, &["a0"]),
+            vote_event("$v2", "@bob:example.org", 100, &["a1"]),
+            // Alice changes her mind: her latest vote wins, not both.
+            vote_event("$v3", "@alice:example.org", 200, &["a1"]),
+            // A selection naming an unknown answer spoils the ballot.
+            vote_event("$v4", "@carol:example.org", 100, &["a9"]),
+        ];
+        let snapshot = build_snapshot(
+            "!general:example.org",
+            &window,
+            false,
+            None,
+            Some("@alice:example.org"),
+        );
+        // The votes never render; the poll does.
+        assert_eq!(snapshot.events.len(), 1);
+        let Some(DisplayContent::Poll {
+            results,
+            total_votes,
+            my_answers,
+            ended,
+            ..
+        }) = &snapshot.events[0].content
+        else {
+            panic!("expected a poll");
+        };
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].answer_id, "a0");
+        assert_eq!(results[0].votes, 0);
+        assert_eq!(results[1].answer_id, "a1");
+        assert_eq!(results[1].votes, 2);
+        assert_eq!(*total_votes, 2);
+        assert_eq!(my_answers, &["a1".to_string()]);
+        assert!(!ended);
+    }
+
+    #[test]
+    fn poll_end_cuts_off_late_votes() {
+        let mut end = vote_event("$end", "@bob:example.org", 150, &[]);
+        end.content = WindowContent::PollEnd {
+            target: "$poll".to_string(),
+        };
+        let window = vec![
+            poll_event("$poll", 100),
+            vote_event("$v1", "@alice:example.org", 100, &["a0"]),
+            // Just in time counts; a vote after the end does not.
+            vote_event("$v2", "@carol:example.org", 150, &["a1"]),
+            vote_event("$v3", "@dave:example.org", 200, &["a1"]),
+            end,
+        ];
+        let snapshot = build_snapshot("!general:example.org", &window, false, None, None);
+        let Some(DisplayContent::Poll {
+            results,
+            total_votes,
+            ended,
+            ..
+        }) = &snapshot.events[0].content
+        else {
+            panic!("expected a poll");
+        };
+        assert!(ended);
+        assert_eq!(results[0].votes, 1);
+        assert_eq!(results[1].votes, 1);
+        assert_eq!(*total_votes, 2);
+    }
+
+    #[test]
+    fn a_failed_vote_stays_visible_for_retry() {
+        let mut echo = vote_event("txn:abc123", "@alice:example.org", 100, &["a1"]);
+        echo.content = WindowContent::PollResponse {
+            target: "$poll".to_string(),
+            answers: vec!["a1".to_string()],
+            labels: vec!["Tacos".to_string()],
+        };
+        echo.echo = Some(EchoState::Failed {
+            error: "network down".to_string(),
+        });
+        let mut model = TimelineWindow::new("!general:example.org");
+        model.events.push(poll_event("$poll", 100));
+        model.events.push(echo);
+        // The failed echo renders as its own row — the poll's tally
+        // ignores it — and the retry path can rebuild the vote.
+        let snapshot = model.snapshot(None);
+        assert_eq!(snapshot.events.len(), 2);
+        assert_eq!(
+            snapshot.events[1].send_state,
+            Some(SendState::Failed {
+                error: "network down".to_string()
+            })
+        );
+        let failed_echo = model.failed_echo("txn:abc123").expect("failed vote echo");
+        assert_eq!(failed_echo.poll_vote, Some(("$poll".to_string(), vec!["a1".to_string()])));
+        assert_eq!(failed_echo.msgtype, "m.poll.response");
     }
 
     // -- Date labels --------------------------------------------------------------------

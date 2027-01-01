@@ -276,6 +276,9 @@ impl TimelineHub {
         }
 
         let mut window = TimelineWindow::new(room_id);
+        if let Some(user) = client.user_id() {
+            window.set_own_user(user.to_owned());
+        }
         window
             .fetch_page(client, TimelineFetch::latest(PAGE_SIZE))
             .await
@@ -366,6 +369,44 @@ impl TimelineHub {
         };
         Self::emit(app, &selection, &room).await;
         outcome.map_err(|source| source.to_string())
+    }
+
+    /// Send a poll in the selected room.
+    async fn send_poll(
+        &self,
+        app: &tauri::AppHandle,
+        client: &Client,
+        question: &str,
+        answers: &[&str],
+    ) -> Result<(), String> {
+        let selection = self.selected().ok_or("no room is selected")?;
+        let room = Self::room(client, &selection.room_id)?;
+        let outcome = {
+            let mut window = selection.window.lock().await;
+            sending::send_poll(&mut window, &room, question, answers).await
+        };
+        Self::emit(app, &selection, &room).await;
+        outcome.map(|_| ()).map_err(|source| source.to_string())
+    }
+
+    /// Vote on a poll in the selected room.
+    async fn send_poll_vote(
+        &self,
+        app: &tauri::AppHandle,
+        client: &Client,
+        target_event_id: &str,
+        answer_id: &str,
+        answer_text: &str,
+    ) -> Result<(), String> {
+        let selection = self.selected().ok_or("no room is selected")?;
+        let room = Self::room(client, &selection.room_id)?;
+        let outcome = {
+            let mut window = selection.window.lock().await;
+            sending::send_poll_vote(&mut window, &room, target_event_id, answer_id, answer_text)
+                .await
+        };
+        Self::emit(app, &selection, &room).await;
+        outcome.map(|_| ()).map_err(|source| source.to_string())
     }
 
     /// Upload and send one picked file in the selected room, reporting
@@ -904,6 +945,35 @@ pub async fn send_sticker(
         }
     }
     outcome.map(|_| ())
+}
+
+/// Create a poll in the selected room: a question and its options.
+#[tauri::command]
+pub async fn create_poll(
+    state: State<'_, ShellState>,
+    app: tauri::AppHandle,
+    question: String,
+    answers: Vec<String>,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    let answers: Vec<&str> = answers.iter().map(String::as_str).collect();
+    state.timelines.send_poll(&app, &client, &question, &answers).await
+}
+
+/// Vote on a poll in the selected room with one answer.
+#[tauri::command]
+pub async fn vote_poll(
+    state: State<'_, ShellState>,
+    app: tauri::AppHandle,
+    target_event_id: String,
+    answer_id: String,
+    answer_text: String,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    state
+        .timelines
+        .send_poll_vote(&app, &client, &target_event_id, &answer_id, &answer_text)
+        .await
 }
 
 /// React to an event in the selected room; the reaction reaches the

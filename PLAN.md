@@ -92,8 +92,9 @@
 - [ ] Media handling: open with system app, reveal in folder, cache management — reference: `FilePanel.tsx`
 - [ ] Audio playback; voice-message waveform metadata
 - [ ] Video playback, GIF autoplay behavior
-- [ ] Stickers and emotes
-- [ ] Location pins (static map), polls (`m.poll`)
+- [x] Stickers and emotes — bundled hand-drawn SVG set with an upload-once picker
+- [x] Polls (`m.poll`) — send/disclose/vote/tally; location pins still open
+- [ ] Location pins (static map)
 - [ ] Link previews (OpenGraph) and embeds
 - [ ] Fallback rendering for unknown event types (raw JSON view)
 

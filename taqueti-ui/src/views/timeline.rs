@@ -11,8 +11,8 @@ use wasm_bindgen::JsCast;
 
 use crate::html::render_message_html;
 use crate::ipc::{
-    self, DisplayContent, DisplayEvent, DisplayMedia, EventCategory, MediaState, Reaction,
-    ReplyPreview, SendState,
+    self, DisplayContent, DisplayEvent, DisplayMedia, EventCategory, MediaState, PollAnswer,
+    Reaction, ReplyPreview, SendState,
 };
 use crate::store::{AppData, ComposerTarget, EventMedia, Lightbox};
 use crate::views::composer::{ComposerView, quick_reactions};
@@ -585,7 +585,151 @@ fn MessageBody(event: &DisplayEvent) -> Element {
                 }
             }
         }
+        Some(DisplayContent::Poll { .. }) => rsx! {
+            PollTile { event: event.clone() }
+        },
         _ => rsx! {},
+    }
+}
+
+/// One poll: element's rules — a disclosed poll shows its tally once
+/// the viewer has voted, an undisclosed one only once the poll has
+/// ended; clicking an answer votes with it, and clicking the current
+/// choice sends nothing. Votes after the poll ended never send.
+#[component]
+fn PollTile(event: DisplayEvent) -> Element {
+    let Some(DisplayContent::Poll {
+        question,
+        answers,
+        disclosed,
+        ended,
+        total_votes,
+        my_answers,
+        results,
+        ..
+    }) = event.content.clone()
+    else {
+        return rsx! {};
+    };
+
+    let show_results = ended || (disclosed && !my_answers.is_empty());
+    let win_count = results.iter().map(|result| result.votes).max().unwrap_or(0);
+    let summary = if ended {
+        format!("Final result based on {}", votes_label(total_votes))
+    } else if disclosed {
+        if my_answers.is_empty() {
+            if total_votes == 0 {
+                "No votes cast".to_string()
+            } else {
+                format!("{} cast. Vote to see the results", votes_label(total_votes))
+            }
+        } else {
+            format!("Based on {}", votes_label(total_votes))
+        }
+    } else {
+        "Results will be visible when the poll is ended".to_string()
+    };
+    // The per-row tally lookup, collected before the rsx loop.
+    let rows: Vec<(PollAnswer, usize)> = answers
+        .iter()
+        .map(|answer| {
+            let votes = results
+                .iter()
+                .find(|result| result.answer_id == answer.id)
+                .map_or(0, |result| result.votes);
+            (answer.clone(), votes)
+        })
+        .collect();
+
+    rsx! {
+        div { class: "poll-tile",
+            div { class: "poll-question", "{question}" }
+            div { class: "poll-summary muted", "{summary}" }
+            for (answer, answer_votes) in &rows {
+                PollOptionRow {
+                    answer: answer.clone(),
+                    votes: *answer_votes,
+                    total_votes,
+                    show_results,
+                    checked: (!ended && my_answers.iter().any(|selected| selected == &answer.id))
+                        || (ended && win_count > 0 && *answer_votes == win_count),
+                    winner: ended && win_count > 0 && *answer_votes == win_count,
+                    ended,
+                    event_id: event.event_id.clone(),
+                }
+            }
+        }
+    }
+}
+
+/// One answer row: the text, the tally bar and count once results show,
+/// the winner trophy on a closed poll's top answers, and the click that
+/// votes with it.
+#[component]
+fn PollOptionRow(
+    answer: PollAnswer,
+    votes: usize,
+    total_votes: usize,
+    show_results: bool,
+    checked: bool,
+    winner: bool,
+    ended: bool,
+    event_id: String,
+) -> Element {
+    let data = use_context::<AppData>();
+    let percent = if show_results && total_votes > 0 {
+        ((votes as f64 * 100.0) / total_votes as f64).round() as u32
+    } else {
+        0
+    };
+    let onclick = {
+        let data = data.clone();
+        let event_id = event_id.clone();
+        let answer_id = answer.id.clone();
+        let answer_text = answer.text.clone();
+        move |_: Event<MouseData>| {
+            // A closed poll takes no votes, and clicking the current
+            // choice sends nothing — element's rules.
+            if ended || checked {
+                return;
+            }
+            let mut data = data.clone();
+            let event_id = event_id.clone();
+            let answer_id = answer_id.clone();
+            let answer_text = answer_text.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Err(message) = ipc::vote_poll(&event_id, &answer_id, &answer_text).await {
+                    tracing::warn!(%message, "poll vote could not be sent");
+                    data.composer_error.set(Some(message));
+                }
+            });
+        }
+    };
+    rsx! {
+        button {
+            class: if checked { "poll-option selected" } else { "poll-option" },
+            disabled: ended,
+            onclick,
+            if show_results {
+                span { class: "poll-option-bar", style: "width: {percent}%" }
+            }
+            span { class: "poll-option-text", "{answer.text}" }
+            if winner {
+                span { class: "poll-winner", "🏆" }
+            }
+            if show_results {
+                span { class: "poll-option-count", "{votes_label(votes)}" }
+            }
+        }
+    }
+}
+
+/// The pluralized vote count element displays on poll options.
+fn votes_label(count: usize) -> String {
+    if count == 1 {
+        "1 vote".to_string()
+    } else {
+        format!("{count} votes")
     }
 }
 

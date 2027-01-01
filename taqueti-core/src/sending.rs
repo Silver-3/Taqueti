@@ -16,6 +16,14 @@ use ruma::{
     events::{
         AnyMessageLikeEventContent,
         fully_read::FullyReadEventContent,
+        poll::{
+            start::PollKind,
+            unstable_response::UnstablePollResponseEventContent,
+            unstable_start::{
+                NewUnstablePollStartEventContent, UnstablePollAnswer, UnstablePollAnswers,
+                UnstablePollStartContentBlock, UnstablePollStartEventContent,
+            },
+        },
         reaction::ReactionEventContent,
         receipt::ReceiptThread,
         relation::Annotation,
@@ -36,8 +44,8 @@ use tokio::sync::mpsc;
 use crate::markdown::MessageContent;
 use crate::stickers::Sticker;
 use crate::timeline::{
-    EchoState, MediaInfo, TimelineWindow, WindowContent, WindowEvent, WindowMedia, WindowRelation,
-    echo_id, now_millis,
+    EchoState, MediaInfo, PollAnswer, TimelineWindow, WindowContent, WindowEvent, WindowMedia,
+    WindowRelation, echo_id, now_millis,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -48,6 +56,8 @@ pub enum SendError {
     Edit(#[from] matrix_sdk::room::edit::EditError),
     #[error("invalid event ID: {0}")]
     InvalidEventId(String),
+    #[error("invalid poll: {0}")]
+    InvalidPoll(String),
     #[error("{0} is not a failed send")]
     UnknownEcho(String),
     #[error("the failed echo's media carries no file")]
@@ -146,44 +156,59 @@ pub async fn retry_send(
     // carries no prefix and markdown re-renders it; a media echo
     // re-sends its uploaded attachment — the upload is not repeated.
     // Plain text re-renders through the markdown path rather than
-    // reuse the stored HTML.
+    // reuse the stored HTML. Poll echoes re-send their stored poll or
+    // vote.
     let content: AnyMessageLikeEventContent =
-        match (failed.msgtype.as_str(), failed.media.as_ref()) {
-            ("m.sticker", Some(media)) => {
-                let source = media.source.as_ref().ok_or(SendError::MissingMedia)?;
-                StickerEventContent::with_source(
-                    failed.body.clone(),
-                    sticker_info(&media.info),
-                    StickerMediaSource::from(source.clone()),
-                )
-                .into()
-            }
-            ("m.emote", _) => {
-                let markdown = MessageContent::from_markdown(&failed.body);
-                build_message_content(&markdown, true, reply_to)?.into()
-            }
-            (_, Some(media)) => {
-                let source = media.source.as_ref().ok_or(SendError::MissingMedia)?;
-                let mimetype = media
-                    .info
-                    .mimetype
-                    .clone()
-                    .unwrap_or_else(|| "application/octet-stream".to_string());
-                apply_reply(
-                    RoomMessageEventContent::new(media_content(
-                        &failed.msgtype,
-                        &failed.body,
-                        &mimetype,
-                        media.info.size,
-                        source,
-                    )),
-                    reply_to,
-                )?
-                .into()
-            }
-            _ => {
-                let markdown = MessageContent::from_markdown(&failed.body);
-                build_message_content(&markdown, false, reply_to)?.into()
+        if let Some((question, answers)) = &failed.poll_start {
+            let poll_answers: Vec<UnstablePollAnswer> = answers
+                .iter()
+                .map(|(id, text)| UnstablePollAnswer::new(id.clone(), text.clone()))
+                .collect();
+            build_poll_start(question, &poll_answers)?.into()
+        } else if let Some((target, ids)) = &failed.poll_vote {
+            UnstablePollResponseEventContent::new(
+                ids.clone(),
+                parse_event_id(target)?,
+            )
+            .into()
+        } else {
+            match (failed.msgtype.as_str(), failed.media.as_ref()) {
+                ("m.sticker", Some(media)) => {
+                    let source = media.source.as_ref().ok_or(SendError::MissingMedia)?;
+                    StickerEventContent::with_source(
+                        failed.body.clone(),
+                        sticker_info(&media.info),
+                        StickerMediaSource::from(source.clone()),
+                    )
+                    .into()
+                }
+                ("m.emote", _) => {
+                    let markdown = MessageContent::from_markdown(&failed.body);
+                    build_message_content(&markdown, true, reply_to)?.into()
+                }
+                (_, Some(media)) => {
+                    let source = media.source.as_ref().ok_or(SendError::MissingMedia)?;
+                    let mimetype = media
+                        .info
+                        .mimetype
+                        .clone()
+                        .unwrap_or_else(|| "application/octet-stream".to_string());
+                    apply_reply(
+                        RoomMessageEventContent::new(media_content(
+                            &failed.msgtype,
+                            &failed.body,
+                            &mimetype,
+                            media.info.size,
+                            source,
+                        )),
+                        reply_to,
+                    )?
+                    .into()
+                }
+                _ => {
+                    let markdown = MessageContent::from_markdown(&failed.body);
+                    build_message_content(&markdown, false, reply_to)?.into()
+                }
             }
         };
     let txn_id: OwnedTransactionId = failed.txn_id.as_str().into();
@@ -497,6 +522,175 @@ fn sticker_info(info: &MediaInfo) -> ImageInfo {
         blurhash: info.blurhash.clone(),
         is_animated: if info.animated { Some(true) } else { None },
     })
+}
+
+/// Send a poll: the unstable start event element sends, with a local
+/// echo under a transaction ID.
+///
+/// Element lets the poll creator pick the kind; Taqueti sends disclosed
+/// polls, since its timeline has no end-poll flow for undisclosed ones
+/// to close under. Answers get sequential IDs; the fallback text lists
+/// them numbered, as element's does.
+pub async fn send_poll(
+    window: &mut TimelineWindow,
+    room: &Room,
+    question: &str,
+    answers: &[&str],
+) -> Result<SendReceipt, SendError> {
+    let txn_id = TransactionId::new();
+    let txn_str = txn_id.to_string();
+
+    let poll_answers: Vec<UnstablePollAnswer> = answers
+        .iter()
+        .enumerate()
+        .map(|(index, text)| UnstablePollAnswer::new(format!("a{index}"), *text))
+        .collect();
+    let content = build_poll_start(question, &poll_answers)?;
+    insert_poll_echo(window, room, &txn_str, question, &poll_answers).await;
+
+    match room.send(content).with_transaction_id(txn_id).await {
+        Ok(result) => {
+            window.set_echo_state(&txn_str, EchoState::Sent);
+            Ok(SendReceipt {
+                txn_id: txn_str,
+                event_id: result.response.event_id.to_string(),
+            })
+        }
+        Err(error) => {
+            window.set_echo_state(
+                &txn_str,
+                EchoState::Failed {
+                    error: error.to_string(),
+                },
+            );
+            Err(SendError::Sdk(error))
+        }
+    }
+}
+
+/// Send one vote on a poll: the unstable response event element sends,
+/// referencing the start, with a local echo under a transaction ID.
+pub async fn send_poll_vote(
+    window: &mut TimelineWindow,
+    room: &Room,
+    target_event_id: &str,
+    answer_id: &str,
+    answer_text: &str,
+) -> Result<SendReceipt, SendError> {
+    let txn_id = TransactionId::new();
+    let txn_str = txn_id.to_string();
+
+    let target = parse_event_id(target_event_id)?;
+    insert_vote_echo(window, room, &txn_str, target_event_id, answer_id, answer_text).await;
+
+    let content = UnstablePollResponseEventContent::new(vec![answer_id.to_string()], target);
+    match room.send(content).with_transaction_id(txn_id).await {
+        Ok(result) => {
+            window.set_echo_state(&txn_str, EchoState::Sent);
+            Ok(SendReceipt {
+                txn_id: txn_str,
+                event_id: result.response.event_id.to_string(),
+            })
+        }
+        Err(error) => {
+            window.set_echo_state(
+                &txn_str,
+                EchoState::Failed {
+                    error: error.to_string(),
+                },
+            );
+            Err(SendError::Sdk(error))
+        }
+    }
+}
+
+/// The poll start event for a question and its answers, shared by the
+/// send and the retry. Ruma caps the answers at element's 20-option
+/// maximum; the composer enforces its 2-option minimum.
+fn build_poll_start(
+    question: &str,
+    answers: &[UnstablePollAnswer],
+) -> Result<UnstablePollStartEventContent, SendError> {
+    let converted = UnstablePollAnswers::try_from(answers.to_vec())
+        .map_err(|error| SendError::InvalidPoll(error.to_string()))?;
+    let mut block = UnstablePollStartContentBlock::new(question, converted);
+    block.kind = PollKind::Disclosed;
+    let fallback = {
+        let lines: Vec<String> = answers
+            .iter()
+            .enumerate()
+            .map(|(index, answer)| format!("{}. {}", index + 1, answer.text))
+            .collect();
+        format!("{}\n{}", question, lines.join("\n"))
+    };
+    Ok(UnstablePollStartEventContent::New(
+        NewUnstablePollStartEventContent::plain_text(fallback, block),
+    ))
+}
+
+/// The local echo of a poll send: the flattened poll under the echo ID.
+async fn insert_poll_echo(
+    window: &mut TimelineWindow,
+    room: &Room,
+    txn_str: &str,
+    question: &str,
+    answers: &[UnstablePollAnswer],
+) {
+    let (sender, sender_name, sender_avatar_url) = echo_sender(room).await;
+    window.append_live(
+        WindowEvent {
+            event_id: echo_id(txn_str),
+            sender,
+            sender_name,
+            sender_avatar_url,
+            ts: now_millis(),
+            content: WindowContent::Poll {
+                question: question.to_string(),
+                answers: answers
+                    .iter()
+                    .map(|answer| PollAnswer {
+                        id: answer.id.clone(),
+                        text: answer.text.clone(),
+                    })
+                    .collect(),
+                disclosed: true,
+                max_selections: 1,
+            },
+            relation: None,
+            echo: Some(EchoState::Sending),
+        },
+        None,
+    );
+}
+
+/// The local echo of a vote: the selection under the echo ID, carrying
+/// the answer text so a failed echo can name what it tried to send.
+async fn insert_vote_echo(
+    window: &mut TimelineWindow,
+    room: &Room,
+    txn_str: &str,
+    target_event_id: &str,
+    answer_id: &str,
+    answer_text: &str,
+) {
+    let (sender, sender_name, sender_avatar_url) = echo_sender(room).await;
+    window.append_live(
+        WindowEvent {
+            event_id: echo_id(txn_str),
+            sender,
+            sender_name,
+            sender_avatar_url,
+            ts: now_millis(),
+            content: WindowContent::PollResponse {
+                target: target_event_id.to_string(),
+                answers: vec![answer_id.to_string()],
+                labels: vec![answer_text.to_string()],
+            },
+            relation: None,
+            echo: Some(EchoState::Sending),
+        },
+        None,
+    );
 }
 
 /// The msgtype a mimetype picks: image, video, and audio types map to
@@ -1462,6 +1656,94 @@ mod tests {
         assert_eq!(body["url"], "mxc://example.org/sticker3");
         assert_eq!(mock.requests_for(MEDIA_UPLOAD_PATH).len(), 1);
         assert_eq!(result.event_id, "$st3");
+    }
+
+    #[tokio::test]
+    async fn send_poll_sends_the_unstable_start() {
+        let mock = MockHomeserver::start();
+        mock.route_prefix(SEND_PREFIX, 200, r#"{"event_id":"$poll1"}"#);
+        let (_client, room, mut window) = synced_room(&mock).await;
+
+        let receipt = send_poll(&mut window, &room, "Lunch?", &["Pizza", "Tacos"])
+            .await
+            .unwrap();
+
+        let requests = mock.requests_for(SEND_PREFIX);
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].path.contains("org.matrix.msc3381.poll.start"),
+            "{}",
+            requests[0].path
+        );
+        let body = json_body(&requests[0]);
+        let start = &body["org.matrix.msc3381.poll.start"];
+        assert_eq!(start["question"]["org.matrix.msc1767.text"], "Lunch?");
+        assert_eq!(start["kind"], "org.matrix.msc3381.poll.disclosed");
+        assert_eq!(start["answers"][0]["id"], "a0");
+        assert_eq!(start["answers"][1]["org.matrix.msc1767.text"], "Tacos");
+        assert_eq!(body["org.matrix.msc1767.text"], "Lunch?\n1. Pizza\n2. Tacos");
+        assert_eq!(receipt.event_id, "$poll1");
+
+        let snapshot = window.snapshot(None);
+        assert_eq!(snapshot.events[0].send_state, Some(SendState::Sent));
+        assert!(matches!(
+            snapshot.events[0].content,
+            Some(crate::timeline::DisplayContent::Poll { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_poll_over_twenty_answers_is_rejected() {
+        let mock = MockHomeserver::start();
+        mock.route_prefix(SEND_PREFIX, 200, r#"{"event_id":"$poll2"}"#);
+        let (_client, room, mut window) = synced_room(&mock).await;
+
+        let answers: Vec<&str> = (0..21).map(|index| "answer").collect();
+        let error = send_poll(&mut window, &room, "Lunch?", &answers).await.unwrap_err();
+        assert!(matches!(error, SendError::InvalidPoll(_)), "{error:?}");
+        assert_eq!(mock.requests_for(SEND_PREFIX).len(), 0);
+        // Nothing echoed: the window is untouched.
+        assert_eq!(window.snapshot(None).events.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_vote_retries_under_the_same_transaction() {
+        let mock = MockHomeserver::start();
+        // A permanent error, not a 5xx: the SDK retries those with
+        // backoff for minutes, which would hang the test.
+        mock.route_prefix(
+            SEND_PREFIX,
+            403,
+            r#"{"errcode":"M_FORBIDDEN","error":"nope"}"#,
+        );
+        let (_client, room, mut window) = synced_room(&mock).await;
+
+        send_poll_vote(&mut window, &room, "$poll1", "a0", "Pizza")
+            .await
+            .unwrap_err();
+        let txn = echo_txn_of(&mock);
+
+        mock.route_prefix(SEND_PREFIX, 200, r#"{"event_id":"$v1"}"#);
+        let result = retry_send(&mut window, &room, &echo_id(&txn))
+            .await
+            .unwrap();
+
+        let requests = mock.requests_for(SEND_PREFIX);
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].path.ends_with(&txn), "{}", requests[1].path);
+        assert!(
+            requests[1].path.contains("org.matrix.msc3381.poll.response"),
+            "{}",
+            requests[1].path
+        );
+        let body = json_body(&requests[1]);
+        assert_eq!(
+            body["org.matrix.msc3381.poll.response"]["answers"][0],
+            "a0"
+        );
+        assert_eq!(body["m.relates_to"]["rel_type"], "m.reference");
+        assert_eq!(body["m.relates_to"]["event_id"], "$poll1");
+        assert_eq!(result.event_id, "$v1");
     }
 
     #[test]

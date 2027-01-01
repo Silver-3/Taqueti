@@ -38,7 +38,9 @@ with one click into the native save dialog. The composer's attach
 button uploads picked files behind a progress row; they land in the
 timeline like any other media message. The sticker button opens a
 picker with search and recents — pick one and it sends as a sticker
-message, uploading once per session.
+message, uploading once per session. The poll button creates a poll —
+question and options — and poll tiles show vote bars once you've voted
+or the poll has ended.
 Typing notices go
 out while you type, the room is marked read when you open it and when you
 scroll to the bottom, and unsent drafts persist per room. Encrypted rooms

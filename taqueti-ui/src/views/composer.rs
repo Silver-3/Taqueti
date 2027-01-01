@@ -113,6 +113,11 @@ pub fn ComposerView() -> Element {
     let stickers = use_signal(Vec::<ipc::StickerInfo>::new);
     let mut sticker_query = use_signal(String::new);
     let sticker_recents = use_signal(load_sticker_recents);
+    // Poll creation state: whether the popover is open, the question,
+    // and the option inputs — element's dialog allows 2 to 20.
+    let mut poll_open = use_signal(|| false);
+    let mut poll_question = use_signal(String::new);
+    let mut poll_options = use_signal(|| vec![String::new(), String::new()]);
     // When the last typing notice went out, for the resend throttle.
     let typing_last_sent = use_signal(|| 0f64);
     // The room the draft belongs to, for the load/save on switches.
@@ -253,6 +258,17 @@ pub fn ComposerView() -> Element {
         }
     };
 
+    // Opening the poll popover resets it; element's dialog starts from
+    // a blank question and two options.
+    let toggle_poll_create = move |_| {
+        let open = !*poll_open.peek();
+        poll_open.set(open);
+        if open {
+            poll_question.set(String::new());
+            poll_options.set(vec![String::new(), String::new()]);
+        }
+    };
+
     let toggle_preview = move |_| {
         let on = !*preview_on.peek();
         preview_on.set(on);
@@ -309,6 +325,15 @@ pub fn ComposerView() -> Element {
         &sticker_query.read().clone(),
     );
     let sticker_query_value = sticker_query.read().clone();
+    // The poll popover's controlled inputs and its create gate: a
+    // question plus at least two non-empty options.
+    let poll_question_value = poll_question.read().clone();
+    let poll_option_values = poll_options.read().clone();
+    let poll_valid = !poll_question_value.trim().is_empty()
+        && poll_option_values
+            .iter()
+            .filter(|option| !option.trim().is_empty())
+            .count() >= 2;
 
     rsx! {
         div { class: "composer",
@@ -417,6 +442,98 @@ pub fn ComposerView() -> Element {
                     }
                 }
             }
+            if *poll_open.read() {
+                div { class: "poll-create",
+                    input {
+                        class: "poll-create-question",
+                        r#type: "text",
+                        placeholder: "Question",
+                        value: "{poll_question_value}",
+                        oninput: {
+                            let mut poll_question = poll_question.clone();
+                            move |evt: FormEvent| poll_question.set(evt.data.value())
+                        },
+                    }
+                    for (index, option) in poll_option_values.iter().enumerate() {
+                        div { class: "poll-create-row",
+                            input {
+                                class: "poll-create-option",
+                                r#type: "text",
+                                placeholder: "Option {index + 1}",
+                                value: "{option}",
+                                oninput: {
+                                    let mut poll_options = poll_options.clone();
+                                    move |evt: FormEvent| {
+                                        let value = evt.data.value();
+                                        let mut options = poll_options.write();
+                                        if let Some(slot) = options.get_mut(index) {
+                                            *slot = value;
+                                        }
+                                    }
+                                },
+                            }
+                            if poll_option_values.len() > 2 {
+                                button {
+                                    class: "poll-create-remove",
+                                    title: "Remove this option",
+                                    onclick: {
+                                        let mut poll_options = poll_options.clone();
+                                        move |_| {
+                                            poll_options.write().remove(index);
+                                        }
+                                    },
+                                    "✕"
+                                }
+                            }
+                        }
+                    }
+                    div { class: "poll-create-actions",
+                        if poll_option_values.len() < 20 {
+                            button {
+                                class: "poll-create-add",
+                                title: "Add another option",
+                                onclick: {
+                                    let mut poll_options = poll_options.clone();
+                                    move |_| {
+                                        poll_options.write().push(String::new());
+                                    }
+                                },
+                                "+ Add option"
+                            }
+                        }
+                        button {
+                            class: "primary",
+                            disabled: !poll_valid,
+                            onclick: {
+                                let mut poll_open = poll_open.clone();
+                                let poll_question = poll_question.clone();
+                                let poll_options = poll_options.clone();
+                                let data = data.clone();
+                                move |_| {
+                                    let question = poll_question.read().trim().to_string();
+                                    let answers: Vec<String> = poll_options
+                                        .read()
+                                        .iter()
+                                        .map(|option| option.trim().to_string())
+                                        .filter(|option| !option.is_empty())
+                                        .collect();
+                                    poll_open.set(false);
+                                    let mut data = data.clone();
+                                    wasm_bindgen_futures::spawn_local(async move {
+                                        if let Err(message) =
+                                            ipc::create_poll(&question, &answers).await
+                                        {
+                                            tracing::warn!(%message, "poll could not be sent");
+                                            data.composer_error.set(Some(message));
+                                        }
+                                    });
+                                }
+                            },
+                            "Create poll"
+                        }
+                    }
+                }
+            }
             if let Some((label, percent, show_percent)) = upload_row {
                 div { class: "composer-upload",
                     span { class: "composer-upload-label", "{label}" }
@@ -432,6 +549,12 @@ pub fn ComposerView() -> Element {
                 }
             }
             div { class: "composer-actions",
+                button {
+                    class: if *poll_open.read() { "composer-button active" } else { "composer-button" },
+                    title: "Create a poll",
+                    onclick: toggle_poll_create,
+                    "📊"
+                }
                 button {
                     class: if *sticker_picker_open.read() { "composer-button active" } else { "composer-button" },
                     title: "Stickers",

@@ -453,9 +453,35 @@ pub enum DisplayContent {
     System {
         summary: String,
     },
+    /// A poll: the question and answers, plus the compiled tally.
+    Poll {
+        question: String,
+        answers: Vec<PollAnswer>,
+        disclosed: bool,
+        max_selections: u64,
+        ended: bool,
+        total_votes: usize,
+        my_answers: Vec<String>,
+        results: Vec<PollResult>,
+    },
     Unknown {
         event_type: String,
     },
+}
+
+/// One answer option of a poll. Mirrors
+/// `taqueti_core::timeline::PollAnswer`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PollAnswer {
+    pub id: String,
+    pub text: String,
+}
+
+/// One answer's tally. Mirrors `taqueti_core::timeline::PollResult`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PollResult {
+    pub answer_id: String,
+    pub votes: usize,
 }
 
 /// A message's media attachment as the UI sees it. Mirrors
@@ -582,6 +608,32 @@ pub async fn list_stickers() -> Result<Vec<StickerInfo>, String> {
 /// timeline.
 pub async fn send_sticker(sticker_id: &str) -> Result<(), String> {
     call("send_sticker", &json!({ "stickerId": sticker_id })).await
+}
+
+/// Create a poll in the selected room: a question and its options.
+pub async fn create_poll(question: &str, answers: &[String]) -> Result<(), String> {
+    call(
+        "create_poll",
+        &json!({ "question": question, "answers": answers }),
+    )
+    .await
+}
+
+/// Vote on a poll in the selected room with one answer.
+pub async fn vote_poll(
+    target_event_id: &str,
+    answer_id: &str,
+    answer_text: &str,
+) -> Result<(), String> {
+    call(
+        "vote_poll",
+        &json!({
+            "targetEventId": target_event_id,
+            "answerId": answer_id,
+            "answerText": answer_text,
+        }),
+    )
+    .await
 }
 
 /// Composer text as the shell renders it. Mirrors

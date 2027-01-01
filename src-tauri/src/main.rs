@@ -41,6 +41,8 @@ fn main() {
             commands::upload_media,
             commands::list_stickers,
             commands::send_sticker,
+            commands::create_poll,
+            commands::vote_poll,
             commands::retry_message,
             commands::react_to_message,
             commands::edit_message,
