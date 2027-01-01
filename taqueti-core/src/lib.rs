@@ -23,6 +23,7 @@ pub mod stickers;
 pub mod storage;
 pub mod sync;
 pub mod timeline;
+pub mod verification;
 
 #[cfg(test)]
 mod mock_hs;

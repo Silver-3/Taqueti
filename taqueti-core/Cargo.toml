@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 chrono = { workspace = true }
 comrak = { workspace = true }
+futures-util = { workspace = true }
 keyring = { workspace = true }
 matrix-sdk = { workspace = true }
 mime = { workspace = true }

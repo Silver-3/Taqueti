@@ -188,8 +188,11 @@ device-list updates. The next `cargo tauri dev` run should walk:
 
 Expected-but-alarming: on a fresh account with no key backup, messages sent
 *before* this account received the room key stay undecryptable — that is what
-the upcoming key-backup commit addresses, not a regression. The rest of
-Phase 7 (SAS verification, key backup, timeline identity badges) is not
-implemented yet; this run covers the transport fix, cross-signing bootstrap,
-and the sessions verification display.
+the upcoming key-backup commit addresses, not a regression. The SAS
+verification core (`taqueti-core/src/verification.rs`) has landed but has no
+UI yet — the real-server SAS round-trip (two devices confirming the same
+emoji list) gets walked once the verification dialog lands with it. Key
+backup and timeline identity badges are not implemented yet; this run covers
+the transport fix, cross-signing bootstrap, and the sessions verification
+display.
 

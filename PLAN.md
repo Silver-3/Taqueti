@@ -102,7 +102,7 @@
 
 - [x] Enable crypto on the account; device tracking — `e2ee` + `to_device` extensions in sliding sync; the sessions list carries element's tri-state cross-signing verification flag from the crypto store
 - [x] Cross-signing: create keys, self-verify — reference: `CreateCrossSigning.ts` — bootstrap via the SDK's `bootstrap_cross_signing_if_needed` with the password UIA retry; trigger is a sessions-dialog button until a security screen exists
-- [ ] Session verification: emoji decimal + verification request send/receive
+- [ ] Session verification: emoji decimal + verification request send/receive — core done (`taqueti-core/src/verification.rs`: flow registry, to-device discovery, SAS ops); shell commands + SAS dialog pending
 - [ ] Key backup: enable (recovery key + passphrase), restore, status checks — reference: `hooks/useKeyBackupStatus.ts`
 - [ ] Transparent encrypt/decrypt in the timeline; verified/unverified identity badges
 - [ ] Unverified-session warnings + "review all sessions" flow — reference: `hooks/useEncryptionStatus.ts`

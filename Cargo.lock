@@ -5666,6 +5666,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "comrak",
+ "futures-util",
  "keyring",
  "matrix-sdk",
  "mime",
