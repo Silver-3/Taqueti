@@ -109,6 +109,16 @@ run should walk:
   native save dialog pre-named with the event's filename; the copied file
   matches the cache entry.
 - Stickers render borderless at sticker size.
+- The composer's poll button: create a poll with a question and two
+  options — the tile reads "N votes cast. Vote to see the results"
+  until you vote, then bars and counts appear and clicking your
+  current choice sends nothing. From a second account, vote on the
+  poll: the tally updates without a restart. A poll another client
+  ended shows "Final result based on N votes" with the winners
+  flagged and no further votes accepted.
+- A room with location messages: the tile shows a pin and coordinates;
+  clicking it opens OpenStreetMap centered on the spot. A message whose
+  `geo:` URI does not parse falls back to a plain-text bubble.
 - A room with video messages: the poster (or blurhash placeholder) shows
   while the full file downloads with a progress label, then native
   controls appear and the video plays; nothing autoplays.
