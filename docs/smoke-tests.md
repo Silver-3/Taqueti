@@ -57,6 +57,16 @@ but the app had nowhere to go: dead client kept, no path back to sign-in.
 reason. The wipe is confirmed (a post-fatal fetch logged "not signed in");
 the live transition is still unwitnessed.
 
+### Run log — pre-Phase 5: session killed mid-use (fixed)
+
+~10 minutes into a fresh sign-in, a webview reload re-ran the UI's startup
+effect, and the shell rebuilt the client from the keyring unconditionally —
+dropping the working live client. The rebuilt client's stored tokens were
+rejected (401, then refresh 403), and the fatal path wiped a session that
+was perfectly healthy. **Fixed:** a resume over a live session returns the
+running session; only a fresh restore starts the sync loop. A reload now
+reconnects seamlessly.
+
 ### Run log — blank window: WebKitGTK DMABUF (resolved)
 
 Fully blank window while JS/IPC ran fine; Inspect Element opened nothing (the

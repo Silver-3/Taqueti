@@ -66,6 +66,10 @@ pub struct ShellState {
     secrets: Arc<dyn SecretStore>,
     sdk_store_dir: PathBuf,
     client: Mutex<Option<Client>>,
+    /// Who the shell believes is signed in, mirroring the live client:
+    /// [`ShellState::set_client`] to `None` clears it, and a resume over
+    /// a live session hands it back instead of rebuilding.
+    session_info: Mutex<Option<SessionInfo>>,
     sync: sync::SyncService,
     timelines: TimelineHub,
     threads: ThreadHub,
@@ -99,6 +103,7 @@ impl ShellState {
             secrets: Arc::new(KeyringStore::for_profile(profile)),
             sdk_store_dir: paths.sdk_store_dir(profile),
             client: Mutex::new(None),
+            session_info: Mutex::new(None),
             sync: sync::SyncService::new(),
             timelines: TimelineHub::default(),
             threads: ThreadHub::default(),
@@ -123,6 +128,7 @@ impl ShellState {
             secrets,
             sdk_store_dir: paths.sdk_store_dir(profile),
             client: Mutex::new(None),
+            session_info: Mutex::new(None),
             sync: sync::SyncService::new(),
             timelines: TimelineHub::default(),
             threads: ThreadHub::default(),
@@ -190,6 +196,8 @@ impl ShellState {
             }
             None => {
                 self.verification.reset();
+                // Forgetting the client forgets the session identity.
+                *self.session_info.lock().unwrap() = None;
                 *self.client.lock().unwrap() = None;
             }
         }
@@ -293,12 +301,20 @@ impl ShellState {
         session::save(self.secrets(), &persisted).map_err(|source| source.to_string())?;
         self.set_client(Some(client));
 
-        Ok(SessionInfo::from_persisted(&persisted))
+        let info = SessionInfo::from_persisted(&persisted);
+        *self.session_info.lock().unwrap() = Some(info.clone());
+        Ok(info)
     }
 
     /// Restore the stored session, if any — the startup "am I signed in?"
-    /// call.
+    /// call. A live session wins: a re-run (a webview reload re-runs the
+    /// UI's startup effect) hands back the running session instead of
+    /// rebuilding from the keyring, whose stored tokens can be stale
+    /// while the live ones still work.
     async fn resume(&self) -> Result<Option<SessionInfo>, String> {
+        if self.client().is_some() {
+            return Ok(self.session_info.lock().unwrap().clone());
+        }
         let stored = match session::load(self.secrets()) {
             Ok(stored) => stored,
             // A stored session that no longer parses is unusable: drop it
@@ -323,7 +339,9 @@ impl ShellState {
             .map_err(|source| source.to_string())?;
         self.set_client(Some(client));
 
-        Ok(Some(SessionInfo::from_persisted(&persisted)))
+        let info = SessionInfo::from_persisted(&persisted);
+        *self.session_info.lock().unwrap() = Some(info.clone());
+        Ok(Some(info))
     }
 }
 
@@ -1033,8 +1051,11 @@ pub async fn resume_session(
     state: State<'_, ShellState>,
     app: tauri::AppHandle,
 ) -> Result<Option<SessionInfo>, String> {
+    // Only a fresh restore starts a sync loop; a re-run over the live
+    // session keeps its loop running.
+    let was_live = state.client().is_some();
     let info = state.resume().await?;
-    if let (Some(_), Some(client)) = (&info, state.client()) {
+    if !was_live && let (Some(_), Some(client)) = (&info, state.client()) {
         state.start_sync(&app, client);
     }
     Ok(info)
@@ -2497,11 +2518,34 @@ mod tests {
         state.resume().await.unwrap().expect("restored");
         let store_dir = state.sdk_store_dir().to_path_buf();
         assert!(store_dir.exists(), "restoring builds the SDK store");
+        assert!(state.session_info.lock().unwrap().is_some());
 
         state.end_dead_session();
 
         assert!(state.client().is_none());
+        assert!(state.session_info.lock().unwrap().is_none());
         assert!(state.secrets().get("session").unwrap().is_none());
         assert!(!store_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn resume_keeps_a_live_session_instead_of_rebuilding() {
+        let (_dir, state) = state();
+        state.secrets().set("session", STORED_SESSION).unwrap();
+        let first = state.resume().await.unwrap().expect("restored");
+
+        // A webview reload re-runs the UI's startup effect. The second
+        // resume must hand back the live session even though the keyring
+        // has since become unreadable: rebuilding from it would kill a
+        // session that is still working.
+        state.secrets().set("session", "not json").unwrap();
+
+        let second = state.resume().await.unwrap().expect("live session");
+        assert_eq!(second, first);
+        assert!(state.client().is_some());
+        assert!(
+            state.secrets().get("session").unwrap().is_some(),
+            "a live resume leaves the keyring alone"
+        );
     }
 }
