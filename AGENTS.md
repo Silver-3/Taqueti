@@ -49,6 +49,7 @@ Full list: https://gitmoji.dev/api/gitmojis
 ## Reading & delegation
 
 - Always run the `general` subagent alongside the main agent: they work concurrently, so keep it busy whenever possible while the main agent works its own task — never idle waiting on a report.
+- Keep at least one subagent running whenever you can — even if there is no urgent task for it: have it plan the next agent's work, scout the next phase's reference code, or pre-research an upcoming decision. When one finishes, launch the next before returning to your own task.
 - `general` writes to files only when the main agent isn't touching anything in that area; otherwise it reports the changes that should be made and the main agent applies them.
 - Use the specialists for their jobs: `summarise` to read/report whole files and multi-file surveys, `locate` to find definitions/usages, `explore` for broad read-only searches, `inspect` for shell diagnostics (builds, tests, git state). Read a file directly only for a small section or when you need verbatim text for an edit.
 - Launch independent reads in parallel, ~3 at a time.
