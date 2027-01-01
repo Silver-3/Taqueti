@@ -727,26 +727,20 @@ fn resolve_event(
 
 /// The transaction ID a message event carries in `unsigned` — the one
 /// this client generated when it sent the message, tying the server's
-/// copy to its local echo.
+/// copy to its local echo. Every message-like type can carry one, so
+/// the event's own accessor answers for all of them.
 fn transaction_id_of(event: &TimelineEvent) -> Option<String> {
     match &event.kind {
         matrix_sdk::deserialized_responses::TimelineEventKind::PlainText { event } => {
-            let timeline = event.deserialize().ok()?;
-            match timeline {
-                AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
-                    SyncMessageLikeEvent::Original(original),
-                )) => original.unsigned.transaction_id.map(|txn| txn.to_string()),
-                _ => None,
-            }
+            event.deserialize().ok()?.transaction_id().map(|txn| txn.to_string())
         }
         matrix_sdk::deserialized_responses::TimelineEventKind::Decrypted(decrypted) => {
-            let timeline = decrypted.event.deserialize().ok()?;
-            match timeline {
-                AnyTimelineEvent::MessageLike(AnyMessageLikeEvent::RoomMessage(
-                    MessageLikeEvent::Original(original),
-                )) => original.unsigned.transaction_id.map(|txn| txn.to_string()),
-                _ => None,
-            }
+            decrypted
+                .event
+                .deserialize()
+                .ok()?
+                .transaction_id()
+                .map(|txn| txn.to_string())
         }
         matrix_sdk::deserialized_responses::TimelineEventKind::UnableToDecrypt { .. } => None,
     }

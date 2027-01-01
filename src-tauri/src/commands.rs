@@ -6,6 +6,7 @@
 //! who is signed in, never with what.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -58,6 +59,9 @@ pub struct ShellState {
     sync: sync::SyncService,
     timelines: TimelineHub,
     media: MediaQueue,
+    /// Each bundled sticker's uploaded mxc, so a sticker uploads once
+    /// per session; plaintext URIs only.
+    sticker_cache: Mutex<HashMap<String, ruma::OwnedMxcUri>>,
 }
 
 impl ShellState {
@@ -70,6 +74,7 @@ impl ShellState {
             sync: sync::SyncService::new(),
             timelines: TimelineHub::default(),
             media: MediaQueue::new(media_cache),
+            sticker_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -89,6 +94,7 @@ impl ShellState {
             sync: sync::SyncService::new(),
             timelines: TimelineHub::default(),
             media: MediaQueue::new(media_cache),
+            sticker_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -227,6 +233,15 @@ pub struct UploadUpdate {
     pub total: usize,
 }
 
+/// One bundled sticker for the composer's picker: its identity and the
+/// art as SVG text.
+#[derive(Debug, Clone, Serialize)]
+pub struct StickerInfo {
+    pub id: String,
+    pub name: String,
+    pub svg: String,
+}
+
 /// The selected room's live timeline: its window plus the signal that
 /// ends its observer when the room is deselected.
 struct Selection {
@@ -329,6 +344,28 @@ impl TimelineHub {
         };
         Self::emit(app, &selection, &room).await;
         outcome.map(|_| ()).map_err(|source| source.to_string())
+    }
+
+    /// Send a bundled sticker in the selected room; a cached mxc skips
+    /// the upload. The receipt carries a fresh upload's mxc for the
+    /// session cache.
+    async fn send_sticker(
+        &self,
+        app: &tauri::AppHandle,
+        client: &Client,
+        sticker: &taqueti_core::stickers::Sticker,
+        cached_mxc: Option<ruma::OwnedMxcUri>,
+    ) -> Result<sending::StickerReceipt, String> {
+        let selection = self.selected().ok_or("no room is selected")?;
+        let room = Self::room(client, &selection.room_id)?;
+        // The echo lands in the window whether the send succeeds or
+        // fails; emit either way so the UI sees the outcome at once.
+        let outcome = {
+            let mut window = selection.window.lock().await;
+            sending::send_sticker(&mut window, &room, sticker, cached_mxc).await
+        };
+        Self::emit(app, &selection, &room).await;
+        outcome.map_err(|source| source.to_string())
     }
 
     /// Upload and send one picked file in the selected room, reporting
@@ -814,6 +851,59 @@ pub async fn upload_media(
     }
     pump.abort();
     outcome
+}
+
+/// The bundled sticker set for the composer's picker.
+#[tauri::command]
+pub async fn list_stickers() -> Vec<StickerInfo> {
+    taqueti_core::stickers::bundled()
+        .iter()
+        .map(|sticker| {
+            // The picker inlines the art as HTML; the XML declaration
+            // would ride along as a bogus comment, so the preview
+            // starts at the `<svg` element.
+            let svg = String::from_utf8_lossy(sticker.data);
+            let svg = match svg.find("<svg") {
+                Some(start) => svg[start..].to_string(),
+                None => svg.into_owned(),
+            };
+            StickerInfo {
+                id: sticker.id.to_string(),
+                name: sticker.name.to_string(),
+                svg,
+            }
+        })
+        .collect()
+}
+
+/// Send a bundled sticker in the selected room. The shell caches the
+/// upload's mxc per sticker, so each sticker uploads once per session.
+#[tauri::command]
+pub async fn send_sticker(
+    app: tauri::AppHandle,
+    state: State<'_, ShellState>,
+    sticker_id: String,
+) -> Result<(), String> {
+    let client = state.client().ok_or("not signed in")?;
+    let sticker = taqueti_core::stickers::find(&sticker_id)
+        .ok_or_else(|| format!("no sticker with ID {sticker_id}"))?;
+    let cached = state.sticker_cache.lock().unwrap().get(sticker.id).cloned();
+    let outcome = state
+        .timelines
+        .send_sticker(&app, &client, sticker, cached)
+        .await;
+    // A fresh plaintext upload's mxc goes into the session cache; the
+    // failed echo (or the command's error) carries the outcome.
+    if let Ok(result) = &outcome {
+        if let Some(mxc) = &result.uploaded_mxc {
+            state
+                .sticker_cache
+                .lock()
+                .unwrap()
+                .insert(sticker.id.to_string(), mxc.clone());
+        }
+    }
+    outcome.map(|_| ())
 }
 
 /// React to an event in the selected room; the reaction reaches the

@@ -106,6 +106,13 @@ pub fn ComposerView() -> Element {
     // The draft as it was before entering edit mode, to restore on
     // cancel.
     let mut pre_edit_draft = use_signal(|| None::<String>);
+    // Sticker picker state: whether the popover is open, the bundled
+    // list (fetched on first open), the search query, and the recents
+    // the picker sorts first.
+    let mut sticker_picker_open = use_signal(|| false);
+    let stickers = use_signal(Vec::<ipc::StickerInfo>::new);
+    let mut sticker_query = use_signal(String::new);
+    let sticker_recents = use_signal(load_sticker_recents);
     // When the last typing notice went out, for the resend throttle.
     let typing_last_sent = use_signal(|| 0f64);
     // The room the draft belongs to, for the load/save on switches.
@@ -227,6 +234,25 @@ pub fn ComposerView() -> Element {
         }
     };
 
+    // Toggling the picker fetches the bundled list on first open; the
+    // search resets each time it opens.
+    let toggle_sticker_picker = move |_| {
+        let open = !*sticker_picker_open.peek();
+        sticker_picker_open.set(open);
+        sticker_query.set(String::new());
+        if open && stickers.peek().is_empty() {
+            let mut stickers = stickers.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                match ipc::list_stickers().await {
+                    Ok(list) => stickers.set(list),
+                    Err(message) => {
+                        tracing::warn!(%message, "sticker list could not be loaded");
+                    }
+                }
+            });
+        }
+    };
+
     let toggle_preview = move |_| {
         let on = !*preview_on.peek();
         preview_on.set(on);
@@ -275,6 +301,14 @@ pub fn ComposerView() -> Element {
     // disabled state reads the flag first.
     let uploading = upload_row.is_some();
     let can_send = !draft.trim().is_empty();
+    // The picker's grid: recents first, then the rest of the set,
+    // filtered by the search.
+    let sticker_grid = sticker_grid(
+        &stickers.read().clone(),
+        &sticker_recents.read().clone(),
+        &sticker_query.read().clone(),
+    );
+    let sticker_query_value = sticker_query.read().clone();
 
     rsx! {
         div { class: "composer",
@@ -342,6 +376,47 @@ pub fn ComposerView() -> Element {
                     }
                 }
             }
+            if *sticker_picker_open.read() {
+                div { class: "sticker-picker",
+                    input {
+                        class: "sticker-search",
+                        r#type: "text",
+                        placeholder: "Search stickers",
+                        value: "{sticker_query_value}",
+                        oninput: {
+                            let mut sticker_query = sticker_query.clone();
+                            move |evt: FormEvent| sticker_query.set(evt.data.value())
+                        },
+                    }
+                    div { class: "sticker-grid",
+                        for sticker in sticker_grid {
+                            button {
+                                class: "sticker-tile",
+                                title: "{sticker.name}",
+                                onclick: {
+                                    let mut data = data.clone();
+                                    let sticker_id = sticker.id.clone();
+                                    move |_| {
+                                        record_sticker_recent(sticker_recents, &sticker_id);
+                                        sticker_picker_open.set(false);
+                                        let sticker_id = sticker_id.clone();
+                                        wasm_bindgen_futures::spawn_local(async move {
+                                            if let Err(message) = ipc::send_sticker(&sticker_id).await {
+                                                tracing::warn!(%message, "sticker could not be sent");
+                                                data.composer_error.set(Some(message));
+                                            }
+                                        });
+                                    }
+                                },
+                                span {
+                                    class: "sticker-art",
+                                    dangerous_inner_html: "{sticker.svg}",
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if let Some((label, percent, show_percent)) = upload_row {
                 div { class: "composer-upload",
                     span { class: "composer-upload-label", "{label}" }
@@ -357,6 +432,12 @@ pub fn ComposerView() -> Element {
                 }
             }
             div { class: "composer-actions",
+                button {
+                    class: if *sticker_picker_open.read() { "composer-button active" } else { "composer-button" },
+                    title: "Stickers",
+                    onclick: toggle_sticker_picker,
+                    "🌟"
+                }
                 button {
                     class: "composer-button",
                     title: "Attach a file",
@@ -435,6 +516,68 @@ fn save_draft(room_id: Option<&str>, text: &str) {
     if let Err(source) = result {
         tracing::warn!(error = ?source, "draft could not be saved");
     }
+}
+
+// -- Sticker picker -----------------------------------------------------------
+
+/// localStorage key for the picker's recents.
+const STICKER_RECENTS_KEY: &str = "taqueti-sticker-recents";
+/// How many recents the picker remembers.
+const MAX_STICKER_RECENTS: usize = 24;
+
+/// The picker's grid: recents first, then the rest of the set, filtered
+/// by the search query.
+fn sticker_grid(
+    stickers: &[ipc::StickerInfo],
+    recents: &[String],
+    query: &str,
+) -> Vec<ipc::StickerInfo> {
+    let query = query.trim().to_lowercase();
+    let mut ordered: Vec<ipc::StickerInfo> = Vec::new();
+    for id in recents {
+        if let Some(sticker) = stickers.iter().find(|sticker| &sticker.id == id) {
+            ordered.push(sticker.clone());
+        }
+    }
+    for sticker in stickers {
+        if !recents.iter().any(|id| id == &sticker.id) {
+            ordered.push(sticker.clone());
+        }
+    }
+    if query.is_empty() {
+        return ordered;
+    }
+    ordered
+        .into_iter()
+        .filter(|sticker| {
+            sticker.name.to_lowercase().contains(&query)
+                || sticker.id.to_lowercase().contains(&query)
+        })
+        .collect()
+}
+
+/// Record a sent sticker as the most recent, persisting the list.
+fn record_sticker_recent(mut recents: Signal<Vec<String>>, id: &str) {
+    recents.write().retain(|existing| existing != id);
+    recents.write().insert(0, id.to_string());
+    recents.write().truncate(MAX_STICKER_RECENTS);
+    let recents = recents.read().clone();
+    let Some(storage) = local_storage() else {
+        return;
+    };
+    if let Ok(raw) = serde_json::to_string(&recents) {
+        let _ = storage.set_item(STICKER_RECENTS_KEY, &raw);
+    }
+}
+
+fn load_sticker_recents() -> Vec<String> {
+    let Some(storage) = local_storage() else {
+        return Vec::new();
+    };
+    let Some(raw) = storage.get_item(STICKER_RECENTS_KEY).ok().flatten() else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
 }
 
 // -- Emoji autocomplete -------------------------------------------------------

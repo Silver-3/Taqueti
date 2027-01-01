@@ -10,10 +10,11 @@
 
 use matrix_sdk::{Room, room::Receipts, room::edit::EditedContent};
 use ruma::{
-    EventId, OwnedTransactionId, TransactionId, UInt, UserId,
+    EventId, OwnedMxcUri, OwnedTransactionId, TransactionId, UInt, UserId,
     api::client::receipt::create_receipt::v3::ReceiptType,
     assign,
     events::{
+        AnyMessageLikeEventContent,
         fully_read::FullyReadEventContent,
         reaction::ReactionEventContent,
         receipt::ReceiptThread,
@@ -27,11 +28,13 @@ use ruma::{
                 RoomMessageEventContentWithoutRelation, VideoInfo, VideoMessageEventContent,
             },
         },
+        sticker::{StickerEventContent, StickerMediaSource},
     },
 };
 use tokio::sync::mpsc;
 
 use crate::markdown::MessageContent;
+use crate::stickers::Sticker;
 use crate::timeline::{
     EchoState, MediaInfo, TimelineWindow, WindowContent, WindowEvent, WindowMedia, WindowRelation,
     echo_id, now_millis,
@@ -139,38 +142,50 @@ pub async fn retry_send(
         .reply
         .as_ref()
         .map(|(event_id, sender)| ReplyTarget { event_id, sender });
-    // An emote's body carries no prefix; markdown re-renders it. A
-    // media echo re-sends its uploaded attachment — the upload is not
-    // repeated. Plain text re-renders through the markdown path rather
-    // than reuse the stored HTML.
-    let content = match (failed.msgtype.as_str(), failed.media.as_ref()) {
-        ("m.emote", _) => {
-            let markdown = MessageContent::from_markdown(&failed.body);
-            build_message_content(&markdown, true, reply_to)?
-        }
-        (_, Some(media)) => {
-            let source = media.source.as_ref().ok_or(SendError::MissingMedia)?;
-            let mimetype = media
-                .info
-                .mimetype
-                .clone()
-                .unwrap_or_else(|| "application/octet-stream".to_string());
-            apply_reply(
-                RoomMessageEventContent::new(media_content(
-                    &failed.msgtype,
-                    &failed.body,
-                    &mimetype,
-                    media.info.size,
-                    source,
-                )),
-                reply_to,
-            )?
-        }
-        _ => {
-            let markdown = MessageContent::from_markdown(&failed.body);
-            build_message_content(&markdown, false, reply_to)?
-        }
-    };
+    // A sticker echo re-sends its stored source; an emote's body
+    // carries no prefix and markdown re-renders it; a media echo
+    // re-sends its uploaded attachment — the upload is not repeated.
+    // Plain text re-renders through the markdown path rather than
+    // reuse the stored HTML.
+    let content: AnyMessageLikeEventContent =
+        match (failed.msgtype.as_str(), failed.media.as_ref()) {
+            ("m.sticker", Some(media)) => {
+                let source = media.source.as_ref().ok_or(SendError::MissingMedia)?;
+                StickerEventContent::with_source(
+                    failed.body.clone(),
+                    sticker_info(&media.info),
+                    StickerMediaSource::from(source.clone()),
+                )
+                .into()
+            }
+            ("m.emote", _) => {
+                let markdown = MessageContent::from_markdown(&failed.body);
+                build_message_content(&markdown, true, reply_to)?.into()
+            }
+            (_, Some(media)) => {
+                let source = media.source.as_ref().ok_or(SendError::MissingMedia)?;
+                let mimetype = media
+                    .info
+                    .mimetype
+                    .clone()
+                    .unwrap_or_else(|| "application/octet-stream".to_string());
+                apply_reply(
+                    RoomMessageEventContent::new(media_content(
+                        &failed.msgtype,
+                        &failed.body,
+                        &mimetype,
+                        media.info.size,
+                        source,
+                    )),
+                    reply_to,
+                )?
+                .into()
+            }
+            _ => {
+                let markdown = MessageContent::from_markdown(&failed.body);
+                build_message_content(&markdown, false, reply_to)?.into()
+            }
+        };
     let txn_id: OwnedTransactionId = failed.txn_id.as_str().into();
 
     window.set_echo_state(&failed.txn_id, EchoState::Sending);
@@ -352,6 +367,136 @@ pub async fn send_media(
             Err(SendError::Sdk(error))
         }
     }
+}
+
+/// The outcome of a sticker send: the receipt, plus the mxc URI when a
+/// fresh plaintext upload produced one — the shell caches it so the
+/// sticker uploads once per session.
+#[derive(Debug)]
+pub struct StickerReceipt {
+    pub receipt: SendReceipt,
+    pub uploaded_mxc: Option<OwnedMxcUri>,
+}
+
+/// Send a bundled sticker: upload it unless the shell already holds its
+/// mxc, echo it into the window, and send under a transaction ID.
+///
+/// The room's encryption state picks the upload path, as media sends
+/// do; encrypted copies upload per send, so the cache holds plaintext
+/// URIs only.
+pub async fn send_sticker(
+    window: &mut TimelineWindow,
+    room: &Room,
+    sticker: &Sticker,
+    cached_mxc: Option<OwnedMxcUri>,
+) -> Result<StickerReceipt, SendError> {
+    let mimetype = mime_guess::from_path(sticker.filename).first_or_octet_stream();
+    let client = room.client();
+
+    let (source, uploaded_mxc) = if let Some(url) = cached_mxc {
+        (StickerMediaSource::Plain(url), None)
+    } else if room.latest_encryption_state().await?.is_encrypted() {
+        let mut cursor = std::io::Cursor::new(sticker.data);
+        let encrypted = client.upload_encrypted_file(&mut cursor).await?;
+        (StickerMediaSource::Encrypted(Box::new(encrypted)), None)
+    } else {
+        let response = client
+            .media()
+            .upload(&mimetype, sticker.data.to_vec(), None)
+            .await?;
+        (
+            StickerMediaSource::Plain(response.content_uri.clone()),
+            Some(response.content_uri),
+        )
+    };
+
+    let txn_id = TransactionId::new();
+    let txn_str = txn_id.to_string();
+
+    insert_sticker_echo(window, room, &txn_str, sticker, &source).await;
+
+    let mimetype = mimetype.essence_str().to_string();
+    let info = assign!(ImageInfo::new(), {
+        mimetype: Some(mimetype),
+        size: Some(UInt::new_wrapping(sticker.data.len() as u64)),
+    });
+    let content = StickerEventContent::with_source(sticker.name.to_string(), info, source);
+
+    match room.send(content).with_transaction_id(txn_id).await {
+        Ok(result) => {
+            window.set_echo_state(&txn_str, EchoState::Sent);
+            Ok(StickerReceipt {
+                receipt: SendReceipt {
+                    txn_id: txn_str,
+                    event_id: result.response.event_id.to_string(),
+                },
+                uploaded_mxc,
+            })
+        }
+        Err(error) => {
+            window.set_echo_state(
+                &txn_str,
+                EchoState::Failed {
+                    error: error.to_string(),
+                },
+            );
+            Err(SendError::Sdk(error))
+        }
+    }
+}
+
+/// The local echo of a sticker send: the art's source and info under
+/// the echo ID, in `Sending` state.
+async fn insert_sticker_echo(
+    window: &mut TimelineWindow,
+    room: &Room,
+    txn_str: &str,
+    sticker: &Sticker,
+    source: &StickerMediaSource,
+) {
+    let (sender, sender_name, sender_avatar_url) = echo_sender(room).await;
+    let mimetype = mime_guess::from_path(sticker.filename).first_or_octet_stream();
+    window.append_live(
+        WindowEvent {
+            event_id: echo_id(txn_str),
+            sender,
+            sender_name,
+            sender_avatar_url,
+            ts: now_millis(),
+            content: WindowContent::Message {
+                msgtype: "m.sticker".to_string(),
+                body: sticker.name.to_string(),
+                formatted_body: None,
+                format: None,
+                media: Some(Box::new(WindowMedia {
+                    source: Some(MediaSource::from(source.clone())),
+                    thumbnail: None,
+                    info: MediaInfo {
+                        mimetype: Some(mimetype.essence_str().to_string()),
+                        size: Some(sticker.data.len() as u64),
+                        ..MediaInfo::default()
+                    },
+                    geo_uri: None,
+                })),
+            },
+            relation: None,
+            echo: Some(EchoState::Sending),
+        },
+        None,
+    );
+}
+
+/// The sticker event's info block, rebuilt from the echo's stored
+/// metadata for a retry.
+fn sticker_info(info: &MediaInfo) -> ImageInfo {
+    assign!(ImageInfo::new(), {
+        mimetype: info.mimetype.clone(),
+        size: info.size.map(UInt::new_wrapping),
+        width: info.width.map(UInt::new_wrapping),
+        height: info.height.map(UInt::new_wrapping),
+        blurhash: info.blurhash.clone(),
+        is_animated: if info.animated { Some(true) } else { None },
+    })
 }
 
 /// The msgtype a mimetype picks: image, video, and audio types map to
@@ -1223,6 +1368,100 @@ mod tests {
         assert_eq!(mock.requests_for(MEDIA_UPLOAD_PATH).len(), 1);
         assert_eq!(receipt.event_id, "$retried");
         assert_eq!(echo_display(&window, &txn), Some(SendState::Sent));
+    }
+
+    #[tokio::test]
+    async fn send_sticker_uploads_and_echoes() {
+        let mock = MockHomeserver::start();
+        route_uploads(&mock, "mxc://example.org/sticker1");
+        mock.route_prefix(SEND_PREFIX, 200, r#"{"event_id":"$st1"}"#);
+        let (_client, room, mut window) = synced_room(&mock).await;
+
+        let sticker = crate::stickers::find("heart").unwrap();
+        let result = send_sticker(&mut window, &room, sticker, None).await.unwrap();
+
+        assert_eq!(result.receipt.event_id, "$st1");
+        assert!(result.uploaded_mxc.is_some());
+        assert_eq!(mock.requests_for(MEDIA_UPLOAD_PATH).len(), 1);
+
+        let requests = mock.requests_for(SEND_PREFIX);
+        assert_eq!(requests.len(), 1);
+        let body = json_body(&requests[0]);
+        assert_eq!(body["body"], "Heart");
+        assert_eq!(body["url"], "mxc://example.org/sticker1");
+        assert_eq!(body["info"]["mimetype"], "image/svg+xml");
+
+        // The echo carries the sticker's source under the sticker
+        // msgtype, now Sent.
+        let snapshot = window.snapshot(None);
+        let echo = snapshot
+            .events
+            .iter()
+            .find(|event| event.event_id == echo_id(&result.receipt.txn_id))
+            .expect("echo in snapshot");
+        assert_eq!(echo.send_state, Some(SendState::Sent));
+        match &echo.content {
+            Some(crate::timeline::DisplayContent::Message { msgtype, body, media, .. }) => {
+                assert_eq!(msgtype, "m.sticker");
+                assert_eq!(body, "Heart");
+                assert!(media.is_some());
+            }
+            other => panic!("expected a sticker message, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cached_sticker_mxc_skips_the_upload() {
+        let mock = MockHomeserver::start();
+        mock.route_prefix(SEND_PREFIX, 200, r#"{"event_id":"$st2"}"#);
+        let (_client, room, mut window) = synced_room(&mock).await;
+
+        let sticker = crate::stickers::find("star").unwrap();
+        let cached = ruma::OwnedMxcUri::from("mxc://example.org/cached");
+        let result = send_sticker(&mut window, &room, sticker, Some(cached)).await.unwrap();
+
+        // No upload: the cached URI rides the event, and the shell gets
+        // nothing new to cache.
+        assert_eq!(mock.requests_for(MEDIA_UPLOAD_PATH).len(), 0);
+        assert!(result.uploaded_mxc.is_none());
+        let body = json_body(&mock.requests_for(SEND_PREFIX)[0]);
+        assert_eq!(body["url"], "mxc://example.org/cached");
+        assert_eq!(result.receipt.event_id, "$st2");
+    }
+
+    #[tokio::test]
+    async fn a_failed_sticker_send_retries() {
+        let mock = MockHomeserver::start();
+        route_uploads(&mock, "mxc://example.org/sticker3");
+        // A permanent error, not a 5xx: the SDK retries those with
+        // backoff for minutes, which would hang the test.
+        mock.route_prefix(
+            SEND_PREFIX,
+            403,
+            r#"{"errcode":"M_FORBIDDEN","error":"nope"}"#,
+        );
+        let (_client, room, mut window) = synced_room(&mock).await;
+
+        let sticker = crate::stickers::find("fire").unwrap();
+        send_sticker(&mut window, &room, sticker, None).await.unwrap_err();
+        let txn = echo_txn_of(&mock);
+
+        // The server recovers: the most recently registered prefix wins.
+        mock.route_prefix(SEND_PREFIX, 200, r#"{"event_id":"$st3"}"#);
+        let result = retry_send(&mut window, &room, &echo_id(&txn))
+            .await
+            .unwrap();
+
+        // The retry re-sends the stored source under the same
+        // transaction — no second upload.
+        let requests = mock.requests_for(SEND_PREFIX);
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].path.ends_with(&txn), "{}", requests[1].path);
+        let body = json_body(&requests[1]);
+        assert_eq!(body["body"], "Fire");
+        assert_eq!(body["url"], "mxc://example.org/sticker3");
+        assert_eq!(mock.requests_for(MEDIA_UPLOAD_PATH).len(), 1);
+        assert_eq!(result.event_id, "$st3");
     }
 
     #[test]

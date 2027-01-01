@@ -18,6 +18,7 @@ pub mod secrets;
 pub mod sending;
 pub mod session;
 pub mod spaces;
+pub mod stickers;
 pub mod storage;
 pub mod sync;
 pub mod timeline;

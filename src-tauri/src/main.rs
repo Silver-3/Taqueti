@@ -39,6 +39,8 @@ fn main() {
             commands::load_older_messages,
             commands::send_message,
             commands::upload_media,
+            commands::list_stickers,
+            commands::send_sticker,
             commands::retry_message,
             commands::react_to_message,
             commands::edit_message,

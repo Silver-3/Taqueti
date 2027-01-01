@@ -36,7 +36,9 @@ messages get a player with a seek bar and waveform, animated images
 carry the GIF badge and animate on hover, and file messages download
 with one click into the native save dialog. The composer's attach
 button uploads picked files behind a progress row; they land in the
-timeline like any other media message.
+timeline like any other media message. The sticker button opens a
+picker with search and recents — pick one and it sends as a sticker
+message, uploading once per session.
 Typing notices go
 out while you type, the room is marked read when you open it and when you
 scroll to the bottom, and unsent drafts persist per room. Encrypted rooms

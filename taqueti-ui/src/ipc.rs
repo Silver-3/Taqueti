@@ -563,6 +563,27 @@ pub struct UploadUpdate {
     pub total: usize,
 }
 
+/// One bundled sticker for the picker — mirrors the shell's
+/// `StickerInfo`. The art is SVG text the picker renders inline.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct StickerInfo {
+    pub id: String,
+    pub name: String,
+    pub svg: String,
+}
+
+/// The bundled sticker set for the composer's picker.
+pub async fn list_stickers() -> Result<Vec<StickerInfo>, String> {
+    call("list_stickers", &json!({})).await
+}
+
+/// Send a bundled sticker in the selected room, by its ID. The shell
+/// uploads it once per session; the sticker's echo arrives through the
+/// timeline.
+pub async fn send_sticker(sticker_id: &str) -> Result<(), String> {
+    call("send_sticker", &json!({ "stickerId": sticker_id })).await
+}
+
 /// Composer text as the shell renders it. Mirrors
 /// `taqueti_core::markdown::MessageContent`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
