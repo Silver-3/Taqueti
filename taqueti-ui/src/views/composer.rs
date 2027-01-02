@@ -2,7 +2,7 @@
 //! banners, emoji autocomplete, a markdown preview, and the typing
 //! notice. Drafts persist per room in localStorage.
 
-use dioxus::html::{Key, Modifiers};
+use dioxus::html::{ClipboardEvent, Key, Modifiers};
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
@@ -90,6 +90,25 @@ const EMOJI: [(&str, &str); 60] = [
 /// entries of the autocomplete set.
 pub(crate) fn quick_reactions() -> &'static [(&'static str, &'static str)] {
     &EMOJI[..12]
+}
+
+/// Read one file that came from the webview — pasted or dropped — for
+/// the shell: the file lives only in the browser, with no filesystem
+/// path to hand over, so the bytes travel base64-encoded.
+pub(crate) async fn webview_file(file: &web_sys::File) -> Result<ipc::UploadedFile, String> {
+    use base64::Engine as _;
+
+    let blob = file
+        .dyn_ref::<web_sys::Blob>()
+        .ok_or_else(|| format!("{} could not be read", file.name()))?;
+    let buffer = wasm_bindgen_futures::JsFuture::from(blob.array_buffer())
+        .await
+        .map_err(|source| source.as_string().unwrap_or_else(|| format!("{source:?}")))?;
+    Ok(ipc::UploadedFile {
+        filename: file.name(),
+        data: base64::engine::general_purpose::STANDARD
+            .encode(js_sys::Uint8Array::new(&buffer).to_vec()),
+    })
 }
 
 #[component]
@@ -233,6 +252,69 @@ pub fn ComposerView() -> Element {
                 data.upload.set(None);
                 if let Err(message) = outcome {
                     tracing::warn!(%message, "upload could not be sent");
+                    data.composer_error.set(Some(message));
+                }
+            });
+        }
+    };
+
+    let on_paste = {
+        let data = data;
+        move |event: ClipboardEvent| {
+            // Element's rule: clipboard files win over text unless RTF
+            // is on the clipboard — Office on macOS puts a bitmap
+            // beside the text it copies, and file managers put the
+            // filename in as plain text.
+            let Some(raw) = event.data.downcast::<web_sys::Event>() else {
+                return;
+            };
+            let Some(clipboard) = raw.dyn_ref::<web_sys::ClipboardEvent>() else {
+                return;
+            };
+            let Some(transfer) = clipboard.clipboard_data() else {
+                return;
+            };
+            let Some(files) = transfer.files() else {
+                return;
+            };
+            let has_rtf = transfer
+                .types()
+                .iter()
+                .any(|kind| kind.as_string().as_deref() == Some("text/rtf"));
+            if files.length() == 0 || has_rtf {
+                return; // a text paste: the browser inserts it
+            }
+            event.prevent_default();
+            // The row appears with the read; the shell's first
+            // progress event fills in the filename.
+            let mut data = data;
+            data.upload.set(Some(ipc::UploadUpdate {
+                room_id: String::new(),
+                filename: String::new(),
+                received: 0,
+                total: 0,
+            }));
+            wasm_bindgen_futures::spawn_local(async move {
+                let mut payloads = Vec::new();
+                let mut outcome = Ok(());
+                for index in 0..files.length() {
+                    let Some(file) = files.item(index) else {
+                        continue;
+                    };
+                    match webview_file(&file).await {
+                        Ok(payload) => payloads.push(payload),
+                        Err(message) => {
+                            outcome = Err(message);
+                            break;
+                        }
+                    }
+                }
+                if outcome.is_ok() && !payloads.is_empty() {
+                    outcome = ipc::upload_files(&payloads).await;
+                }
+                data.upload.set(None);
+                if let Err(message) = outcome {
+                    tracing::warn!(%message, "pasted file could not be sent");
                     data.composer_error.set(Some(message));
                 }
             });
@@ -393,6 +475,7 @@ pub fn ComposerView() -> Element {
                     value: "{draft}",
                     oninput: on_input,
                     onkeydown: on_keydown,
+                    onpaste: on_paste,
                 }
             }
             if !suggestions.is_empty() {

@@ -115,6 +115,7 @@ fn main() {
             commands::load_more_thread_list,
             commands::send_message,
             commands::upload_media,
+            commands::upload_files,
             commands::list_stickers,
             commands::send_sticker,
             commands::create_poll,

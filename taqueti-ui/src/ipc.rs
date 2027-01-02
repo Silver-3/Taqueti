@@ -592,6 +592,23 @@ pub async fn upload_media(
     .await
 }
 
+/// One webview file for `upload_files`: its name, and its bytes
+/// base64-encoded.
+#[derive(Serialize)]
+pub struct UploadedFile {
+    pub filename: String,
+    pub data: String,
+}
+
+/// Send files that arrived from the webview — pasted into the composer
+/// or dropped on the room — as media messages. The shell holds no
+/// filesystem path to read, so the bytes travel base64-encoded; the
+/// upload's byte progress arrives as `upload-update` events while it
+/// runs, and the sent messages' echoes arrive through the timeline.
+pub async fn upload_files(files: &[UploadedFile]) -> Result<(), String> {
+    call("upload_files", &json!({ "files": files })).await
+}
+
 /// The webview URL for a cached file: the shell's asset protocol, whose
 /// scope covers the profile's media cache. The encoding matches the
 /// runtime's `convertFileSrc` — `encodeURIComponent` over the whole

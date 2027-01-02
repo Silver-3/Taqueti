@@ -124,6 +124,7 @@ Expected noise: Phase 4's undecryptable-room rows persist until Phase 7; new
 - [ ] File row: click downloads — progress on the row while slow — ending at the save dialog pre-named with the filename, one click even when uncached
 - [ ] GIF: badge shows; hover hides it, shows the filename banner, swaps in the animated file; size labels JEDEC-style (`20.35 KB`, `1.5 MB`)
 - [ ] Attach: image upload row shows filename + byte progress → echo → tile renders after download; unknown extension sends as `m.file` with the filename as body; cancelling the dialog leaves no trace; offline echo fails, Retry re-sends without re-uploading
+- [ ] Paste: Ctrl/⌘+V an image file into the composer uploads it directly — upload row, echo, and tile as the Attach flow; pasting text still inserts the text
 - [ ] `/me waves` sends an emote ("* alice waves", no `/me` in the body); bare `/me` sends as ordinary text; editing your own emote loads `/me waves` into the composer; removing the prefix turns the edit into plain text
 - [ ] Cache cap: set `storage.media_cache_max_size_mib` low in `~/.config/dev.taqueti/config.toml` (not the profile dir; unknown keys fail startup), restart → oldest files evicted (startup trim)
 

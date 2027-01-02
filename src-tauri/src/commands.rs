@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use taqueti_core::{
     auth::{self, DEFAULT_DEVICE_NAME},
     client::build_client,
@@ -2064,6 +2064,86 @@ pub async fn upload_media(
                 &client,
                 sending::MediaFile { filename, data },
                 reply_to,
+                Some(tx.clone()),
+            )
+            .await
+        {
+            outcome = Err(source);
+            break;
+        }
+    }
+    pump.abort();
+    outcome
+}
+
+/// One file that came from the webview — pasted into the composer or
+/// dropped on the room. The UI holds the bytes but no filesystem path
+/// to hand over, so they travel base64-encoded.
+#[derive(Debug, Deserialize)]
+pub struct WebviewFile {
+    filename: String,
+    data: String,
+}
+
+/// Send files that arrived from the webview as media messages: each
+/// file uploads and sends in turn, and the timeline's echoes carry the
+/// outcomes. Byte progress goes out as `upload-update` events while the
+/// uploads run, as the attach button's uploads do.
+#[tauri::command]
+pub async fn upload_files(
+    app: tauri::AppHandle,
+    state: State<'_, ShellState>,
+    files: Vec<WebviewFile>,
+) -> Result<(), String> {
+    use base64::Engine as _;
+
+    let client = state.client().ok_or("not signed in")?;
+    let selection = state.timelines.selected().ok_or("no room is selected")?;
+    if files.is_empty() {
+        return Ok(());
+    }
+
+    // Forward the uploads' byte progress to the UI until they end.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<sending::UploadProgress>();
+    let room_id = selection.room_id.clone();
+    let app_emit = app.clone();
+    let pump = tauri::async_runtime::spawn(async move {
+        // The receiver closes once every send has dropped its sender.
+        while let Some(update) = rx.recv().await {
+            let _ = app_emit.emit(
+                "upload-update",
+                &UploadUpdate {
+                    room_id: room_id.clone(),
+                    filename: update.filename,
+                    received: update.received,
+                    total: update.total,
+                },
+            );
+        }
+    });
+
+    // Each file uploads and sends on its own; a failure stops the
+    // rest — the failed file's echo (or, when the upload itself
+    // failed, the command's error) says why.
+    let mut outcome = Ok(());
+    for file in &files {
+        let data = match base64::engine::general_purpose::STANDARD.decode(&file.data) {
+            Ok(data) => data,
+            Err(source) => {
+                outcome = Err(format!("{} did not arrive intact: {source}", file.filename));
+                break;
+            }
+        };
+        if let Err(source) = state
+            .timelines
+            .send_media(
+                &app,
+                &client,
+                sending::MediaFile {
+                    filename: file.filename.clone(),
+                    data,
+                },
+                None,
                 Some(tx.clone()),
             )
             .await
