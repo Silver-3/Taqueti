@@ -6,6 +6,7 @@
 //! around it — bottom-anchored reads, back-pagination with a preserved
 //! position, a jump-to-latest counter, and the read marker.
 
+use dioxus::html::DragEvent;
 use dioxus::prelude::*;
 use wasm_bindgen::JsCast;
 
@@ -15,7 +16,7 @@ use crate::ipc::{
     PollAnswer, Reaction, ReadReceipt, ReplyPreview, SendState, ShieldTone, ThreadFilter,
 };
 use crate::store::{AppData, ComposerTarget, EventMedia, Lightbox};
-use crate::views::composer::{ComposerView, quick_reactions};
+use crate::views::composer::{ComposerView, quick_reactions, webview_file};
 use crate::views::member_panel::MemberPanel;
 use crate::views::room_settings::RoomSettingsDialog;
 use crate::views::sidebar::initials;
@@ -88,6 +89,12 @@ pub fn TimelineView(own_user: String) -> Element {
     // Switching rooms closes the settings dialog and the thread panel,
     // so neither shows one room's content under another room's header.
     let mut last_settings_room = use_signal(|| None::<String>);
+    // Drag-and-drop upload state (element's FileDropTarget): the counter
+    // tracks the pointer as it crosses nested children — the overlay
+    // stays up until the leave that ends the drag — and only a drag
+    // carrying files shows it.
+    let mut drag_counter = use_signal(|| 0usize);
+    let mut dragging_files = use_signal(|| false);
     use_effect(move || {
         let room = data.selected_room.read().clone();
         if last_settings_room.peek().as_deref() != room.as_deref() {
@@ -551,8 +558,108 @@ pub fn TimelineView(own_user: String) -> Element {
         });
     });
 
+    // Files dropped on the room area upload straight through the shell,
+    // as pasted ones do.
+    let on_drag_enter = {
+        move |event: DragEvent| {
+            event.prevent_default();
+            // The counter moves for every drag, files or not, so it
+            // stays in sync as the pointer crosses nested children.
+            let current = *drag_counter.peek();
+            drag_counter.set(current + 1);
+            if drag_carries_files(&event) {
+                dragging_files.set(true);
+            }
+        }
+    };
+    let on_drag_leave = move |event: DragEvent| {
+        event.prevent_default();
+        let current = *drag_counter.peek();
+        let next = current.saturating_sub(1);
+        if next == 0 {
+            dragging_files.set(false);
+        }
+        drag_counter.set(next);
+    };
+    let on_drag_over = move |event: DragEvent| {
+        event.prevent_default();
+        // The cursor promises what the drop will take: element sets
+        // "copy" for files, "none" for everything else.
+        let effect = if drag_carries_files(&event) {
+            "copy"
+        } else {
+            "none"
+        };
+        if let Some(transfer) = event
+            .data
+            .downcast::<web_sys::DragEvent>()
+            .and_then(|drag| drag.data_transfer())
+        {
+            transfer.set_drop_effect(effect);
+        }
+    };
+    let on_drop = move |event: DragEvent| {
+        event.prevent_default();
+        drag_counter.set(0);
+        dragging_files.set(false);
+        let Some(transfer) = event
+            .data
+            .downcast::<web_sys::DragEvent>()
+            .and_then(|drag| drag.data_transfer())
+        else {
+            return;
+        };
+        let Some(file_list) = transfer.files() else {
+            return;
+        };
+        let mut files = Vec::with_capacity(file_list.length() as usize);
+        for index in 0..file_list.length() {
+            if let Some(file) = file_list.item(index) {
+                files.push(file);
+            }
+        }
+        if files.is_empty() {
+            return;
+        }
+        let mut data = data;
+        // The row appears with the read; the shell's first progress
+        // event fills in the filename.
+        data.upload.set(Some(ipc::UploadUpdate {
+            room_id: String::new(),
+            filename: String::new(),
+            received: 0,
+            total: 0,
+        }));
+        wasm_bindgen_futures::spawn_local(async move {
+            let mut payloads = Vec::new();
+            let mut outcome = Ok(());
+            for file in &files {
+                match webview_file(file).await {
+                    Ok(payload) => payloads.push(payload),
+                    Err(message) => {
+                        outcome = Err(message);
+                        break;
+                    }
+                }
+            }
+            if outcome.is_ok() && !payloads.is_empty() {
+                outcome = ipc::upload_files(&payloads).await;
+            }
+            data.upload.set(None);
+            if let Err(message) = outcome {
+                tracing::warn!(%message, "dropped file could not be sent");
+                data.composer_error.set(Some(message));
+            }
+        });
+    };
+
     rsx! {
-        div { class: "timeline-area",
+        div {
+            class: "timeline-area",
+            ondragenter: on_drag_enter,
+            ondragleave: on_drag_leave,
+            ondragover: on_drag_over,
+            ondrop: on_drop,
             div { class: "timeline",
                 div { class: "room-header",
                     h1 { "{room_name}" }
@@ -726,8 +833,35 @@ pub fn TimelineView(own_user: String) -> Element {
                     }
                 }
             }
+            if *dragging_files.read() {
+                div { class: "drop-overlay",
+                    svg { view_box: "0 0 24 24",
+                        path { d: "M9 16h6v-6h4l-7-7-7 7h4v6zm-4 2h14v2H5v-2z" }
+                    }
+                    span { "Drop file here to upload" }
+                }
+            }
         }
     }
+}
+
+/// Whether a drag carries files, element's check: the DataTransfer's
+/// types name files as `Files`, or `application/x-moz-file` on
+/// Firefox.
+fn drag_carries_files(event: &DragEvent) -> bool {
+    let Some(transfer) = event
+        .data
+        .downcast::<web_sys::DragEvent>()
+        .and_then(|drag| drag.data_transfer())
+    else {
+        return false;
+    };
+    transfer.types().iter().any(|kind| {
+        matches!(
+            kind.as_string().as_deref(),
+            Some("Files") | Some("application/x-moz-file")
+        )
+    })
 }
 
 /// Element's unencrypted-room warning: the bubble that nags rooms without

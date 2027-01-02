@@ -72,7 +72,7 @@
 - [x] Replies (`m.in_reply_to`), edits (`m.replace`), reactions (`m.annotation`) with emoji picker
 - [ ] Read receipts, typing notifications, presence (best effort)
 - [x] Scroll UX: jump-to-latest, "N new messages" pill, unread divider
-- [ ] Composer: draft persistence, markdown preview, emoji autocomplete, drag-and-drop target — reference: `FileDropTarget.tsx`, `AutocompleteInput.tsx`
+- [x] Composer: draft persistence, markdown preview, emoji autocomplete, drag-and-drop target — reference: `FileDropTarget.tsx`, `AutocompleteInput.tsx`
 - [x] Timestamps, avatars, resolved display names, delivery indicators
 
 ## Phase 6 — Rich events & media
