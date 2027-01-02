@@ -1796,7 +1796,11 @@ fn ImageTile(event: DisplayEvent, media: DisplayMedia, sticker: bool) -> Element
     };
     let mut hover = use_signal(|| false);
 
-    let sizing = tile_sizing(&media);
+    let ready = matches!(
+        entry.as_ref().and_then(|entry| entry.state.as_ref()),
+        Some(MediaState::Ready { .. })
+    );
+    let sizing = frame_sizing(&media, ready);
     let tile_class = if sticker {
         "m-image-tile sticker"
     } else {
@@ -1804,10 +1808,6 @@ fn ImageTile(event: DisplayEvent, media: DisplayMedia, sticker: bool) -> Element
     };
     let alt = message_body(&event);
     let label = file_label(&media, &alt);
-    let ready = matches!(
-        entry.as_ref().and_then(|entry| entry.state.as_ref()),
-        Some(MediaState::Ready { .. })
-    );
 
     // The hover swap needs the full file cached; until then the
     // thumbnail stands.
@@ -2462,17 +2462,27 @@ fn open_lightbox_from(data: &AppData, clicked: &DisplayEvent) {
     lightbox.set(Some(Lightbox { events, index }));
 }
 
+/// The tile's frame for a loading state: unknown dimensions get the
+/// placeholder's 4:3.
+pub(crate) fn tile_sizing(media: &DisplayMedia) -> String {
+    frame_sizing(media, false)
+}
+
 /// The tile's frame: element's `suggestedSize` at the default
 /// preference — the event's proportions inside a 324×324 (landscape) or
-/// 183×324 (portrait) box. Unknown dimensions get the placeholder's 4:3.
-pub(crate) fn tile_sizing(media: &DisplayMedia) -> String {
-    let fallback = "width: min(100%, 320px); aspect-ratio: 4/3;".to_string();
-    let (Some(width), Some(height)) = (media.width, media.height) else {
-        return fallback;
+/// 183×324 (portrait) box. Unknown dimensions get the placeholder's 4:3
+/// — unless the image has loaded (`loaded`), in which case it keeps its
+/// natural proportions: forcing the placeholder's frame on a loaded
+/// image crops anything that isn't 4:3, and element forces no ratio
+/// here at all.
+fn frame_sizing(media: &DisplayMedia, loaded: bool) -> String {
+    let Some((width, height)) = tile_dimensions(media) else {
+        return if loaded {
+            "width: min(100%, 320px);".to_string()
+        } else {
+            "width: min(100%, 320px); aspect-ratio: 4/3;".to_string()
+        };
     };
-    if width == 0 || height == 0 {
-        return fallback;
-    }
     let aspect = width as f64 / height as f64;
     let (max_width, max_height) = if aspect < 1.0 { (183, 324) } else { (324, 324) };
     let constrained_w = width.min(max_width);
@@ -2489,6 +2499,14 @@ pub(crate) fn tile_sizing(media: &DisplayMedia) -> String {
         )
     };
     format!("width: min(100%, {w}px); aspect-ratio: {width}/{height};")
+}
+
+/// The event's dimensions when they're usable for sizing a tile.
+fn tile_dimensions(media: &DisplayMedia) -> Option<(u64, u64)> {
+    match (media.width, media.height) {
+        (Some(width), Some(height)) if width > 0 && height > 0 => Some((width, height)),
+        _ => None,
+    }
 }
 
 /// The tile's pre-load face: the event's blurhash decoded to a tiny SVG
@@ -2535,13 +2553,13 @@ pub(crate) fn placeholder(media: &DisplayMedia) -> Element {
 /// small to matter — the browser's stretch is the blur.
 fn placeholder_pixels(media: &DisplayMedia) -> (u32, u32) {
     const LONGEST: u32 = 16;
-    match (media.width, media.height) {
-        (Some(width), Some(height)) if width > 0 && height > 0 => {
+    match tile_dimensions(media) {
+        Some((width, height)) => {
             let scale = f64::from(LONGEST) / u64::max(width, height) as f64;
             let scaled = |value: u64| ((value as f64 * scale).round().max(1.0)) as u32;
             (scaled(width), scaled(height))
         }
-        _ => (4, 3),
+        None => (4, 3),
     }
 }
 
@@ -2812,5 +2830,62 @@ fn InvitePreview() -> Element {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn media(width: Option<u64>, height: Option<u64>) -> DisplayMedia {
+        DisplayMedia {
+            url: None,
+            encrypted: false,
+            thumbnail_url: None,
+            width,
+            height,
+            mimetype: None,
+            size: None,
+            duration_ms: None,
+            blurhash: None,
+            animated: false,
+            voice: false,
+            waveform: None,
+            filename: None,
+            geo_uri: None,
+            geo_lat: None,
+            geo_lon: None,
+        }
+    }
+
+    #[test]
+    fn known_dimensions_size_the_event_proportions() {
+        assert_eq!(
+            frame_sizing(&media(Some(640), Some(480)), false),
+            "width: min(100%, 324px); aspect-ratio: 640/480;"
+        );
+    }
+
+    #[test]
+    fn unknown_dimensions_reserve_the_placeholder_frame_while_loading() {
+        assert_eq!(
+            frame_sizing(&media(None, None), false),
+            "width: min(100%, 320px); aspect-ratio: 4/3;"
+        );
+        // Zero dimensions are unknown ones.
+        assert_eq!(
+            frame_sizing(&media(Some(0), Some(0)), false),
+            "width: min(100%, 320px); aspect-ratio: 4/3;"
+        );
+    }
+
+    #[test]
+    fn a_loaded_image_without_dimensions_keeps_natural_proportions() {
+        // The placeholder's 4:3 frame would crop anything that isn't
+        // 4:3 once the image is on screen.
+        assert_eq!(
+            frame_sizing(&media(None, None), true),
+            "width: min(100%, 320px);"
+        );
     }
 }

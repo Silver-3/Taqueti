@@ -126,6 +126,19 @@ Expected noise: Phase 4's undecryptable-room rows persist until Phase 7; new
 - [ ] `/me waves` sends an emote ("* alice waves", no `/me` in the body); bare `/me` sends as ordinary text; editing your own emote loads `/me waves` into the composer; removing the prefix turns the edit into plain text
 - [ ] Cache cap: set `storage.media_cache_max_size_mib` low in `~/.config/dev.taqueti/config.toml` (not the profile dir; unknown keys fail startup), restart → oldest files evicted (startup trim)
 
+### Run log — first Phase 6 pass: media rendering (fixed)
+
+- Stickers sent from an encrypted room rendered as file tiles: taqueti
+  media-encrypted the upload without a thumbnail, and element demotes
+  exactly that shape (svg mimetype, no `thumbnail_info`). Element's own
+  sticker path never media-encrypts; taqueti now matches — plaintext
+  upload in every room, with the art's `w`/`h` on the event.
+- Image tiles cropped anything not 4:3: events without `info.w`/`h` got
+  the placeholder's 4:3 frame, and the tile's `overflow: hidden` clipped
+  the naturally-proportioned image. The frame is now a loading stand-in
+  only — a loaded image keeps its natural proportions, the way element
+  forces no ratio when dimensions are unknown.
+
 ## Phase 7 — end-to-end encryption
 
 Sliding sync now enables the `e2ee` + `to_device` extensions
