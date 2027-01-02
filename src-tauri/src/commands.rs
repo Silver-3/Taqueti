@@ -23,6 +23,7 @@ use taqueti_core::{
     media_cache::MediaCache,
     members::{self, MemberInfo},
     paths::Paths,
+    presence::{self, PresenceCache},
     recovery::{self, BackupStatus},
     room_aliases::{self, RoomAliases},
     room_list,
@@ -77,6 +78,10 @@ pub struct ShellState {
     /// Each bundled sticker's uploaded mxc, so a sticker uploads once
     /// per session — in any room, since sticker uploads stay plaintext.
     sticker_cache: Mutex<HashMap<String, ruma::OwnedMxcUri>>,
+    /// Presence answers by user ID, shared across member-list reads:
+    /// the presence module pulls them, its TTL caches them. A tokio
+    /// mutex — the pull awaits while the lock is held.
+    presence_cache: tokio::sync::Mutex<PresenceCache>,
     /// Live SAS verification flows; the sink forwards each summary to the
     /// UI as a `verification-update` event.
     verification: Arc<VerificationHub>,
@@ -109,6 +114,7 @@ impl ShellState {
             threads: ThreadHub::default(),
             media: MediaQueue::new(media_cache),
             sticker_cache: Mutex::new(HashMap::new()),
+            presence_cache: tokio::sync::Mutex::new(PresenceCache::default()),
             verification,
             verification_tx,
         }
@@ -134,6 +140,7 @@ impl ShellState {
             threads: ThreadHub::default(),
             media: MediaQueue::new(media_cache),
             sticker_cache: Mutex::new(HashMap::new()),
+            presence_cache: tokio::sync::Mutex::new(PresenceCache::default()),
             verification,
             verification_tx,
         }
@@ -1297,16 +1304,21 @@ pub async fn clear_room_unread(state: State<'_, ShellState>, room: String) -> Re
         .map_err(|source| source.to_string())
 }
 
-/// The room's member list for the People panel.
+/// The room's member list for the People panel, each row stamped with
+/// its presence: sliding sync carries no presence channel, so the
+/// presence module pulls states from the homeserver, TTL-cached.
 #[tauri::command]
 pub async fn list_members(
     state: State<'_, ShellState>,
     room: String,
 ) -> Result<Vec<MemberInfo>, String> {
     let client = state.client().ok_or("not signed in")?;
-    members::list_members(&client, &room)
+    let mut members = members::list_members(&client, &room)
         .await
-        .map_err(|source| source.to_string())
+        .map_err(|source| source.to_string())?;
+    let mut cache = state.presence_cache.lock().await;
+    presence::enrich_members(&client, &mut cache, &mut members).await;
+    Ok(members)
 }
 
 /// Kick a member — element's "Remove from room", reason optional.

@@ -16,6 +16,7 @@ pub mod media;
 pub mod media_cache;
 pub mod members;
 pub mod paths;
+pub mod presence;
 pub mod recovery;
 pub mod room_aliases;
 pub mod room_list;

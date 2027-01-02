@@ -15,6 +15,10 @@ pub struct MemberInfo {
     pub display_name: Option<String>,
     /// Element's badge tier: creator, admin, moderator, or user.
     pub role: String,
+    /// The member's presence state — "online", "unavailable",
+    /// "offline", or "unknown" — or `None` when the homeserver gave
+    /// no answer; the presence module pulls it after the list builds.
+    pub presence: Option<String>,
     pub is_invited: bool,
     pub is_self: bool,
     pub can_kick: bool,
@@ -49,8 +53,9 @@ pub async fn list_members(client: &Client, room_id: &str) -> Result<Vec<MemberIn
         .user_id()
         .ok_or_else(|| MembersError::Server("the client does not know its user".to_string()))?;
 
-    // Element sorts by presence first; taqueti has none, so the
-    // remainder stands: power level descending, then name.
+    // Element sorts by presence first; taqueti's presence arrives
+    // after the list builds (a pull, not a sync stream), so the sort
+    // stands on what the list knows: power level descending, then name.
     members.sort_by(|a, b| {
         b.power_level()
             .cmp(&a.power_level())
@@ -65,6 +70,7 @@ pub async fn list_members(client: &Client, room_id: &str) -> Result<Vec<MemberIn
                 user_id: user.to_string(),
                 display_name: member.display_name().map(str::to_owned),
                 role: role_name(member.suggested_role_for_power_level()).to_string(),
+                presence: None,
                 is_invited: *member.membership() == MembershipState::Invite,
                 is_self: user == own,
                 can_kick: power_levels.user_can_kick_user(own, user),

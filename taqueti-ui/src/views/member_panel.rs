@@ -31,6 +31,32 @@ fn role_badge(member: &MemberInfo) -> &'static str {
     }
 }
 
+/// Element's tooltip copy for the presence states.
+fn presence_label(state: &str) -> &'static str {
+    match state {
+        "online" => "Online",
+        "unavailable" => "Away",
+        "offline" => "Offline",
+        _ => "Unknown",
+    }
+}
+
+/// The row's avatar, with element's presence dot on its edge: a
+/// homeserver without presence leaves the row dotless.
+fn member_avatar(member: &MemberInfo) -> Element {
+    rsx! {
+        div { class: "avatar small",
+            "{initials(member_name(member))}"
+            if let Some(presence) = &member.presence {
+                span {
+                    class: "presence-dot {presence}",
+                    title: "{presence_label(presence)}",
+                }
+            }
+        }
+    }
+}
+
 #[component]
 pub fn MemberPanel() -> Element {
     let data = use_context::<AppData>();
@@ -292,7 +318,7 @@ pub fn MemberPanel() -> Element {
             }
             for member in joined {
                 div { class: "member-row",
-                    div { class: "avatar small", "{initials(member_name(&member))}" }
+                    {member_avatar(&member)}
                     div { class: "member-main",
                         div { class: "member-name-line",
                             span { class: "member-name", "{member_name(&member)}" }
@@ -349,7 +375,7 @@ pub fn MemberPanel() -> Element {
             }
             for member in invited {
                 div { class: "member-row",
-                    div { class: "avatar small", "{initials(member_name(&member))}" }
+                    {member_avatar(&member)}
                     div { class: "member-main",
                         div { class: "member-name-line",
                             span { class: "member-name", "{member_name(&member)}" }

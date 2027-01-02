@@ -217,6 +217,9 @@ pub struct MemberInfo {
     pub display_name: Option<String>,
     /// Element's badge tier: creator, admin, moderator, or user.
     pub role: String,
+    /// The presence state — "online", "unavailable", "offline", or
+    /// "unknown" — or `None` when the homeserver gave no answer.
+    pub presence: Option<String>,
     pub is_invited: bool,
     pub is_self: bool,
     pub can_kick: bool,
