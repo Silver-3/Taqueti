@@ -100,6 +100,7 @@ threaded scrolling) · `WEBKIT_DISABLE_COMPOSITING_MODE=1` (last resort).
 - [ ] Offline send: fails with error text; Retry re-posts under the same txn — one message, not two
 - [ ] Reply / edit (own only) / react: relations render + aggregate; reaction senders show display names
 - [ ] Typing: two clients see each other's notices; they expire
+- [ ] Read receipts: client B opens the room → client A's next message shows B's initials under it (overlap stack, ≤4 then "+N", names in the tooltip); your own reading never shows; a receipt on a reacted message folds under the message, not the reaction
 - [ ] Scroll: back-pagination keeps place; pill counts new messages; **Jump-to-latest click** clears unread (plain scroll-to-bottom only resets the local counter)
 - [ ] Drafts survive room switch + app restart
 

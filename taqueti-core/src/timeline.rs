@@ -78,6 +78,18 @@ pub struct ThreadSnapshot {
     pub has_more_history: bool,
 }
 
+/// One reader of an event, as the read-receipt row under it shows:
+/// element lists readers newest-receipt first.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReadReceipt {
+    /// The reader's user ID.
+    pub user_id: String,
+    /// The reader's display name, resolved when the receipt arrived.
+    pub name: String,
+    /// Milliseconds since the epoch, from the receipt's own timestamp.
+    pub ts: u64,
+}
+
 /// One renderable timeline event.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DisplayEvent {
@@ -96,6 +108,9 @@ pub struct DisplayEvent {
     pub thread_summary: Option<ThreadSummary>,
     /// Reactions, one entry per distinct emoji key.
     pub reactions: Vec<Reaction>,
+    /// Everyone other than the user who has read this event — or an
+    /// event whose receipt folded into it — newest receipt first.
+    pub read_receipts: Vec<ReadReceipt>,
     /// True when an edit replaced this event's content.
     pub is_edited: bool,
     /// Local-echo delivery state; `None` for events that came from the
@@ -328,9 +343,15 @@ pub enum ShieldCode {
 pub struct TimelineWindow {
     room_id: String,
     /// The signed-in user, so the snapshot can mark the user's own
-    /// poll selections; set once the shell selects the room.
+    /// poll selections and receipts exclude the user's own reading;
+    /// set once the shell selects the room.
     own_user: Option<String>,
     events: Vec<WindowEvent>,
+    /// Read receipts by the event they anchor to, then by reader: a
+    /// receipt for an event the window hasn't loaded waits here until
+    /// it does, and receipts anchored to hidden events (reactions,
+    /// edits) fold into the last shown event above at snapshot time.
+    receipts: BTreeMap<String, BTreeMap<String, ReadReceipt>>,
     /// Token for the next back-pagination fetch (`None`: at the start).
     back_token: Option<String>,
     has_more_history: bool,
@@ -681,12 +702,14 @@ impl TimelineWindow {
             room_id: room_id.into(),
             own_user: None,
             events: Vec::new(),
+            receipts: BTreeMap::new(),
             back_token: None,
             has_more_history: false,
         }
     }
 
-    /// The signed-in user, for marking the user's own poll selections.
+    /// The signed-in user, for marking the user's own poll selections
+    /// and for keeping the user's own reading out of their receipts.
     pub fn set_own_user(&mut self, user: OwnedUserId) {
         self.own_user = Some(user.to_string());
     }
@@ -1019,6 +1042,49 @@ impl TimelineWindow {
         }
     }
 
+    /// Fold a sync update's ephemeral events into the window's read
+    /// receipts: every public `m.read` from someone other than the user
+    /// marks that reader. Private receipts stay private, a reader's
+    /// latest receipt for an event replaces their earlier one, and the
+    /// snapshot attaches them to the events they anchor to.
+    pub async fn absorb_receipts(
+        &mut self,
+        room: &Room,
+        ephemeral: &[ruma::serde::Raw<ruma::events::AnySyncEphemeralRoomEvent>],
+    ) {
+        for event in ephemeral {
+            let Ok(ruma::events::AnySyncEphemeralRoomEvent::Receipt(receipt)) = event.deserialize()
+            else {
+                continue;
+            };
+            for (event_id, receipts) in &receipt.content.0 {
+                // Only public read receipts draw a reader row: private
+                // ones belong to their sender alone, and other receipt
+                // types carry no reader to show.
+                let Some(readers) = receipts.get(&ruma::events::receipt::ReceiptType::Read) else {
+                    continue;
+                };
+                for (user_id, entry) in readers {
+                    if self.own_user.as_deref() == Some(user_id.as_str()) {
+                        continue;
+                    }
+                    let receipt = ReadReceipt {
+                        user_id: user_id.to_string(),
+                        name: receipt_reader_name(room, user_id).await,
+                        ts: entry
+                            .ts
+                            .map(|ts| u64::from(ts.get()))
+                            .unwrap_or_else(now_millis),
+                    };
+                    self.receipts
+                        .entry(event_id.to_string())
+                        .or_default()
+                        .insert(user_id.to_string(), receipt);
+                }
+            }
+        }
+    }
+
     /// Re-derive a thread root's summary when one of its replies arrives
     /// live. A root outside the window keeps its fetched count until the
     /// next fetch reloads it.
@@ -1049,6 +1115,7 @@ impl TimelineWindow {
             self.has_more_history,
             read_marker,
             self.own_user.as_deref(),
+            &self.receipts,
         )
     }
 }
@@ -1226,12 +1293,15 @@ impl ThreadWindow {
         let mut all = Vec::with_capacity(self.events.len() + 1);
         all.extend(self.root.iter().cloned());
         all.extend(self.events.iter().cloned());
+        // Thread replies carry no receipt rows: receipts anchor to room
+        // timeline events, and the thread window doesn't ingest them.
         let snapshot = build_snapshot(
             &self.room_id,
             &all,
             self.has_more_history,
             None,
             self.own_user.as_deref(),
+            &BTreeMap::new(),
         );
         ThreadSnapshot {
             room_id: self.room_id.clone(),
@@ -1395,6 +1465,7 @@ impl ThreadListWindow {
             self.has_more_history,
             None,
             None,
+            &BTreeMap::new(),
         );
         ThreadListSnapshot {
             room_id: self.room_id.clone(),
@@ -1553,6 +1624,18 @@ async fn resolve_sender_names(
         names.insert(sender.clone(), (display_name, avatar_url));
     }
     names
+}
+
+/// A reader's display name for the receipt row, falling back to their
+/// localpart when the room carries no member record for them.
+async fn receipt_reader_name(room: &Room, user_id: &ruma::UserId) -> String {
+    match room.get_member_no_sync(user_id).await {
+        Ok(Some(member)) => member
+            .display_name()
+            .map(str::to_string)
+            .unwrap_or_else(|| user_id.localpart().to_string()),
+        _ => user_id.localpart().to_string(),
+    }
 }
 
 /// Resolve one raw timeline event into a window event, or `None` when it
@@ -2760,6 +2843,7 @@ fn build_snapshot(
     has_more_history: bool,
     read_marker: Option<&str>,
     own_user: Option<&str>,
+    receipts: &BTreeMap<String, BTreeMap<String, ReadReceipt>>,
 ) -> TimelineSnapshot {
     // Index targets by event ID for relation lookups.
     let mut by_id: HashMap<&str, usize> = HashMap::new();
@@ -2836,6 +2920,40 @@ fn build_snapshot(
 
     // Visible events, in order.
     let visible: Vec<usize> = (0..window.len()).filter(|&index| !hidden[index]).collect();
+
+    // Read receipts attach to the event they anchor to; receipts
+    // anchored to hidden events (reactions, edits, votes) fold into the
+    // last shown event above, element's way. Receipts for events the
+    // window hasn't loaded stay in the window until a later page brings
+    // the event in.
+    let mut folded: BTreeMap<usize, BTreeMap<String, ReadReceipt>> = BTreeMap::new();
+    for (anchor, readers) in receipts {
+        let Some(&anchor_index) = by_id.get(anchor.as_str()) else {
+            continue;
+        };
+        let target = if !hidden[anchor_index] {
+            Some(anchor_index)
+        } else {
+            visible
+                .iter()
+                .rev()
+                .find(|&&index| index < anchor_index)
+                .copied()
+        };
+        if let Some(target) = target {
+            let target_readers = folded.entry(target).or_default();
+            for (user, receipt) in readers {
+                target_readers
+                    .entry(user.clone())
+                    .and_modify(|existing| {
+                        if receipt.ts > existing.ts {
+                            *existing = receipt.clone();
+                        }
+                    })
+                    .or_insert_with(|| receipt.clone());
+            }
+        }
+    }
 
     let mut events = Vec::with_capacity(visible.len());
     let mut previous: Option<(EventCategory, String, NaiveDate)> = None;
@@ -2943,6 +3061,13 @@ fn build_snapshot(
             _ => display_content(&content),
         };
 
+        // Readers newest-receipt first, element's display order.
+        let mut read_receipts: Vec<ReadReceipt> = folded
+            .get(&index)
+            .map(|readers| readers.values().cloned().collect())
+            .unwrap_or_default();
+        read_receipts.sort_by_key(|receipt| std::cmp::Reverse(receipt.ts));
+
         events.push(DisplayEvent {
             event_id: event.event_id.clone(),
             sender: event.sender.clone(),
@@ -2954,6 +3079,7 @@ fn build_snapshot(
             reply_to,
             thread_summary: event.thread_summary.clone(),
             reactions: reactions[index].clone(),
+            read_receipts,
             is_edited: edited[index],
             send_state: event.echo.as_ref().map(SendState::from),
             date_separator,
@@ -3416,6 +3542,170 @@ mod tests {
             .collect()
     }
 
+    // -- Read receipts ---------------------------------------------------------
+
+    /// A synthetic `m.receipt` ephemeral event, as a sync update carries
+    /// it: no `room_id`, the room comes from the sync context.
+    fn receipt_edu(content: serde_json::Value) -> Raw<ruma::events::AnySyncEphemeralRoomEvent> {
+        Raw::from_json_string(json!({ "type": "m.receipt", "content": content }).to_string())
+            .expect("receipt EDU parses")
+    }
+
+    /// A signed-in client with the fixture room, plus a window that knows
+    /// the user and holds one message from Bob.
+    async fn receipt_setup() -> (Room, TimelineWindow) {
+        let mock = MockHomeserver::start();
+        mock.route(SYNC_PATH, 200, ROOM_SYNC);
+        let client = signed_in_client(&mock.base_url()).await;
+        client.sync_once(SyncSettings::default()).await.unwrap();
+        let room = room_of(&client, "!general:example.org").unwrap();
+
+        let mut window = TimelineWindow::new("!general:example.org");
+        window.set_own_user(ruma::owned_user_id!("@alice:example.org"));
+        window.append_live(message_event("$m1", "bob", day_noon_ms(0), "hello"), None);
+        (room, window)
+    }
+
+    #[tokio::test]
+    async fn read_receipts_attach_to_their_event() {
+        let (room, mut window) = receipt_setup().await;
+
+        let edu = receipt_edu(json!({
+            "$m1": {
+                "m.read": {
+                    "@bob:example.org": { "ts": 900 },
+                    "@alice:example.org": { "ts": 900 }
+                },
+                "m.read.private": {
+                    "@carol:example.org": { "ts": 900 }
+                }
+            }
+        }));
+        window.absorb_receipts(&room, &[edu]).await;
+
+        let snapshot = window.snapshot(None);
+        let event = snapshot
+            .events
+            .iter()
+            .find(|event| event.event_id == "$m1")
+            .expect("the message");
+        // Bob's public read counts; the user's own reading never shows,
+        // and a private receipt stays private.
+        assert_eq!(
+            event.read_receipts,
+            vec![ReadReceipt {
+                user_id: "@bob:example.org".to_string(),
+                name: "Bob".to_string(),
+                ts: 900,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn receipts_on_hidden_events_fold_into_the_last_shown_event() {
+        let (room, mut window) = receipt_setup().await;
+        // A reaction on the message hides the reaction row, exactly the
+        // shape element folds receipts out of.
+        window.append_live(
+            relation_event(
+                "$r1",
+                "carol",
+                day_noon_ms(0) + 1,
+                WindowRelation::Annotation {
+                    target: "$m1".to_string(),
+                    key: "🎉".to_string(),
+                },
+            ),
+            None,
+        );
+
+        let edu = receipt_edu(json!({
+            "$r1": {
+                "m.read": { "@carol:example.org": { "ts": 950 } }
+            }
+        }));
+        window.absorb_receipts(&room, &[edu]).await;
+
+        let snapshot = window.snapshot(None);
+        let message = snapshot
+            .events
+            .iter()
+            .find(|event| event.event_id == "$m1")
+            .expect("the message");
+        // Carol has no member record: her localpart stands in.
+        assert_eq!(
+            message.read_receipts,
+            vec![ReadReceipt {
+                user_id: "@carol:example.org".to_string(),
+                name: "carol".to_string(),
+                ts: 950,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_readers_latest_receipt_replaces_the_earlier_one() {
+        let (room, mut window) = receipt_setup().await;
+
+        let first = receipt_edu(json!({
+            "$m1": { "m.read": { "@bob:example.org": { "ts": 100 } } }
+        }));
+        window.absorb_receipts(&room, &[first]).await;
+        let second = receipt_edu(json!({
+            "$m1": {
+                "m.read": {
+                    "@bob:example.org": { "ts": 200 },
+                    "@carol:example.org": { "ts": 150 }
+                }
+            }
+        }));
+        window.absorb_receipts(&room, &[second]).await;
+
+        let snapshot = window.snapshot(None);
+        let event = snapshot
+            .events
+            .iter()
+            .find(|event| event.event_id == "$m1")
+            .expect("the message");
+        // Newest receipt first, the reader's single entry the latest.
+        assert_eq!(
+            event.read_receipts,
+            vec![
+                ReadReceipt {
+                    user_id: "@bob:example.org".to_string(),
+                    name: "Bob".to_string(),
+                    ts: 200,
+                },
+                ReadReceipt {
+                    user_id: "@carol:example.org".to_string(),
+                    name: "carol".to_string(),
+                    ts: 150,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn receipts_wait_for_events_the_window_has_not_loaded() {
+        let (room, mut window) = receipt_setup().await;
+
+        let edu = receipt_edu(json!({
+            "$old": { "m.read": { "@bob:example.org": { "ts": 100 } } }
+        }));
+        window.absorb_receipts(&room, &[edu]).await;
+        // The receipt anchors to an event the window hasn't loaded: it
+        // waits, and attaches once a later page brings the event in.
+        assert!(window.snapshot(None).events[0].read_receipts.is_empty());
+        window.append_live(message_event("$old", "bob", day_noon_ms(-1), "older"), None);
+        let snapshot = window.snapshot(None);
+        let event = snapshot
+            .events
+            .iter()
+            .find(|event| event.event_id == "$old")
+            .expect("the older message");
+        assert_eq!(event.read_receipts.len(), 1);
+    }
+
     // -- Grouping + decoration ------------------------------------------------
 
     #[test]
@@ -3426,7 +3716,14 @@ mod tests {
             message_event("$2", "bob", noon - 2000, "two"),
             message_event("$3", "alice", noon - 1000, "three"),
         ];
-        let snapshot = build_snapshot("!general:example.org", &window, false, None, None);
+        let snapshot = build_snapshot(
+            "!general:example.org",
+            &window,
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+        );
         assert_eq!(event_ids(&snapshot), vec!["$1", "$2", "$3"]);
         // The window starts here, so the first event carries the separator.
         assert_eq!(snapshot.events[0].date_separator.as_deref(), Some("Today"));
@@ -3444,7 +3741,14 @@ mod tests {
             message_event("$2", "bob", day_noon_ms(-1) + 1000, "yesterday two"),
             message_event("$3", "bob", day_noon_ms(0), "today"),
         ];
-        let snapshot = build_snapshot("!general:example.org", &window, false, None, None);
+        let snapshot = build_snapshot(
+            "!general:example.org",
+            &window,
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+        );
         assert_eq!(
             snapshot.events[0].date_separator.as_deref(),
             Some("Yesterday")
@@ -3459,7 +3763,14 @@ mod tests {
     fn no_separator_when_history_continues_above() {
         let noon = day_noon_ms(0);
         let window = vec![message_event("$1", "bob", noon, "one")];
-        let snapshot = build_snapshot("!general:example.org", &window, true, None, None);
+        let snapshot = build_snapshot(
+            "!general:example.org",
+            &window,
+            true,
+            None,
+            None,
+            &BTreeMap::new(),
+        );
         // Older events exist above: the loaded window is not the start.
         assert!(snapshot.events[0].date_separator.is_none());
         assert!(snapshot.has_more_history);
@@ -3489,7 +3800,14 @@ mod tests {
                 },
             ),
         ];
-        let snapshot = build_snapshot("!general:example.org", &window, false, None, None);
+        let snapshot = build_snapshot(
+            "!general:example.org",
+            &window,
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+        );
         // The edit itself never renders alone.
         assert_eq!(event_ids(&snapshot), vec!["$1"]);
         let edited = &snapshot.events[0];
@@ -3540,7 +3858,14 @@ mod tests {
                 },
             ),
         ];
-        let snapshot = build_snapshot("!general:example.org", &window, false, None, None);
+        let snapshot = build_snapshot(
+            "!general:example.org",
+            &window,
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+        );
         assert_eq!(event_ids(&snapshot), vec!["$1"]);
         let reactions = &snapshot.events[0].reactions;
         assert_eq!(reactions.len(), 2);
@@ -3568,7 +3893,14 @@ mod tests {
             ),
             message_event("$3", "alice", noon, "still here"),
         ];
-        let snapshot = build_snapshot("!general:example.org", &window, false, None, None);
+        let snapshot = build_snapshot(
+            "!general:example.org",
+            &window,
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+        );
         assert_eq!(event_ids(&snapshot), vec!["$3"]);
     }
 
@@ -3596,7 +3928,14 @@ mod tests {
                 },
             ),
         ];
-        let snapshot = build_snapshot("!general:example.org", &window, false, None, None);
+        let snapshot = build_snapshot(
+            "!general:example.org",
+            &window,
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+        );
         // The quoted event renders too — a reply never hides its target.
         assert_eq!(event_ids(&snapshot), vec!["$1", "$2", "$3"]);
         let quoted = snapshot.events[1].reply_to.as_ref().expect("reply preview");
@@ -3726,6 +4065,7 @@ mod tests {
             false,
             None,
             None,
+            &BTreeMap::new(),
         );
         assert_eq!(snapshot.events[0].thread_summary, Some(summary));
 
@@ -3758,7 +4098,14 @@ mod tests {
             root: "$root".to_string(),
             reply_to: Some("$root".to_string()),
         });
-        let snapshot = build_snapshot("!general:example.org", &[root, reply], false, None, None);
+        let snapshot = build_snapshot(
+            "!general:example.org",
+            &[root, reply],
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+        );
         // Element shows thread replies in the main timeline: both events
         // render, and only the root carries the chip's summary.
         assert_eq!(
@@ -3791,7 +4138,14 @@ mod tests {
             failed,
             message_event("$1", "bob", noon, "from the server"),
         ];
-        let snapshot = build_snapshot("!general:example.org", &window, false, None, None);
+        let snapshot = build_snapshot(
+            "!general:example.org",
+            &window,
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+        );
         assert_eq!(snapshot.events[0].send_state, Some(SendState::Sending));
         assert_eq!(
             snapshot.events[1].send_state,
@@ -4004,7 +4358,14 @@ mod tests {
             echo: None,
             shield: None,
         };
-        let snapshot = build_snapshot("!general:example.org", &[unknown], false, None, None);
+        let snapshot = build_snapshot(
+            "!general:example.org",
+            &[unknown],
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+        );
         assert_eq!(snapshot.events[0].category, EventCategory::Unknown);
         assert_eq!(
             snapshot.events[0].content,
@@ -4093,7 +4454,14 @@ mod tests {
     fn snapshot_carries_room_and_read_marker() {
         let noon = day_noon_ms(0);
         let window = vec![message_event("$1", "bob", noon, "hi")];
-        let snapshot = build_snapshot("!general:example.org", &window, false, Some("$1"), None);
+        let snapshot = build_snapshot(
+            "!general:example.org",
+            &window,
+            false,
+            Some("$1"),
+            None,
+            &BTreeMap::new(),
+        );
         assert_eq!(snapshot.room_id, "!general:example.org");
         assert_eq!(snapshot.read_marker_event_id.as_deref(), Some("$1"));
     }
@@ -4759,6 +5127,7 @@ mod tests {
             false,
             None,
             Some("@alice:example.org"),
+            &BTreeMap::new(),
         );
         // The votes never render; the poll does.
         assert_eq!(snapshot.events.len(), 1);
@@ -4796,7 +5165,14 @@ mod tests {
             vote_event("$v3", "@dave:example.org", 200, &["a1"]),
             end,
         ];
-        let snapshot = build_snapshot("!general:example.org", &window, false, None, None);
+        let snapshot = build_snapshot(
+            "!general:example.org",
+            &window,
+            false,
+            None,
+            None,
+            &BTreeMap::new(),
+        );
         let Some(DisplayContent::Poll {
             results,
             total_votes,

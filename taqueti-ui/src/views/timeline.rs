@@ -12,7 +12,7 @@ use wasm_bindgen::JsCast;
 use crate::html::render_message_html;
 use crate::ipc::{
     self, DisplayContent, DisplayEvent, DisplayMedia, DisplayUrlPreview, EventCategory, MediaState,
-    PollAnswer, Reaction, ReplyPreview, SendState, ShieldTone, ThreadFilter,
+    PollAnswer, Reaction, ReadReceipt, ReplyPreview, SendState, ShieldTone, ThreadFilter,
 };
 use crate::store::{AppData, ComposerTarget, EventMedia, Lightbox};
 use crate::views::composer::{ComposerView, quick_reactions};
@@ -917,6 +917,7 @@ fn MessageRow(event: &DisplayEvent, ctx: &RowContext) -> Element {
                 } else if matches!(event.send_state, Some(SendState::Sending)) {
                     div { class: "send-state", "Sending…" }
                 }
+                {ReadReceiptRow(&event.read_receipts)}
             }
             if !is_echo {
                 div { class: "event-actions",
@@ -980,6 +981,35 @@ fn MessageRow(event: &DisplayEvent, ctx: &RowContext) -> Element {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/// The reader row under an event: element's `ReadReceiptGroup` —
+/// overlapping reader initials, newest receipt first. Four or fewer
+/// readers show all; more show three plus a "+N" chip.
+fn ReadReceiptRow(receipts: &[ReadReceipt]) -> Element {
+    if receipts.is_empty() {
+        return rsx! {};
+    }
+    let (shown, extra) = if receipts.len() > 4 {
+        (&receipts[..3], Some(receipts.len() - 3))
+    } else {
+        (receipts, None)
+    };
+    let names = receipts
+        .iter()
+        .map(|receipt| receipt.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    rsx! {
+        div { class: "read-receipts", title: "{names} read this",
+            for receipt in shown {
+                div { class: "read-receipt", "{initials(&receipt.name)}" }
+            }
+            if let Some(extra) = extra {
+                div { class: "read-receipt", "+{extra}" }
             }
         }
     }

@@ -464,7 +464,9 @@ async fn build_sliding_sync(
     // make encryption work over sliding sync: without them the SDK never
     // flushes outgoing olm requests (key queries, to-device sends) and Megolm
     // room keys / device-list updates never arrive, so encrypted rooms stay
-    // undecryptable. Only these two join — typing/receipts/sticky stay off.
+    // undecryptable. The receipts extension carries other users' `m.read`
+    // notices into the store's ephemeral stream — without it, read receipts
+    // never arrive over sliding sync. Typing/sticky stay off.
     let account_data = assign!(
         ruma::api::client::sync::sync_events::msc4186::request::AccountData::default(),
         { enabled: Some(true) }
@@ -477,6 +479,10 @@ async fn build_sliding_sync(
         ruma::api::client::sync::sync_events::msc4186::request::ToDevice::default(),
         { enabled: true }
     );
+    let receipts = assign!(
+        ruma::api::client::sync::sync_events::msc4186::request::Receipts::default(),
+        { enabled: Some(true) }
+    );
     client
         .sliding_sync(SLIDING_SYNC_ID)
         .map_err(AttemptFailure::plain)?
@@ -485,6 +491,7 @@ async fn build_sliding_sync(
         .with_account_data_extension(account_data)
         .with_e2ee_extension(e2ee)
         .with_to_device_extension(to_device)
+        .with_receipt_extension(receipts)
         .build()
         .await
         .map_err(AttemptFailure::plain)
@@ -634,7 +641,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sliding_sync_request_enables_the_crypto_extensions() {
+    async fn sliding_sync_request_enables_the_crypto_and_receipt_extensions() {
         let mock = MockHomeserver::start();
         mock.route("/_matrix/client/versions", 200, MSC4186_UNSTABLE);
         mock.route(SLIDING_SYNC_PATH, 200, r#"{"pos":"s0"}"#);
@@ -657,10 +664,12 @@ mod tests {
         // The e2ee and to-device extensions must ride on the request: without
         // them the SDK never flushes outgoing olm requests and room keys /
         // device lists never arrive, leaving encrypted rooms undecryptable.
+        // The receipts extension carries other users' read receipts in.
         let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
         let extensions = &body["extensions"];
         assert_eq!(extensions["e2ee"]["enabled"], serde_json::json!(true));
         assert_eq!(extensions["to_device"]["enabled"], serde_json::json!(true));
+        assert_eq!(extensions["receipts"]["enabled"], serde_json::json!(true));
 
         service.stop();
     }

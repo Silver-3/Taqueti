@@ -924,6 +924,16 @@ pub struct ThreadListSnapshot {
     pub has_more_history: bool,
 }
 
+/// One reader of an event, as the read-receipt row under it shows.
+/// Mirrors `taqueti_core::timeline::ReadReceipt`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ReadReceipt {
+    pub user_id: String,
+    pub name: String,
+    /// Milliseconds since the epoch.
+    pub ts: u64,
+}
+
 /// One renderable timeline event. Mirrors
 /// `taqueti_core::timeline::DisplayEvent`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -940,6 +950,7 @@ pub struct DisplayEvent {
     /// Mirrors `taqueti_core::timeline::ThreadSummary`.
     pub thread_summary: Option<ThreadSummary>,
     pub reactions: Vec<Reaction>,
+    pub read_receipts: Vec<ReadReceipt>,
     pub is_edited: bool,
     pub send_state: Option<SendState>,
     pub date_separator: Option<String>,

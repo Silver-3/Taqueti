@@ -1329,6 +1329,32 @@ button.danger {
   color: #e5484d;
 }
 
+/* Overlapping reader initials under an event — element's
+   ReadReceiptGroup. The border matches the timeline background so the
+   overlap reads as a stack. */
+.read-receipts {
+  display: flex;
+  margin-top: 0.25rem;
+}
+
+.read-receipt {
+  align-items: center;
+  background: #34363f;
+  border: 2px solid #16171d;
+  border-radius: 999px;
+  color: #d9d9e0;
+  display: flex;
+  font-size: 0.6rem;
+  height: 1.4rem;
+  justify-content: center;
+  margin-left: -0.5rem;
+  width: 1.4rem;
+}
+
+.read-receipt:first-child {
+  margin-left: 0;
+}
+
 .edited-note {
   color: #8a8a94;
   font-size: 0.72rem;

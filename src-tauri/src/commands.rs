@@ -777,6 +777,7 @@ impl TimelineHub {
                         {
                             let mut window = window.lock().await;
                             window.absorb_live(&room, &updates.timeline.events).await;
+                            window.absorb_receipts(&room, &updates.ephemeral).await;
                         }
                         if let Some(typing) =
                             typing_update(&room, &own_user, &updates.ephemeral).await

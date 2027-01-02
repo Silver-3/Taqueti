@@ -73,7 +73,7 @@
 - [ ] Read receipts, typing notifications, presence (best effort)
 - [x] Scroll UX: jump-to-latest, "N new messages" pill, unread divider
 - [ ] Composer: draft persistence, markdown preview, emoji autocomplete, drag-and-drop target — reference: `FileDropTarget.tsx`, `AutocompleteInput.tsx`
-- [ ] Timestamps, avatars, resolved display names, delivery indicators
+- [x] Timestamps, avatars, resolved display names, delivery indicators
 
 ## Phase 6 — Rich events & media
 
