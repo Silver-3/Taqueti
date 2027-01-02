@@ -70,10 +70,10 @@
 - [x] Event grouping: same-sender windows, day separators — reference: `grouper/`, `DateSeparatorWrapper.tsx`
 - [x] Send text with markdown (`formatted_body`), local echo, queued/sent/failed states + retry
 - [x] Replies (`m.in_reply_to`), edits (`m.replace`), reactions (`m.annotation`) with emoji picker
-- [x] Read receipts, typing notifications, presence (best effort)
+- [ ] Read receipts, typing notifications, presence (best effort)
 - [x] Scroll UX: jump-to-latest, "N new messages" pill, unread divider
-- [x] Composer: draft persistence, markdown preview, emoji autocomplete, drag-and-drop target — reference: `FileDropTarget.tsx`, `AutocompleteInput.tsx`
-- [x] Timestamps, avatars, resolved display names, delivery indicators
+- [ ] Composer: draft persistence, markdown preview, emoji autocomplete, drag-and-drop target — reference: `FileDropTarget.tsx`, `AutocompleteInput.tsx`
+- [ ] Timestamps, avatars, resolved display names, delivery indicators
 
 ## Phase 6 — Rich events & media
 
