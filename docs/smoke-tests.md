@@ -163,6 +163,40 @@ Expected on a fresh account: messages sent *before* this account received the
 room key stay undecryptable until the sender's device shares the key or a
 backup is restored — the rows above are how they look until then.
 
+### Run log — decryption on a live room
+
+- Messages sent while taqueti is syncing decrypt and render; no live decrypt
+  ever failed. Every `Can't find the room key` row traced to an event whose
+  `origin_server_ts` falls in a window when taqueti was not syncing: before
+  the device existed, between sessions, or after the sync loop died. The room
+  key for such an event was shared to-device at send time — a device absent
+  then never receives it, and element on a fresh device shows the same rows.
+- Taqueti does not request missing keys back, and must not: element-web
+  disabled room key requests outright (element-web#26524; matrix-js-sdk sets
+  `olmMachine.roomKeyRequestsEnabled = false`). Key backup is the only
+  recovery path — and it only covers keys devices actually uploaded: on an
+  account without cross-signing, Element devices don't back up, so the
+  backup holds this device's keys alone and restoring it decrypts nothing
+  new. Recovery state reads Incomplete there (secret storage exists, the
+  cross-signing half is missing) — expected, not a fault.
+- Session lifetime on this homeserver caps how long a sync window can run:
+  access tokens expire within ~5–10 minutes and the refresh token is already
+  invalid when the first refresh fires (observed: 403 "refresh token isn't
+  valid anymore" ~9 min after login; 401 UnknownToken ~5 min). Taqueti
+  classifies both fatal, wipes the session, and returns to sign-in with the
+  reason — correct. Every such gap is a window where incoming room-key
+  shares go missed, so undecryptable history grows with each restart cycle.
+  Homeserver token policy, not a client bug.
+
+**Expected noise — don't chase (encrypted rooms):**
+
+- `preshare_room_key` → `keys/claim` → `share_room_key` INFO burst per
+  outgoing message: the SDK logging key distribution at info level.
+- "Tried to create new Olm sessions, but the signed one-time key was
+  missing" WARN: the *sender-side* device has no one-time keys on the
+  server — those devices miss the key until they sync and upload more.
+  Server/device-side, never taqueti's doing.
+
 ## Phase 8 — rooms, spaces & people
 
 Expected log noise: the Phase 4 section above.
